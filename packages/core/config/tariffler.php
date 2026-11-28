@@ -1,0 +1,8 @@
+<?php
+
+declare(strict_types=1);
+
+return [
+    // Run php artisan migrate --database=<connection> to apply the core migrations here.
+    'connection' => env('TARIFFLER_DB_CONNECTION', 'pgsql'),
+];
