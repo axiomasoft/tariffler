@@ -194,7 +194,7 @@ def task_brief(task):
     examples = json.dumps(fixture, ensure_ascii=False, indent=2)
     return "\n\n".join([card, phase_intro.strip(), "Выход фазы\n" + phase_exit.strip(),
                         "Разрешённые пути в checkout " + task.repo + "\n" + " ".join(task.scope),
-                        "Исходники спецификации в checkout Tariffler: " + str(PLAN),
+                        "Исходники спецификации в checkout Tariffler — plans/tariffler",
                         "Срез реализации\n## E" + slices[0].strip(), "Примеры\n" + examples,
                         "Общий ABI ядра\n" + abi])
 

@@ -38,7 +38,8 @@
           "300",
           "0"
         ],
-        "original_grant_active": true
+        "original_grant_active": true,
+        "replacement": "150"
       },
       "when": [
         "correct 500 → 150"
