@@ -127,8 +127,9 @@ final class CatalogPostgresTest extends TestCase
             'storage' => ['featureId' => $unlimited, 'ruleState' => RuleState::Unlimited],
         ]);
         self::assertSame([], $this->store->terms(self::SPACE, $v1));
+        $revision = $this->versionRow($v1)->draft_revision;
         self::assertSame('invalid_admin_proof', $this->app->make(PublishPlanVersion::class)->publish(
-            self::SPACE, $v1, 1, 'v1', $this->proof(PublishPlanVersion::ACTION, self::V2, 'v1'),
+            self::SPACE, $v1, $revision, 'v1', $this->proof(PublishPlanVersion::ACTION, self::V2, 'v1', $revision),
         )->rejection);
         self::assertSame(0, $this->spaceEpoch());
         self::assertSame(1, $this->publish($v1, 'v1')->policyEpoch);
@@ -155,8 +156,9 @@ final class CatalogPostgresTest extends TestCase
         self::assertSame($v1, $this->store->terms(self::SPACE, $v3)['tokens']->originVersionId);
         self::assertSame($this->versionRow($v2)->terms_digest, $this->versionRow($v3)->terms_digest);
 
+        $revision = $this->versionRow($v1)->draft_revision;
         $retired = $this->app->make(RetirePlanVersion::class)->retire(
-            self::SPACE, $v1, 1, 'retire-v1', $this->proof(RetirePlanVersion::ACTION, $v1, 'retire-v1'),
+            self::SPACE, $v1, $revision, 'retire-v1', $this->proof(RetirePlanVersion::ACTION, $v1, 'retire-v1', $revision),
         );
         self::assertSame(5, $retired->policyEpoch);
         $existing = $this->assignmentsAt('2026-04-15', 5)[0];
@@ -181,6 +183,102 @@ final class CatalogPostgresTest extends TestCase
             ->update(['retired_at' => '2026-12-01']));
         $this->assertSqlState('55000', fn () => $this->database->table('trf_features')->where('id', $journal)
             ->update(['handler_version' => '2']));
+    }
+
+    public function test_sql_term_edits_invalidate_approval_of_the_previous_draft_revision(): void
+    {
+        $journal = $this->seedFeature('journal');
+        $extra = $this->seedFeature('extra');
+        $draft = $this->draft(1, self::V1, terms: [
+            'journal' => ['featureId' => $journal, 'ruleState' => RuleState::Enabled],
+        ]);
+        $revision = $this->versionRow($draft)->draft_revision;
+        $proof = $this->proof(PublishPlanVersion::ACTION, $draft, 'publish', $revision);
+
+        $terms = $this->database->table('trf_plan_terms')->where('version_id', $draft);
+        (clone $terms)->where('feature_key', 'journal')->update(['rule_state' => RuleState::Denied->value]);
+        self::assertSame($revision + 1, $this->versionRow($draft)->draft_revision);
+        $publisher = $this->app->make(PublishPlanVersion::class);
+        self::assertSame('stale_revision', $publisher->publish(self::SPACE, $draft, $revision, 'publish', $proof)->rejection);
+        self::assertSame('draft', $this->versionRow($draft)->state);
+        self::assertSame(0, $this->spaceEpoch());
+        self::assertSame(0, $this->database->table('trf_commands')->count());
+
+        $this->database->table('trf_plan_terms')->insert($this->rawTerm($draft, $extra, 'extra'));
+        self::assertSame($revision + 2, $this->versionRow($draft)->draft_revision);
+        (clone $terms)->where('feature_key', 'extra')->delete();
+        self::assertSame($revision + 3, $this->versionRow($draft)->draft_revision);
+        self::assertSame(1, $this->publish($draft, 'publish')->policyEpoch);
+        self::assertSame(RuleState::Denied, $this->store->terms(self::SPACE, $draft)['journal']->ruleState);
+    }
+
+    public function test_assignment_rejects_unapproved_input_before_advancing_policy(): void
+    {
+        $v1 = $this->draft(1, self::V1);
+        $v2 = $this->draft(2, self::V2);
+        self::assertSame(1, $this->publish($v1, 'v1')->policyEpoch);
+        self::assertSame(2, $this->publish($v2, 'v2')->policyEpoch);
+
+        $from = new DateTimeImmutable('2026-04-01Z');
+        $until = new DateTimeImmutable('2026-05-01Z');
+        $otherSubject = new Ref('edufy', 'school', 'school-B');
+        $key = 'school-assignment';
+        $operation = 'contract';
+        $proof = $this->proof(
+            AssignPlan::ACTION, $key, $operation, 0,
+            input: AssignPlan::input($v1, $this->subject, $from, $until, $this->evidence),
+        );
+        $assigner = $this->app->make(AssignPlan::class);
+
+        foreach ([
+            [$v2, $otherSubject, $until, 0],
+            [$v2, $this->subject, $until, 0],
+            [$v1, $otherSubject, $until, 0],
+            [$v1, $this->subject, null, 0],
+            [$v1, $this->subject, $until, 1],
+        ] as [$version, $subject, $end, $revision]) {
+            self::assertSame('invalid_admin_proof', $assigner->assign(
+                self::SPACE, $key, $version, $subject, $from, $end, $revision, $operation, $proof, $this->evidence,
+            )->rejection);
+        }
+        self::assertSame(2, $this->spaceEpoch());
+        self::assertSame(2, $this->database->table('trf_commands')->count());
+        self::assertSame(0, $this->database->table('trf_assignments')->count());
+        self::assertSame(0, $this->database->table('trf_assignment_revisions')->count());
+
+        self::assertSame(3, $assigner->assign(
+            self::SPACE, $key, $v1, $this->subject, $from, $until, 0, $operation, $proof, $this->evidence,
+        )->policyEpoch);
+        self::assertSame($v1, $this->assignmentsAt('2026-04-15', 3)[0]->plan_version_id);
+        self::assertSame($proof->inputDigest, $this->database->table('trf_commands')
+            ->where('command_kind', AssignPlan::ACTION)->where('operation_key', $operation)->value('input_digest'));
+    }
+
+    public function test_command_sources_have_independent_operation_keys_for_the_same_actor(): void
+    {
+        $key = 'publish-1';
+        $operatorConsole = new Ref('commerce', 'command-source', 'operator-console');
+        $importer = new Ref('commerce', 'command-source', 'importer');
+        $publisher = $this->app->make(PublishPlanVersion::class);
+
+        foreach ([$this->draft(1, self::V1), $this->draft(2, self::V2)] as $index => $draft) {
+            $source = $index === 0 ? $operatorConsole : $importer;
+            $proof = $this->proof(PublishPlanVersion::ACTION, $draft, $key, 1, source: $source);
+            self::assertSame($index + 1, $publisher->publish(self::SPACE, $draft, 1, $key, $proof)->policyEpoch);
+
+            $receipt = $this->database->table('trf_commands')->where('space_id', self::SPACE)
+                ->where('command_kind', PublishPlanVersion::ACTION)->where('operation_key', $key)
+                ->where('source_ref', $source->key())->first();
+            self::assertSame($draft, $receipt?->result_ref);
+            self::assertSame($proof->inputDigest, $receipt->input_digest);
+            self::assertEquals(json_decode($this->actor->key()), json_decode($this->versionRow($draft)->published_by));
+        }
+        $third = $this->store->createDraft(self::SPACE, $this->plan, 3);
+        self::assertSame('operation_key_used', $publisher->publish(
+            self::SPACE, $third, 1, $key, $this->proof(PublishPlanVersion::ACTION, $third, $key, 1, source: $operatorConsole),
+        )->rejection);
+        self::assertSame('draft', $this->versionRow($third)->state);
+        self::assertSame(2, $this->spaceEpoch());
     }
 
     public function test_retroactive_assignment_keeps_both_time_axes_and_the_stable_header(): void
@@ -226,6 +324,15 @@ final class CatalogPostgresTest extends TestCase
         $journal = $this->seedFeature('journal');
         $journalV2 = $this->seedFeature('journal', definitionVersion: 2);
         $when = new DateTimeImmutable('2026-04-15Z');
+        $from = new DateTimeImmutable('2026-04-01Z');
+        $proof = $this->proof(
+            SetOverride::ACTION, 'school-block', 'block-1', 0,
+            input: SetOverride::input($this->subject, $journal, OverrideAction::LocalBlock, $from, null, $this->actor, $this->evidence, 'lesson'),
+        );
+        self::assertSame('invalid_admin_proof', $this->app->make(SetOverride::class)->override(
+            self::SPACE, 'school-block', $this->subject, $journal, OverrideAction::LocalBlock, $from, null,
+            0, 'block-1', $proof, $this->actor, $this->evidence, 'another-context',
+        )->rejection);
         $before = $this->block('school-block', $journal, '2026-04-01', null, 0, 'block-1');
         self::assertSame(1, $before->policyEpoch);
         self::assertSame(0, $this->database->table('trf_assignments')->count());
@@ -447,34 +554,55 @@ final class CatalogPostgresTest extends TestCase
         }
     }
 
-    private function publish(string $id, string $key, int $revision = 1, string $space = self::SPACE): CatalogResult
+    private function publish(string $id, string $key, ?int $revision = null, string $space = self::SPACE): CatalogResult
     {
+        $revision ??= $this->versionRow($id)->draft_revision;
+
         return $this->app->make(PublishPlanVersion::class)->publish(
-            $space, $id, $revision, $key, $this->proof(PublishPlanVersion::ACTION, $id, $key, $space),
+            $space, $id, $revision, $key, $this->proof(PublishPlanVersion::ACTION, $id, $key, $revision, $space),
         );
     }
 
     private function assign(string $key, string $version, string $from, ?string $until, int $revision, string $operation, string $slot = 'default'): CatalogResult
     {
+        $validFrom = new DateTimeImmutable($from.'Z');
+        $validUntil = $until === null ? null : new DateTimeImmutable($until.'Z');
+        $input = AssignPlan::input($version, $this->subject, $validFrom, $validUntil, $this->evidence, slot: $slot);
+
         return $this->app->make(AssignPlan::class)->assign(
-            self::SPACE, $key, $version, $this->subject, new DateTimeImmutable($from.'Z'),
-            $until === null ? null : new DateTimeImmutable($until.'Z'),
-            $revision, $operation, $this->proof(AssignPlan::ACTION, $key, $operation), $this->evidence, slot: $slot,
+            self::SPACE, $key, $version, $this->subject, $validFrom, $validUntil,
+            $revision, $operation, $this->proof(AssignPlan::ACTION, $key, $operation, $revision, input: $input), $this->evidence, slot: $slot,
         );
     }
 
     private function block(string $key, string $feature, string $from, ?string $until, int $revision, string $operation): CatalogResult
     {
+        $validFrom = new DateTimeImmutable($from.'Z');
+        $validUntil = $until === null ? null : new DateTimeImmutable($until.'Z');
+        $input = SetOverride::input(
+            $this->subject, $feature, OverrideAction::LocalBlock, $validFrom, $validUntil, $this->actor, $this->evidence, 'lesson',
+        );
+
         return $this->app->make(SetOverride::class)->override(
-            self::SPACE, $key, $this->subject, $feature, OverrideAction::LocalBlock,
-            new DateTimeImmutable($from.'Z'), $until === null ? null : new DateTimeImmutable($until.'Z'),
-            $revision, $operation, $this->proof(SetOverride::ACTION, $key, $operation), $this->actor, $this->evidence, 'lesson',
+            self::SPACE, $key, $this->subject, $feature, OverrideAction::LocalBlock, $validFrom, $validUntil,
+            $revision, $operation, $this->proof(SetOverride::ACTION, $key, $operation, $revision, input: $input),
+            $this->actor, $this->evidence, 'lesson',
         );
     }
 
-    private function proof(string $action, string $resource, string $key, string $space = self::SPACE): AdminProof
-    {
-        return new AdminProof($this->actor, $space, $action, $resource, $key, new DateTimeImmutable('+5 minutes'));
+    private function proof(
+        string $action,
+        string $resource,
+        string $key,
+        int $revision,
+        string $space = self::SPACE,
+        array $input = [],
+        ?Ref $source = null,
+    ): AdminProof {
+        $source ??= new Ref('commerce', 'command-source', 'test');
+        $digest = AdminProof::digest($this->actor, $source, $space, $action, $resource, $key, $revision, $input);
+
+        return new AdminProof($this->actor, $source, $space, $action, $resource, $key, $digest, new DateTimeImmutable('+5 minutes'));
     }
 
     private function assignmentsAt(string $date, int $epoch): array

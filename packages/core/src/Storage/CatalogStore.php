@@ -117,10 +117,13 @@ final class CatalogStore
             throw new InvalidArgumentException('Catalog mutations need a resource, operation key and nonnegative expected revision.');
         }
 
+        $digest = AdminProof::digest(
+            $adminProof->actor, $adminProof->source, $spaceId, $action, $resource, $operationKey, $expectedRevision, $input,
+        );
         $database = $this->connection();
         try {
             return $database->transaction(function () use (
-                $database, $spaceId, $adminProof, $action, $resource, $operationKey, $expectedRevision, $input, $write,
+                $database, $spaceId, $adminProof, $action, $resource, $operationKey, $digest, $write,
             ): CatalogResult {
                 $timeout = Config::integer('tariffler.lock_timeout_ms', 2000);
                 if ($timeout < 1) {
@@ -135,7 +138,8 @@ final class CatalogStore
                 /** @var string $now */
                 $now = $database->scalar('SELECT clock_timestamp()::text', [], false);
                 if ($adminProof->spaceId !== $spaceId || $adminProof->action !== $action || $adminProof->resource !== $resource
-                    || $adminProof->operationKey !== $operationKey || $adminProof->validUntil <= new DateTimeImmutable($now)) {
+                    || $adminProof->operationKey !== $operationKey || ! hash_equals($digest, $adminProof->inputDigest)
+                    || $adminProof->validUntil <= new DateTimeImmutable($now)) {
                     throw new CatalogRejection('invalid_admin_proof');
                 }
 
@@ -160,16 +164,7 @@ final class CatalogStore
                     VALUES (?, ?, ?, ?, ?, 'succeeded', ?, ?, ?)
                     ON CONFLICT (space_id, source_ref, command_kind, operation_key) DO NOTHING
                     SQL, [
-                    $spaceId, $adminProof->actor->key(), $action, $operationKey,
-                    CanonicalJson::digest([
-                        'digest_version' => 1,
-                        'space_id' => $spaceId,
-                        'actor' => $adminProof->actor,
-                        'kind' => $action,
-                        'resource' => $resource,
-                        'expected_revision' => $expectedRevision,
-                        'input' => (object) $input,
-                    ]),
+                    $spaceId, $adminProof->source->key(), $action, $operationKey, $digest,
                     $resultRef, $recordedAt, $epoch,
                 ]);
                 if ($insert === 0) {

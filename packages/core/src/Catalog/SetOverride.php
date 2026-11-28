@@ -42,32 +42,15 @@ final readonly class SetOverride
         ?array $value = null,
         int $priority = 0,
     ): CatalogResult {
-        $valid = CatalogStore::validRange($validFrom, $validUntil);
-        if ($serviceContext === '' || ($action === OverrideAction::LocalBlock ? $value !== null : $assignmentId === null)) {
-            throw new InvalidArgumentException('Invalid override context, assignment or value.');
-        }
-        $rule = match ($action) {
-            OverrideAction::LocalBlock => null,
-            OverrideAction::NarrowLimit => BuiltinFeatureEvaluator::overrideRule($value, RuleState::Limited),
-            OverrideAction::ReplaceRule => BuiltinFeatureEvaluator::overrideRule($value),
-        };
-        $ruleValue = $rule === null ? null : ['rule_state' => $rule->ruleState->value, 'limit_minor' => $rule->limitMinor];
-        $fields = [
-            'target_ref' => $target,
-            'service_context' => $serviceContext,
-            'feature_id' => $featureId,
-            'priority' => $priority,
-            'assignment_id' => $assignmentId,
-            'action' => $action->value,
-            'authority_ref' => $authorityRef,
-            'evidence_ref' => $evidenceRef,
-        ];
+        $input = self::input(
+            $target, $featureId, $action, $validFrom, $validUntil, $authorityRef, $evidenceRef,
+            $serviceContext, $assignmentId, $value, $priority,
+        );
 
         return $this->store->mutate(
-            $spaceId, $adminProof, self::ACTION, $overrideKey, $operationKey, $expectedRevision,
-            [...$fields, 'value' => $ruleValue, 'valid' => $valid],
+            $spaceId, $adminProof, self::ACTION, $overrideKey, $operationKey, $expectedRevision, $input,
             function (PostgresConnection $database, int $epoch, string $recordedAt) use (
-                $spaceId, $overrideKey, $featureId, $assignmentId, $expectedRevision, $fields, $valid, $rule, $ruleValue,
+                $spaceId, $overrideKey, $featureId, $assignmentId, $expectedRevision, $input,
             ): string {
                 /** @var string|null $kind */
                 $kind = $database->table('trf_features')->where('space_id', $spaceId)->where('id', $featureId)
@@ -79,17 +62,66 @@ final readonly class SetOverride
                     ->where('space_id', $spaceId)->where('id', $assignmentId)->exists()) {
                     throw new CatalogRejection('assignment_unavailable');
                 }
+
+                $rule = $input['value'];
                 if ($rule !== null) {
-                    PlanTermView::validateKind(FeatureKind::from($kind), $rule->ruleState);
+                    PlanTermView::validateKind(FeatureKind::from($kind), RuleState::from($rule['rule_state']));
                 }
 
+                $valid = $input['valid'];
+                unset($input['valid']);
+                $input['value'] = $rule === null ? null : CanonicalJson::encode($rule);
+
                 return $this->store->replaceSegments(
-                    $database, 'trf_overrides', $spaceId, $overrideKey, $expectedRevision, [
-                        ...array_map(static fn ($value) => $value instanceof Ref ? $value->key() : $value, $fields),
-                        'value' => $ruleValue === null ? null : CanonicalJson::encode($ruleValue),
-                    ], $valid, $epoch, $recordedAt,
+                    $database, 'trf_overrides', $spaceId, $overrideKey, $expectedRevision,
+                    array_map(static fn ($value) => $value instanceof Ref ? $value->key() : $value, $input), $valid, $epoch, $recordedAt,
                 );
             },
         );
+    }
+
+    /**
+     * Build the override input to authorize and pass to AdminProof::digest().
+     *
+     * @param  array{rule_state?: string, limit_minor?: ?string}|null  $value
+     * @return array{valid: string, value: ?array{rule_state: string, limit_minor: ?string}, target_ref: Ref,
+     *     service_context: ?string, feature_id: string, priority: int, assignment_id: ?string,
+     *     action: string, authority_ref: Ref, evidence_ref: Ref}
+     */
+    public static function input(
+        Ref $target,
+        string $featureId,
+        OverrideAction $action,
+        DateTimeImmutable $validFrom,
+        ?DateTimeImmutable $validUntil,
+        Ref $authorityRef,
+        Ref $evidenceRef,
+        ?string $serviceContext = null,
+        ?string $assignmentId = null,
+        ?array $value = null,
+        int $priority = 0,
+    ): array {
+        $valid = CatalogStore::validRange($validFrom, $validUntil);
+        if ($serviceContext === '' || ($action === OverrideAction::LocalBlock ? $value !== null : $assignmentId === null)) {
+            throw new InvalidArgumentException('Invalid override context, assignment or value.');
+        }
+        $rule = match ($action) {
+            OverrideAction::LocalBlock => null,
+            OverrideAction::NarrowLimit => BuiltinFeatureEvaluator::overrideRule($value, RuleState::Limited),
+            OverrideAction::ReplaceRule => BuiltinFeatureEvaluator::overrideRule($value),
+        };
+
+        return [
+            'valid' => $valid,
+            'value' => $rule === null ? null : ['rule_state' => $rule->ruleState->value, 'limit_minor' => $rule->limitMinor],
+            'target_ref' => $target,
+            'service_context' => $serviceContext,
+            'feature_id' => $featureId,
+            'priority' => $priority,
+            'assignment_id' => $assignmentId,
+            'action' => $action->value,
+            'authority_ref' => $authorityRef,
+            'evidence_ref' => $evidenceRef,
+        ];
     }
 }

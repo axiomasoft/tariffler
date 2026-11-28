@@ -32,8 +32,12 @@ try {
     }
 
     $publish = static function (string $version, string $key) use ($publisher, $space) {
+        $actor = new Ref('commerce', 'operator', 'catalog-admin');
+        $source = new Ref('commerce', 'command-source', 'test');
+
         return $publisher->publish($space, $version, 3, $key, new AdminProof(
-            new Ref('commerce', 'operator', 'catalog-admin'), $space, PublishPlanVersion::ACTION, $version, $key,
+            $actor, $source, $space, PublishPlanVersion::ACTION, $version, $key,
+            AdminProof::digest($actor, $source, $space, PublishPlanVersion::ACTION, $version, $key, 3),
             new DateTimeImmutable('+5 minutes'),
         ));
     };

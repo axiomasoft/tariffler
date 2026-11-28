@@ -262,7 +262,10 @@ return new class extends Migration
                     RAISE EXCEPTION 'Invalid plan version transition' USING ERRCODE = '55000';
                 END IF;
 
-                IF NEW.base_version_id IS NOT NULL THEN
+                IF NEW.base_version_id IS NOT NULL AND (
+                    TG_OP = 'INSERT' OR (NEW.space_id, NEW.base_version_id, NEW.state)
+                        IS DISTINCT FROM (OLD.space_id, OLD.base_version_id, OLD.state)
+                ) THEN
                     EXECUTE format('SELECT state FROM %I.%I WHERE space_id = $1 AND id = $2 FOR SHARE', TG_TABLE_SCHEMA, TG_TABLE_NAME)
                         INTO base_state USING NEW.space_id, NEW.base_version_id;
                     IF base_state IS DISTINCT FROM 'published' THEN
@@ -281,6 +284,10 @@ return new class extends Migration
             CREATE FUNCTION {trf_guard_plan_term}() RETURNS trigger LANGUAGE plpgsql AS $$
             DECLARE
                 parent_state text;
+                advance_revision text := format(
+                    'UPDATE %I.%I SET draft_revision = draft_revision + 1 WHERE space_id = $1 AND id = $2',
+                    TG_TABLE_SCHEMA, TG_ARGV[0]
+                );
             BEGIN
                 IF TG_OP <> 'INSERT' THEN
                     EXECUTE format('SELECT state FROM %I.%I WHERE space_id = $1 AND id = $2 FOR NO KEY UPDATE', TG_TABLE_SCHEMA, TG_ARGV[0])
@@ -288,19 +295,23 @@ return new class extends Migration
                     IF parent_state IS DISTINCT FROM 'draft' THEN
                         RAISE EXCEPTION 'Published plan terms are immutable' USING ERRCODE = '55000';
                     END IF;
+                    EXECUTE advance_revision USING OLD.space_id, OLD.version_id;
                 END IF;
 
                 IF TG_OP = 'DELETE' THEN
                     RETURN OLD;
                 END IF;
 
-                EXECUTE format('SELECT state FROM %I.%I WHERE space_id = $1 AND id = $2 FOR NO KEY UPDATE', TG_TABLE_SCHEMA, TG_ARGV[0])
-                    INTO parent_state USING NEW.space_id, NEW.version_id;
-                IF parent_state IS NULL THEN
-                    RAISE EXCEPTION 'Term parent version must exist in the same space' USING ERRCODE = '23503';
-                END IF;
-                IF parent_state <> 'draft' THEN
-                    RAISE EXCEPTION 'Published plan terms are immutable' USING ERRCODE = '55000';
+                IF TG_OP = 'INSERT' OR (NEW.space_id, NEW.version_id) IS DISTINCT FROM (OLD.space_id, OLD.version_id) THEN
+                    EXECUTE format('SELECT state FROM %I.%I WHERE space_id = $1 AND id = $2 FOR NO KEY UPDATE', TG_TABLE_SCHEMA, TG_ARGV[0])
+                        INTO parent_state USING NEW.space_id, NEW.version_id;
+                    IF parent_state IS NULL THEN
+                        RAISE EXCEPTION 'Term parent version must exist in the same space' USING ERRCODE = '23503';
+                    END IF;
+                    IF parent_state <> 'draft' THEN
+                        RAISE EXCEPTION 'Published plan terms are immutable' USING ERRCODE = '55000';
+                    END IF;
+                    EXECUTE advance_revision USING NEW.space_id, NEW.version_id;
                 END IF;
                 EXECUTE format('SELECT 1 FROM %I.%I WHERE space_id = $1 AND id = $2 FOR SHARE', TG_TABLE_SCHEMA, TG_ARGV[1])
                     USING NEW.space_id, NEW.feature_id;

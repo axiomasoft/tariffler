@@ -43,6 +43,64 @@ final readonly class AssignPlan
         ?Ref $overageBasis = null,
         ?Ref $payer = null,
     ): CatalogResult {
+        $input = self::input(
+            $versionId, $subject, $validFrom, $validUntil, $evidenceRef, $serviceContext, $slot, $priority,
+            $fundingMode, $agreement, $agreementRevision, $component, $includedBasis, $overageBasis, $payer,
+        );
+
+        return $this->store->mutate(
+            $spaceId, $adminProof, self::ACTION, $assignmentKey, $operationKey, $expectedRevision, $input,
+            function (PostgresConnection $database, int $epoch, string $recordedAt) use (
+                $spaceId, $assignmentKey, $versionId, $expectedRevision, $input,
+            ): string {
+                $version = $this->store->version($database, $spaceId, $versionId, lock: true);
+                if ($version === null || $version->state !== PlanVersionState::Published->value) {
+                    throw new CatalogRejection('version_unavailable');
+                }
+
+                /** @var string|null $id */
+                $id = $database->table('trf_assignments')->where('space_id', $spaceId)->where('assignment_key', $assignmentKey)->value('id');
+                if ($id === null) {
+                    $id = (string) Str::uuid();
+                    $database->table('trf_assignments')->insert(['space_id' => $spaceId, 'id' => $id, 'assignment_key' => $assignmentKey]);
+                }
+
+                $valid = $input['valid'];
+                unset($input['valid']);
+                $this->store->replaceSegments(
+                    $database, 'trf_assignment_revisions', $spaceId, $id, $expectedRevision,
+                    array_map(static fn ($value) => $value instanceof Ref ? $value->key() : $value, $input), $valid, $epoch, $recordedAt,
+                );
+
+                return $id;
+            },
+        );
+    }
+
+    /**
+     * Build the assignment input to authorize and pass to AdminProof::digest().
+     *
+     * @return array{valid: string, subject_ref: Ref, service_context: ?string, slot: string, plan_version_id: string,
+     *     priority: int, funding_mode: string, agreement_ref: ?Ref, agreement_revision: ?string, component_ref: ?Ref,
+     *     included_basis_ref: ?Ref, overage_basis_ref: ?Ref, payer_ref: ?Ref, evidence_ref: Ref}
+     */
+    public static function input(
+        string $versionId,
+        Ref $subject,
+        DateTimeImmutable $validFrom,
+        ?DateTimeImmutable $validUntil,
+        Ref $evidenceRef,
+        ?string $serviceContext = null,
+        string $slot = 'default',
+        int $priority = 0,
+        FundingMode $fundingMode = FundingMode::None,
+        ?Ref $agreement = null,
+        ?string $agreementRevision = null,
+        ?Ref $component = null,
+        ?Ref $includedBasis = null,
+        ?Ref $overageBasis = null,
+        ?Ref $payer = null,
+    ): array {
         $valid = CatalogStore::validRange($validFrom, $validUntil);
         if ($serviceContext === '' || $slot === '' || $fundingMode === FundingMode::Delegated
             || (($overageBasis === null) !== ($payer === null))
@@ -51,7 +109,8 @@ final readonly class AssignPlan
             throw new InvalidArgumentException('Invalid direct assignment context, slot or funding.');
         }
 
-        $fields = [
+        return [
+            'valid' => $valid,
             'subject_ref' => $subject,
             'service_context' => $serviceContext,
             'slot' => $slot,
@@ -66,31 +125,5 @@ final readonly class AssignPlan
             'payer_ref' => $payer,
             'evidence_ref' => $evidenceRef,
         ];
-
-        return $this->store->mutate(
-            $spaceId, $adminProof, self::ACTION, $assignmentKey, $operationKey, $expectedRevision, [...$fields, 'valid' => $valid],
-            function (PostgresConnection $database, int $epoch, string $recordedAt) use (
-                $spaceId, $assignmentKey, $versionId, $expectedRevision, $fields, $valid,
-            ): string {
-                $version = $this->store->version($database, $spaceId, $versionId, lock: true);
-                if ($version === null || $version->state !== PlanVersionState::Published->value) {
-                    throw new CatalogRejection('version_unavailable');
-                }
-
-                /** @var string|null $id */
-                $id = $database->table('trf_assignments')->where('space_id', $spaceId)->where('assignment_key', $assignmentKey)->value('id');
-                if ($id === null) {
-                    $id = (string) Str::uuid();
-                    $database->table('trf_assignments')->insert(['space_id' => $spaceId, 'id' => $id, 'assignment_key' => $assignmentKey]);
-                }
-
-                $this->store->replaceSegments(
-                    $database, 'trf_assignment_revisions', $spaceId, $id, $expectedRevision,
-                    array_map(static fn ($value) => $value instanceof Ref ? $value->key() : $value, $fields), $valid, $epoch, $recordedAt,
-                );
-
-                return $id;
-            },
-        );
     }
 }
