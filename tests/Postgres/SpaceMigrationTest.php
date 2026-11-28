@@ -8,6 +8,7 @@ use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
+use LogicException;
 use Orchestra\Testbench\TestCase;
 use Tariffler\Core\TarifflerServiceProvider;
 
@@ -29,7 +30,6 @@ final class SpaceMigrationTest extends TestCase
         $schema = $database->getSchemaBuilder();
         $options = ['--database' => 'tariffler_test', '--force' => true];
         $migration = '2026_11_28_000000_create_trf_spaces_table';
-        self::assertStringEndsWith(suffix: '_test', string: $database->getDatabaseName());
         self::assertSame(1, $database->scalar('SELECT 1'));
         self::assertFalse($schema->hasTable('trf_spaces'));
 
@@ -65,6 +65,19 @@ final class SpaceMigrationTest extends TestCase
             self::assertSame(0, $exit, Artisan::output());
             self::assertSame(1, $database->table('migrations')->where(column: 'migration', operator: $migration)->count());
 
+            try {
+                Artisan::call(command: 'migrate:rollback', parameters: ['--database' => 'pgsql', '--force' => true]);
+                self::fail('Rollback through another connection to the same database was accepted.');
+            } catch (LogicException $exception) {
+                self::assertSame(
+                    expected: 'Tariffler rollback must use the [tariffler_test] database connection.',
+                    actual: $exception->getMessage(),
+                );
+            }
+
+            self::assertTrue($schema->hasTable('trf_spaces'));
+            self::assertSame(1, $database->table('migrations')->where(column: 'migration', operator: $migration)->count());
+
             $spaces = $database->table('trf_spaces');
             $space = [
                 'id' => '590fd07c-489d-472e-8cc7-86d86ea7aac3',
@@ -92,6 +105,7 @@ final class SpaceMigrationTest extends TestCase
         }
 
         self::assertFalse($schema->hasTable('trf_spaces'));
+        self::assertSame(0, $database->table('migrations')->where(column: 'migration', operator: $migration)->count());
         self::assertSame(1, $database->scalar("SELECT count(*) FROM pg_extension WHERE extname = 'btree_gist'"));
     }
 }

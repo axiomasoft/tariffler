@@ -48,8 +48,12 @@ return new class extends Migration
 
     public function down(): void
     {
-        if ($this->shouldRun()) {
-            DB::connection()->getSchemaBuilder()->dropIfExists('trf_spaces');
+        if (! $this->shouldRun()) {
+            $connection = Config::string('tariffler.connection');
+
+            throw new LogicException("Tariffler rollback must use the [{$connection}] database connection.");
         }
+
+        DB::connection()->getSchemaBuilder()->dropIfExists('trf_spaces');
     }
 };
