@@ -1,0 +1,49 @@
+{
+  "task": "E7.2",
+  "spec": "../specs/E7/E7.2.md",
+  "cases": [
+    {
+      "id": "E7.2/remote-ahead",
+      "given": {
+        "backup_out_through": 10,
+        "remote_already_accepted": 11,
+        "local_after_restore": 10
+      },
+      "when": [
+        "сверить ключ и digest 11",
+        "повторить idempotent delivery",
+        "открыть writer"
+      ],
+      "expect": {
+        "remote_new_effects": 0,
+        "common_through": 11,
+        "duplicate_money_rows": 0
+      }
+    },
+    {
+      "id": "E7.2/load",
+      "given": {
+        "workers": 8,
+        "operations_per_worker": 100,
+        "single_hot_pool": true
+      },
+      "when": [
+        "выполнить 800 попыток",
+        "сопоставить commits, отказы и технические исходы"
+      ],
+      "expect": {
+        "classified_attempts": 800,
+        "negative_free": false,
+        "unexplained_projection_differences": 0,
+        "metrics_required": [
+          "lock_wait",
+          "throughput",
+          "retry",
+          "timeout",
+          "p95",
+          "p99"
+        ]
+      }
+    }
+  ]
+}

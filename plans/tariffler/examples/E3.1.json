@@ -1,0 +1,66 @@
+{
+  "task": "E3.1",
+  "spec": "../specs/E3/E3.1.md",
+  "cases": [
+    {
+      "id": "E3.1/eligibility",
+      "given": {
+        "november_grant": "100",
+        "expires": "2026-12-01T00:00:00Z",
+        "permanent": "40",
+        "december_grant": "60",
+        "school_month_limit": "120"
+      },
+      "when": [
+        "remaining 15 ноября",
+        "remaining 2 декабря без sweeper"
+      ],
+      "expect": {
+        "eligible": [
+          "140",
+          "100"
+        ],
+        "school_available": [
+          "120",
+          "100"
+        ]
+      }
+    },
+    {
+      "id": "E3.1/transfer",
+      "given": {
+        "donor": "100",
+        "school": "0",
+        "quantity": "30",
+        "expiry": "2026-12-01"
+      },
+      "when": [
+        "transfer T",
+        "повтор T",
+        "израсходовать 5 из школьной партии"
+      ],
+      "expect": {
+        "donor_remaining": "70",
+        "school_remaining": "25",
+        "transfer_pairs": 1,
+        "recipient_expiry": "2026-12-01"
+      }
+    },
+    {
+      "id": "E3.1/replace",
+      "given": {
+        "original": "G",
+        "pool": "P",
+        "approved_amendment": "A1"
+      },
+      "when": [
+        "issue replacement дважды",
+        "повторить с чужим пулом"
+      ],
+      "expect": {
+        "replacement_grants": 1,
+        "cross_pool": "rejected"
+      }
+    }
+  ]
+}

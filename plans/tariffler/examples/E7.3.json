@@ -1,0 +1,43 @@
+{
+  "task": "E7.3",
+  "spec": "../specs/E7/E7.3.md",
+  "cases": [
+    {
+      "id": "E7.3/partial-release",
+      "given": {
+        "core_matrix": "green",
+        "restore": "green",
+        "seconds_fixed": "qualified",
+        "token_contract": "pending",
+        "Edufy_wave": "shadow"
+      },
+      "when": [
+        "собрать решение кандидата"
+      ],
+      "expect": {
+        "core": "eligible",
+        "seconds_fixed": "eligible",
+        "paid_token": "waiting_for_E5.4",
+        "edufy_live": "waiting_for_wave_owner"
+      }
+    },
+    {
+      "id": "E7.3/changed-candidate",
+      "given": {
+        "review_head": "A",
+        "current_head": "B",
+        "last_complete_ci_head": "A"
+      },
+      "when": [
+        "проверить доказательства для выпуска B"
+      ],
+      "expect": {
+        "B_accepted": false,
+        "required": [
+          "CI for B",
+          "primary review for B"
+        ]
+      }
+    }
+  ]
+}

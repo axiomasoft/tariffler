@@ -1,0 +1,66 @@
+{
+  "task": "E5.4",
+  "spec": "../specs/E5/E5.4.md",
+  "cases": [
+    {
+      "id": "E5.4/original",
+      "given": {
+        "pool": "1000",
+        "A": "800",
+        "B": "500",
+        "cap": "300",
+        "kopecks_per_1000": "200"
+      },
+      "when": [
+        "settle A и B",
+        "freeze",
+        "book",
+        "issue"
+      ],
+      "expect": {
+        "physical": "1300",
+        "included": "1000",
+        "billable": "300",
+        "M1_kopecks": "60",
+        "billable_lines": 1
+      }
+    },
+    {
+      "id": "E5.4/after-move",
+      "given": {
+        "old_account": "M1",
+        "current_account": "M2",
+        "original_invoice": "INV-1",
+        "billable_rev1": "300"
+      },
+      "when": [
+        "correct факт B с 500 до 450",
+        "доставить rev2 дважды"
+      ],
+      "expect": {
+        "export_quantity": "250",
+        "M1_total_kopecks": "50",
+        "M1_note_kopecks": "-10",
+        "M2_kopecks": "0",
+        "new_credit_notes": 1,
+        "original_invoice_unchanged": true
+      }
+    },
+    {
+      "id": "E5.4/unqualified",
+      "given": {
+        "remaining_included": "200",
+        "B_request": "500",
+        "token_route": false
+      },
+      "when": [
+        "reserve B"
+      ],
+      "expect": {
+        "result": "rejected",
+        "remaining_included": "200",
+        "external_dispatches": 0
+      }
+    }
+  ]
+}

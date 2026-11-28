@@ -1,0 +1,74 @@
+{
+  "task": "E4.1",
+  "spec": "../specs/E4/E4.1.md",
+  "cases": [
+    {
+      "id": "E4.1/inclusive-cache",
+      "given": {
+        "input_total": "600",
+        "cache_read_included": "100",
+        "output": "200",
+        "attempt": "p1"
+      },
+      "when": [
+        "принять финал дважды"
+      ],
+      "expect": {
+        "ordinary_input": "500",
+        "cached_input": "100",
+        "output": "200",
+        "physical_total": "800",
+        "facts": 1
+      }
+    },
+    {
+      "id": "E4.1/fallback",
+      "given": {
+        "work": "w",
+        "attempts": [
+          "p1",
+          "p2"
+        ],
+        "retry_paid_by": "platform"
+      },
+      "when": [
+        "обе попытки действительно выполнены"
+      ],
+      "expect": {
+        "physical_attempts": 2,
+        "cost_entries": 2,
+        "extra_customer_charges": 0
+      }
+    },
+    {
+      "id": "E4.1/no-final",
+      "given": {
+        "state": "dispatching",
+        "last_chunk": "partial",
+        "final_evidence": null
+      },
+      "when": [
+        "прервать stream",
+        "истёк lease"
+      ],
+      "expect": {
+        "state": "pending_reconciliation",
+        "release": false,
+        "customer_final_charge": false
+      }
+    },
+    {
+      "id": "E4.1/unbounded",
+      "given": {
+        "hard_limit": true,
+        "model_enforces_output_bound": false
+      },
+      "when": [
+        "authorize new provider request"
+      ],
+      "expect": {
+        "dispatches": 0
+      }
+    }
+  ]
+}

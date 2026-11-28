@@ -1,0 +1,65 @@
+{
+  "task": "E5.3",
+  "spec": "../specs/E5/E5.3.md",
+  "cases": [
+    {
+      "id": "E5.3/versions",
+      "given": {
+        "unit": "token",
+        "old_revision": "2026-10",
+        "new_revision": "согласована владельцем"
+      },
+      "when": [
+        "декодировать старую fact.v1",
+        "проверить старую цепочку до цены",
+        "проверить новую цепочку"
+      ],
+      "expect": {
+        "old_v1_decodes": true,
+        "old_paid_end_to_end": false,
+        "new_paid_end_to_end": true
+      }
+    },
+    {
+      "id": "E5.3/rounding",
+      "given": {
+        "unit": "token",
+        "unit_price_kopecks_per_1000": "200",
+        "rounding": "HALF_EVEN",
+        "quantities": [
+          "300",
+          "250",
+          "253"
+        ]
+      },
+      "when": [
+        "rating исходного периода"
+      ],
+      "expect": {
+        "rounded_kopecks": [
+          "60",
+          "50",
+          "51"
+        ],
+        "first_correction_kopecks": "-10"
+      }
+    },
+    {
+      "id": "E5.3/zero-revision",
+      "given": {
+        "rev1_quantity": "300",
+        "rev2_quantity": "0",
+        "same_fact": true
+      },
+      "when": [
+        "отправить обе ревизии в квалифицированном профиле",
+        "повторить rev2"
+      ],
+      "expect": {
+        "effective_quantity": "0",
+        "new_corrections": 1,
+        "duplicate_new_effects": 0
+      }
+    }
+  ]
+}

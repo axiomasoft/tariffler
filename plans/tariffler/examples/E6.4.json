@@ -1,0 +1,55 @@
+{
+  "task": "E6.4",
+  "spec": "../specs/E6/E6.4.md",
+  "cases": [
+    {
+      "id": "E6.4/split-pool",
+      "given": {
+        "unit": "1/10000 credit",
+        "purchased_free": "70000",
+        "grant_free": "20000",
+        "held_old": "10000"
+      },
+      "when": [
+        "изолировать held",
+        "перенести две свободные партии"
+      ],
+      "expect": {
+        "new_free": "90000",
+        "old_held": "10000",
+        "free_lots": 2,
+        "opening_total": "100000"
+      }
+    },
+    {
+      "id": "E6.4/late-release",
+      "given": {
+        "old_hold": "H1",
+        "released_minor": "10000",
+        "freed_part_transferred": true
+      },
+      "when": [
+        "доставить дельту дважды из-за потери ACK"
+      ],
+      "expect": {
+        "linked_delta_count": 1,
+        "receiver_increment_minor": "10000",
+        "release_owner": "Commerce"
+      }
+    },
+    {
+      "id": "E6.4/unproven",
+      "given": {
+        "unknown_hold": true,
+        "free_amount_proven": false
+      },
+      "when": [
+        "решить допуск пула к передаче"
+      ],
+      "expect": {
+        "writer": "Commerce",
+        "transferred": "0"
+      }
+    }
+  ]
+}

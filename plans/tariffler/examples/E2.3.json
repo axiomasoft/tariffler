@@ -1,0 +1,59 @@
+{
+  "task": "E2.3",
+  "spec": "../specs/E2/E2.3.md",
+  "cases": [
+    {
+      "id": "E2.3/cardinality",
+      "given": {
+        "requires_context": true,
+        "counts": [
+          0,
+          1,
+          2
+        ]
+      },
+      "when": [
+        "вызвать decide без контекста для каждого количества"
+      ],
+      "expect": {
+        "reasons": [
+          "context_required",
+          "context_required",
+          "context_required"
+        ],
+        "reservations": 0
+      }
+    },
+    {
+      "id": "E2.3/self-pay",
+      "given": {
+        "direct_payer": "private-B",
+        "sponsor_candidate": "M1",
+        "mode": "self_pay"
+      },
+      "when": [
+        "decide school"
+      ],
+      "expect": {
+        "payer": "private-B",
+        "delegated_searches": 0
+      }
+    },
+    {
+      "id": "E2.3/local-veto",
+      "given": {
+        "block_subject": "B",
+        "has_direct_assignment": false,
+        "old_sponsor": "M1"
+      },
+      "when": [
+        "сменить спонсора на M2",
+        "decide B"
+      ],
+      "expect": {
+        "outcome": "deny/local_block",
+        "overage_lines": 0
+      }
+    }
+  ]
+}

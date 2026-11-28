@@ -1,0 +1,54 @@
+{
+  "task": "E6.3",
+  "spec": "../specs/E6/E6.3.md",
+  "cases": [
+    {
+      "id": "E6.3/cross-cut",
+      "given": {
+        "old_key": "u1",
+        "T_cutover": 100,
+        "owner_at_99": "Commerce",
+        "owner_after_100": "Tariffler"
+      },
+      "when": [
+        "повторить u1 при 101",
+        "создать u2 при 101",
+        "вернуть u1 при 102"
+      ],
+      "expect": {
+        "retry_u1": "Commerce",
+        "new_u2": "Tariffler",
+        "refund_u1": "Commerce"
+      }
+    },
+    {
+      "id": "E6.3/two-submitters",
+      "given": {
+        "key": "same",
+        "digest": "d",
+        "concurrent": 2
+      },
+      "when": [
+        "маршрутизировать оба запроса"
+      ],
+      "expect": {
+        "owner_rows": 1,
+        "economic_effects": 1
+      }
+    },
+    {
+      "id": "E6.3/separate-units",
+      "given": {
+        "legacy_wallet": "ai_credits",
+        "new_pool": "token"
+      },
+      "when": [
+        "включить новый токенный профиль"
+      ],
+      "expect": {
+        "legacy_writer": "Commerce",
+        "legacy_credit_transfers": 0
+      }
+    }
+  ]
+}

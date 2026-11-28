@@ -1,0 +1,40 @@
+{
+  "task": "E6.8",
+  "spec": "../specs/E6/E6.8.md",
+  "cases": [
+    {
+      "id": "E6.8/reverse-free",
+      "given": {
+        "free_minor": "60000",
+        "held_minor": "10000",
+        "new_authorized_import": true
+      },
+      "when": [
+        "перенести свободное",
+        "старый владелец подтверждает release",
+        "потерять ACK и повторить"
+      ],
+      "expect": {
+        "initial_transfer": "60000",
+        "linked_delta": "10000",
+        "receiver_final_free": "70000",
+        "delta_effects": 1
+      }
+    },
+    {
+      "id": "E6.8/inv50",
+      "given": {
+        "public_operation_for_origin": false,
+        "remaining_minor": "10000"
+      },
+      "when": [
+        "пробовать обратную передачу"
+      ],
+      "expect": {
+        "transfer": "blocked",
+        "fabricated_purchases": 0,
+        "original_owner_kept": true
+      }
+    }
+  ]
+}

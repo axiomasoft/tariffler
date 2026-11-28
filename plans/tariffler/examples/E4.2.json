@@ -1,0 +1,85 @@
+{
+  "task": "E4.2",
+  "spec": "../specs/E4/E4.2.md",
+  "cases": [
+    {
+      "id": "E4.2/last-seat",
+      "given": {
+        "capacity": 50,
+        "active": 49
+      },
+      "when": [
+        "два независимых acquire одновременно",
+        "release победителя дважды",
+        "новое acquire"
+      ],
+      "expect": {
+        "initial_winners": 1,
+        "after_duplicate_release": 49,
+        "after_new_acquire": 50
+      }
+    },
+    {
+      "id": "E4.2/three-levels",
+      "given": {
+        "levels_gib": [
+          10,
+          30,
+          5
+        ],
+        "durations_seconds": [
+          60,
+          60,
+          60
+        ]
+      },
+      "when": [
+        "finalize 180s window"
+      ],
+      "expect": {
+        "integral_gib_seconds": 2700,
+        "average_bytes": "16106127360",
+        "peak_bytes": "32212254720",
+        "latest_bytes": "5368709120"
+      }
+    },
+    {
+      "id": "E4.2/two-windows",
+      "given": {
+        "windows": [
+          "[0,10)",
+          "[10,20)"
+        ],
+        "initial_bytes": "10",
+        "next_at_second": 15,
+        "next_level_bytes": "20"
+      },
+      "when": [
+        "поздний уровень 30 с секунды 5",
+        "пересчитать оба окна после полного входа"
+      ],
+      "expect": {
+        "dirty_windows": 2,
+        "averages_bytes": [
+          "20",
+          "25"
+        ],
+        "same_fact_id_per_window": true
+      }
+    },
+    {
+      "id": "E4.2/missing-baseline",
+      "given": {
+        "has_opening_level": false,
+        "has_attested_zero": false
+      },
+      "when": [
+        "seal gauge"
+      ],
+      "expect": {
+        "sealed": false,
+        "assumed_zero": false
+      }
+    }
+  ]
+}

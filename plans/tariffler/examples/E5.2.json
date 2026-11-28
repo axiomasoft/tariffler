@@ -1,0 +1,68 @@
+{
+  "task": "E5.2",
+  "spec": "../specs/E5/E5.2.md",
+  "cases": [
+    {
+      "id": "E5.2/positive-money",
+      "given": {
+        "seconds": "2700",
+        "kopecks_per_second": "2",
+        "fixed_report_kopecks": "700",
+        "tax": "0",
+        "currency": "RUB"
+      },
+      "when": [
+        "принять оба акта",
+        "закрыть",
+        "оценить и провести дважды"
+      ],
+      "expect": {
+        "lesson_kopecks": "5400",
+        "report_kopecks": "700",
+        "total_kopecks": "6100",
+        "billable_bases": 2
+      }
+    },
+    {
+      "id": "E5.2/source-sequence",
+      "given": {
+        "source": "S",
+        "periods": [
+          "nov",
+          "dec"
+        ],
+        "last_evidence_seq": 10
+      },
+      "when": [
+        "опубликовать первые поколения обоих окон",
+        "повторить ноябрь после потери ACK"
+      ],
+      "expect": {
+        "distinct_evidence_seq": [
+          11,
+          12
+        ],
+        "new_numbers_on_retry": 0
+      }
+    },
+    {
+      "id": "E5.2/incomplete-groups",
+      "given": {
+        "expected_groups": [
+          "G1",
+          "G2"
+        ],
+        "attested": [
+          "G1"
+        ]
+      },
+      "when": [
+        "запросить complete"
+      ],
+      "expect": {
+        "source_complete": false,
+        "freeze_allowed": false
+      }
+    }
+  ]
+}

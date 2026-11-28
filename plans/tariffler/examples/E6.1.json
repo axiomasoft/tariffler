@@ -1,0 +1,63 @@
+{
+  "task": "E6.1",
+  "spec": "../specs/E6/E6.1.md",
+  "cases": [
+    {
+      "id": "E6.1/two-holders",
+      "given": {
+        "request": {
+          "school_id": "S",
+          "user_id": "U"
+        },
+        "legacy_morph": "сохранённый школьный alias"
+      },
+      "when": [
+        "исполнить действующий resolver",
+        "снять соответствие"
+      ],
+      "expect": {
+        "holder": "school:S",
+        "mappings": 1
+      }
+    },
+    {
+      "id": "E6.1/watermark",
+      "given": {
+        "watermark": 80,
+        "source_positions": [
+          79,
+          80,
+          81
+        ],
+        "credit_scale": 10000
+      },
+      "when": [
+        "выгрузить снимок дважды"
+      ],
+      "expect": {
+        "included_positions": [
+          79,
+          80
+        ],
+        "replay_from": 81,
+        "repeat_digest_equal": true
+      }
+    },
+    {
+      "id": "E6.1/unmapped",
+      "given": {
+        "source_row": "credit-47",
+        "holder_mapping": null
+      },
+      "when": [
+        "подготовить инвентаризацию"
+      ],
+      "expect": {
+        "unresolved_rows": [
+          "credit-47"
+        ],
+        "fabricated_holders": 0
+      }
+    }
+  ]
+}

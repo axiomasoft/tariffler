@@ -1,0 +1,49 @@
+{
+  "task": "E2.2",
+  "spec": "../specs/E2/E2.2.md",
+  "cases": [
+    {
+      "id": "E2.2/parent-revoked",
+      "given": {
+        "adults": [
+          "P1",
+          "P2"
+        ],
+        "child": "C",
+        "home_pool": "F"
+      },
+      "when": [
+        "отозвать P1/C",
+        "объяснить старую операцию от P1",
+        "проверить доступ P2"
+      ],
+      "expect": {
+        "p1": "deny/authority_revoked",
+        "p2": "allow",
+        "p1_disclosed_rows": 0
+      }
+    },
+    {
+      "id": "E2.2/stream-gap",
+      "given": {
+        "school_A_seen": 10,
+        "school_B_seen": 20
+      },
+      "when": [
+        "получить A:12 раньше 11",
+        "проверить A и B",
+        "восстановить A:11–12"
+      ],
+      "expect": {
+        "before": {
+          "A": "unresolved/authority_unavailable",
+          "B": "allow"
+        },
+        "after_repair": {
+          "A": "allow"
+        },
+        "private_rows_from_other_school": 0
+      }
+    }
+  ]
+}

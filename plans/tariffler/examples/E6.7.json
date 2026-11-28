@@ -1,0 +1,40 @@
+{
+  "task": "E6.7",
+  "spec": "../specs/E6/E6.7.md",
+  "cases": [
+    {
+      "id": "E6.7/representable",
+      "given": {
+        "feature": "journal",
+        "scope": "school-A",
+        "legacy_enabled": true
+      },
+      "when": [
+        "вернуть паритетный сегмент после проверки"
+      ],
+      "expect": {
+        "new_owner": "Commerce",
+        "outcome_before": "allow",
+        "outcome_after": "allow"
+      }
+    },
+    {
+      "id": "E6.7/multi-context",
+      "given": {
+        "child": "C",
+        "home": "allow",
+        "school": "deny",
+        "legacy_single_flag": true
+      },
+      "when": [
+        "попытаться вернуть в legacy"
+      ],
+      "expect": {
+        "owner": "Tariffler",
+        "new_intents": "frozen",
+        "legacy_row_created": false,
+        "history_preserved": true
+      }
+    }
+  ]
+}

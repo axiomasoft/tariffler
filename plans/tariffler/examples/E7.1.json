@@ -1,0 +1,52 @@
+{
+  "task": "E7.1",
+  "spec": "../specs/E7/E7.1.md",
+  "cases": [
+    {
+      "id": "E7.1/matrix",
+      "given": {
+        "php": [
+          "8.4",
+          "8.5"
+        ],
+        "profiles": [
+          "core",
+          "core+sponsorship",
+          "core+quotas",
+          "runtime-all",
+          "external-meter",
+          "dev-testkit"
+        ]
+      },
+      "when": [
+        "разнести установки в чистые каталоги",
+        "выполнить discovery, миграции и публичный вызов"
+      ],
+      "expect": {
+        "expected_cells": 12,
+        "root_path_repositories": 0,
+        "production_testkit": false
+      }
+    },
+    {
+      "id": "E7.1/upgrade",
+      "given": {
+        "old_snapshot_format": "v1",
+        "old_meter": "meter@1",
+        "new_default": "meter@2"
+      },
+      "when": [
+        "settle старый A",
+        "release старый B",
+        "correct подтверждённый A",
+        "создать новый C"
+      ],
+      "expect": {
+        "A_handler": "meter@1",
+        "B_handler": "meter@1",
+        "C_handler": "meter@2",
+        "old_basis_preserved": true
+      }
+    }
+  ]
+}

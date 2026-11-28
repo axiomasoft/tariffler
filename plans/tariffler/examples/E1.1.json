@@ -1,0 +1,100 @@
+{
+  "task": "E1.1",
+  "spec": "../specs/E1/E1.1.md",
+  "cases": [
+    {
+      "id": "E1.1/central",
+      "given": {
+        "env": {
+          "TARIFFLER_CONNECTION": "central",
+          "TARIFFLER_DB_CONNECTION": "pgsql"
+        },
+        "disjoint_databases": [
+          "central",
+          "tenant"
+        ]
+      },
+      "when": [
+        "migrate --database=tenant",
+        "migrate --database=central"
+      ],
+      "expect": {
+        "central_trf_spaces": true,
+        "tenant_trf_spaces": false,
+        "central_migration_rows": 1
+      }
+    },
+    {
+      "id": "E1.1/nullable",
+      "given": {
+        "config_connection": null,
+        "connections": [
+          "pgsql",
+          "tenant"
+        ]
+      },
+      "when": [
+        "migrate --database=tenant",
+        "migrate --database=pgsql"
+      ],
+      "expect": {
+        "tenant_exception": false,
+        "tenant_trf_spaces": false,
+        "pgsql_trf_spaces": true
+      }
+    },
+    {
+      "id": "E1.1/rollback-alias",
+      "given": {
+        "ledger_has_migration": true,
+        "selected": "central",
+        "same_database_names": [
+          "central",
+          "pgsql"
+        ]
+      },
+      "when": [
+        "rollback --database=pgsql"
+      ],
+      "expect": {
+        "exit": "nonzero",
+        "table_exists": true,
+        "migration_row_exists": true
+      }
+    },
+    {
+      "id": "E1.1/dist",
+      "given": {
+        "php": [
+          "8.4",
+          "8.5"
+        ],
+        "packman": "0.1.2",
+        "fresh_app": true
+      },
+      "when": [
+        "перенести feed и ZIP",
+        "установить core",
+        "повредить ZIP и повторить проверку"
+      ],
+      "expect": {
+        "first_install": "success",
+        "damaged_archive": "failure",
+        "original_index_rewritten": false
+      }
+    },
+    {
+      "id": "E1.1/dependency-floor",
+      "given": {
+        "plugins": "0.1.2",
+        "host_pins_packman": "0.1.1"
+      },
+      "when": [
+        "Composer решает зависимости внешнего приложения с core"
+      ],
+      "expect": {
+        "dependency_resolution": "failure"
+      }
+    }
+  ]
+}

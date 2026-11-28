@@ -1,0 +1,66 @@
+{
+  "task": "E6.2",
+  "spec": "../specs/E6/E6.2.md",
+  "cases": [
+    {
+      "id": "E6.2/missing-entitlement",
+      "given": {
+        "entitlement_row": null,
+        "agent_default": true
+      },
+      "when": [
+        "domain resolve",
+        "wire check"
+      ],
+      "expect": {
+        "domain_source": "agent_default",
+        "domain_allowed": true,
+        "wire": "not_found"
+      }
+    },
+    {
+      "id": "E6.2/resume-page",
+      "given": {
+        "last_committed": 200,
+        "page": [
+          201,
+          202
+        ],
+        "crash": "до commit checkpoint"
+      },
+      "when": [
+        "повторить страницу",
+        "догнать до 202"
+      ],
+      "expect": {
+        "checkpoint": 202,
+        "effects_per_row": 1,
+        "real_payments": 0
+      }
+    },
+    {
+      "id": "E6.2/offsetting-errors",
+      "given": {
+        "old": {
+          "A": "30",
+          "B": "70"
+        },
+        "shadow": {
+          "A": "40",
+          "B": "60"
+        }
+      },
+      "when": [
+        "сравнить по ключам"
+      ],
+      "expect": {
+        "totals_equal": true,
+        "mismatched_keys": [
+          "A",
+          "B"
+        ],
+        "parity": false
+      }
+    }
+  ]
+}

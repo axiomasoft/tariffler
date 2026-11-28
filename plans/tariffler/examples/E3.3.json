@@ -1,0 +1,100 @@
+{
+  "task": "E3.3",
+  "spec": "../specs/E3/E3.3.md",
+  "cases": [
+    {
+      "id": "E3.3/replace-450",
+      "given": {
+        "original": [
+          "200",
+          "300",
+          "0"
+        ],
+        "replacement": "450",
+        "old_payer": "M1",
+        "current_payer": "M2"
+      },
+      "when": [
+        "correct rev2",
+        "повторить rev2"
+      ],
+      "expect": {
+        "split": [
+          "200",
+          "250",
+          "0"
+        ],
+        "export_quantity": "250",
+        "billable_delta": "-50",
+        "payer": "M1",
+        "new_revisions": 1
+      }
+    },
+    {
+      "id": "E3.3/replace-150",
+      "given": {
+        "original": [
+          "200",
+          "300",
+          "0"
+        ],
+        "original_grant_active": true
+      },
+      "when": [
+        "correct 500 → 150"
+      ],
+      "expect": {
+        "split": [
+          "150",
+          "0",
+          "0"
+        ],
+        "restored_included": "50",
+        "export_quantity": "0"
+      }
+    },
+    {
+      "id": "E3.3/resolve-excess",
+      "given": {
+        "included_max": "200",
+        "billable_max": "300",
+        "replacement": "540"
+      },
+      "when": [
+        "correct",
+        "контролёр подтверждает platform_absorbed для 40 дважды"
+      ],
+      "expect": {
+        "split": [
+          "200",
+          "300",
+          "40"
+        ],
+        "absorbed": "40",
+        "resolution_rows": 1,
+        "billable_after": "300"
+      }
+    },
+    {
+      "id": "E3.3/freed-and-spent",
+      "given": {
+        "held_included": "200",
+        "held_billable": "300",
+        "initial_actual": "100"
+      },
+      "when": [
+        "settle 100",
+        "другой участник расходует освобождённые 100",
+        "correct до 150"
+      ],
+      "expect": {
+        "split": [
+          "100",
+          "0",
+          "50"
+        ],
+        "new_billable_lines": 0
+      }
+    }
+  ]
+}

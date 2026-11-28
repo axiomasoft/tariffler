@@ -1,0 +1,67 @@
+{
+  "task": "E5.1",
+  "spec": "../specs/E5/E5.1.md",
+  "cases": [
+    {
+      "id": "E5.1/lost-ack",
+      "given": {
+        "line": "L",
+        "rev": 1,
+        "bytes_digest": "d1",
+        "remote_committed": true,
+        "local_ack": false
+      },
+      "when": [
+        "повторно отправить сохранённые байты"
+      ],
+      "expect": {
+        "remote_result": "duplicate",
+        "local": "acked",
+        "wire_digests": [
+          "d1",
+          "d1"
+        ],
+        "remote_effects": 1
+      }
+    },
+    {
+      "id": "E5.1/out-of-order",
+      "given": {
+        "available_revisions": [
+          1,
+          2
+        ],
+        "acked": []
+      },
+      "when": [
+        "попытаться отправить rev2",
+        "подтвердить rev1",
+        "отправить rev2"
+      ],
+      "expect": {
+        "first_rev2": "wait",
+        "send_order": [
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "id": "E5.1/conflict",
+      "given": {
+        "line": "L",
+        "revision": 1,
+        "known_digest": "a",
+        "incoming_digest": "b"
+      },
+      "when": [
+        "импортировать и сверить"
+      ],
+      "expect": {
+        "line_state": "quarantine",
+        "window_sealable": false,
+        "unrelated_line_can_continue": true
+      }
+    }
+  ]
+}

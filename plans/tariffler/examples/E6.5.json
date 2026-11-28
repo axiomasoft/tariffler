@@ -1,0 +1,56 @@
+{
+  "task": "E6.5",
+  "spec": "../specs/E6/E6.5.md",
+  "cases": [
+    {
+      "id": "E6.5/one-kopeck",
+      "given": {
+        "basis": "B",
+        "old_rub_minor": "60",
+        "new_rub_minor": "59",
+        "cycle": "full"
+      },
+      "when": [
+        "qualify"
+      ],
+      "expect": {
+        "ready": false,
+        "difference_kopecks": "-1",
+        "basis": "B"
+      }
+    },
+    {
+      "id": "E6.5/profiles",
+      "given": {
+        "seconds_fixed": {
+          "full_period_parity": true,
+          "qualified": true
+        },
+        "token": {
+          "E5_4": false
+        }
+      },
+      "when": [
+        "рассчитать готовность раздельно"
+      ],
+      "expect": {
+        "seconds_fixed": "eligible_for_owner_decision",
+        "token": "waiting_for_E5.4"
+      }
+    },
+    {
+      "id": "E6.5/grant-failure",
+      "given": {
+        "payment_committed": true,
+        "grant_applied": false
+      },
+      "when": [
+        "replay grant work"
+      ],
+      "expect": {
+        "additional_payments": 0,
+        "grant_applications": 1
+      }
+    }
+  ]
+}

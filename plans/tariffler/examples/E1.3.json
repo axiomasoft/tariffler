@@ -1,0 +1,61 @@
+{
+  "task": "E1.3",
+  "spec": "../specs/E1/E1.3.md",
+  "cases": [
+    {
+      "id": "E1.3/read",
+      "given": {
+        "assignment_version": "v1",
+        "newly_published": "v2"
+      },
+      "when": [
+        "decide",
+        "explain"
+      ],
+      "expect": {
+        "versions": [
+          "v1",
+          "v1"
+        ],
+        "new_commands": 0,
+        "new_movements": 0
+      }
+    },
+    {
+      "id": "E1.3/replay",
+      "given": {
+        "key": "publish-8",
+        "digest": "a",
+        "committed": true,
+        "response_lost": true
+      },
+      "when": [
+        "lookup on primary",
+        "repeat digest a",
+        "repeat digest b"
+      ],
+      "expect": {
+        "authoritative_status": "committed",
+        "same_receipt": true,
+        "changed_digest": "idempotency_conflict",
+        "economic_effects": 1
+      }
+    },
+    {
+      "id": "E1.3/context",
+      "given": {
+        "requires_context": true,
+        "matching_assignments": 1,
+        "service_context": null
+      },
+      "when": [
+        "decide"
+      ],
+      "expect": {
+        "outcome": "unresolved",
+        "reason": "context_required",
+        "reservations": 0
+      }
+    }
+  ]
+}

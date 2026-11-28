@@ -1,0 +1,84 @@
+{
+  "task": "E3.2",
+  "spec": "../specs/E3/E3.2.md",
+  "cases": [
+    {
+      "id": "E3.2/reserve-split",
+      "given": {
+        "pool": "1000",
+        "overage_cap": "300",
+        "route_qualified": true
+      },
+      "when": [
+        "reserve A=800",
+        "reserve B=500 до settle A"
+      ],
+      "expect": {
+        "A": {
+          "included": "800",
+          "billable": "0"
+        },
+        "B": {
+          "included": "200",
+          "billable": "300"
+        },
+        "pool_free": "0",
+        "cap_held": "300"
+      }
+    },
+    {
+      "id": "E3.2/all-or-nothing",
+      "given": {
+        "pool": "1000",
+        "A_held": "800",
+        "cap": "0"
+      },
+      "when": [
+        "reserve B=500"
+      ],
+      "expect": {
+        "B": "rejected",
+        "B_parts": 0,
+        "pool_free": "200",
+        "dispatches_B": 0
+      }
+    },
+    {
+      "id": "E3.2/crashed-worker",
+      "given": {
+        "held": "200",
+        "state": "dispatching",
+        "external_outcome": "unknown"
+      },
+      "when": [
+        "истёк lease",
+        "sweep дважды",
+        "запросить повторный dispatch"
+      ],
+      "expect": {
+        "state": "pending_reconciliation",
+        "held": "200",
+        "new_dispatches": 0
+      }
+    },
+    {
+      "id": "E3.2/shared-cap",
+      "given": {
+        "pools": [
+          "P",
+          "Q"
+        ],
+        "one_bucket_cap": "300",
+        "available_included": "0"
+      },
+      "when": [
+        "два соединения одновременно запрашивают по 200"
+      ],
+      "expect": {
+        "accepted": 1,
+        "rejected": 1,
+        "cap_held": "200"
+      }
+    }
+  ]
+}

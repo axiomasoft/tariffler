@@ -1,0 +1,54 @@
+{
+  "task": "E4.3",
+  "spec": "../specs/E4/E4.3.md",
+  "cases": [
+    {
+      "id": "E4.3/annual",
+      "given": {
+        "confirmation": "pay-1",
+        "months": 12
+      },
+      "when": [
+        "доставить pay-1 дважды",
+        "изменить сумму следующего месяца",
+        "повторить его задание"
+      ],
+      "expect": {
+        "unique_jobs": 12,
+        "grants_per_opened_month": 1,
+        "previous_grant_unchanged": true
+      }
+    },
+    {
+      "id": "E4.3/two-acts",
+      "given": {
+        "lesson_minutes": 45,
+        "accepted_lesson": "act-1",
+        "accepted_report": "act-2"
+      },
+      "when": [
+        "доставить каждый акт дважды"
+      ],
+      "expect": {
+        "seconds": "2700",
+        "fixed_occurrences": 1,
+        "bases": 2,
+        "school_pool_movements": 0
+      }
+    },
+    {
+      "id": "E4.3/unaccepted-report",
+      "given": {
+        "lesson_accepted": true,
+        "report_accepted": false
+      },
+      "when": [
+        "подготовить основания"
+      ],
+      "expect": {
+        "seconds_basis": 1,
+        "fixed_basis": 0
+      }
+    }
+  ]
+}

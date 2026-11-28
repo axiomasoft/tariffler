@@ -1,0 +1,58 @@
+{
+  "task": "E1.2",
+  "spec": "../specs/E1/E1.2.md",
+  "cases": [
+    {
+      "id": "E1.2/retire",
+      "given": {
+        "assignment": "school-A/v1",
+        "v1": "published",
+        "v2": "draft"
+      },
+      "when": [
+        "publish v2",
+        "retire v1",
+        "read existing",
+        "assign another subject to v1"
+      ],
+      "expect": {
+        "existing_version": "v1",
+        "new_assignment": "rejected"
+      }
+    },
+    {
+      "id": "E1.2/rectify",
+      "given": {
+        "assignment_id": "A",
+        "known_epoch": 7,
+        "april_term": "old"
+      },
+      "when": [
+        "при epoch 8 заменить только [10 апреля,20 апреля)",
+        "прочитать 15 апреля при epoch 7 и 8"
+      ],
+      "expect": {
+        "old_view": "old",
+        "new_view": "new",
+        "assignment_id": "A",
+        "outside_segment": "old"
+      }
+    },
+    {
+      "id": "E1.2/race",
+      "given": {
+        "draft": "D",
+        "expected_revision": 3,
+        "connections": 2
+      },
+      "when": [
+        "параллельно опубликовать D двумя разными командами"
+      ],
+      "expect": {
+        "successful_publications": 1,
+        "stale_writers": 1,
+        "partial_terms": 0
+      }
+    }
+  ]
+}

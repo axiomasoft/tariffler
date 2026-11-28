@@ -1,0 +1,42 @@
+{
+  "task": "E6.6",
+  "spec": "../specs/E6/E6.6.md",
+  "cases": [
+    {
+      "id": "E6.6/wrong-payer",
+      "given": {
+        "expected": "M1",
+        "observed": "M2",
+        "capability": "school-tokens"
+      },
+      "when": [
+        "сработал стоп"
+      ],
+      "expect": {
+        "new_school_tokens": false,
+        "old_refunds": "original_owner",
+        "other_scopes": "continue"
+      }
+    },
+    {
+      "id": "E6.6/restart-drain",
+      "given": {
+        "scope": "X",
+        "checkpoint": 88,
+        "phase": "draining",
+        "target_writer_open": false
+      },
+      "when": [
+        "перезапустить",
+        "догнать до 90",
+        "проверить паритет",
+        "активировать"
+      ],
+      "expect": {
+        "writers_accepting_new_intents": 1,
+        "final_watermark": 90,
+        "duplicate_effects": 0
+      }
+    }
+  ]
+}

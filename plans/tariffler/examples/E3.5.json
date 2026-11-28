@@ -1,0 +1,67 @@
+{
+  "task": "E3.5",
+  "spec": "../specs/E3/E3.5.md",
+  "cases": [
+    {
+      "id": "E3.5/rebuild",
+      "given": {
+        "issued": "1000",
+        "A_used": "800",
+        "B_included": "200",
+        "B_billable": "300",
+        "binding_limits": {
+          "A": "800",
+          "B": "500"
+        }
+      },
+      "when": [
+        "воспроизвести журнал в пустых проекциях"
+      ],
+      "expect": {
+        "pool_used": "1000",
+        "grant_used": "1000",
+        "binding_used": {
+          "A": "800",
+          "B": "200"
+        },
+        "consent_used": "300",
+        "differences": 0
+      }
+    },
+    {
+      "id": "E3.5/core-quotas",
+      "given": {
+        "installed": [
+          "core",
+          "quotas"
+        ],
+        "mode": "self_pay",
+        "funding_scope": "B"
+      },
+      "when": [
+        "decide",
+        "reserve",
+        "settle"
+      ],
+      "expect": {
+        "selected_scope": "B",
+        "requires_sponsorship": false,
+        "external_consumer": true
+      }
+    },
+    {
+      "id": "E3.5/foreign-key",
+      "given": {
+        "space": "A",
+        "grant_in_space": "B"
+      },
+      "when": [
+        "вставить связь резерва A с грантом B"
+      ],
+      "expect": {
+        "database": "foreign_key_violation",
+        "committed_movements": 0
+      }
+    }
+  ]
+}

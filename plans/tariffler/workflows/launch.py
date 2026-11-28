@@ -34,7 +34,10 @@ def tasks():
     for line in (PLAN / "execution.md").read_text().splitlines():
         if not line.startswith("| E") or not re.match(r"\| E\d+\.\d+ ", line):
             continue
-        item, repo, deps, author, reviewer, scope, goal, check = [s.strip() for s in line.strip("|").split("|")]
+        item, repo, deps, author, reviewer, scope, goal, check, materials = [s.strip() for s in line.strip("|").split("|")]
+        phase = item.partition(".")[0]
+        if f"(specs/{phase}/{item}.md)" not in materials or f"(examples/{item}.json)" not in materials:
+            raise ValueError(f"Missing specification or examples in routing for {item}")
         parents = () if deps == "—" else tuple(deps.split())
         if (item in result or any(d not in result for d in parents) or author != "Sol"
                 or reviewer not in {"Astra", "Neon"} or repo not in {"Tariffler", "Edufy", "Billium"}
@@ -117,7 +120,20 @@ def revision(repo, reference):
 
 
 def artifacts(repo, entry):
-    return repo / ".swissknifeman" / "orch-artifacts" / entry["run"] / entry["input"]
+    direct = repo / ".swissknifeman" / "orch-artifacts" / entry["run"] / entry["input"]
+    if direct.exists():
+        return direct
+    run_dir = Path(entry["log"]).parent.parent / entry["run"]
+    state_file = run_dir / "state.json"
+    if state_file.is_file():
+        piece = read(state_file).get("items", {}).get(entry["input"], {})
+        orch_run = piece.get("orch_run")
+        if orch_run:
+            return repo / ".swissknifeman" / "orch-artifacts" / orch_run / entry["input"]
+        brief_dir = piece.get("steps", {}).get("brief", {}).get("result", {}).get("artifacts_dir")
+        if brief_dir:
+            return repo / brief_dir
+    return direct
 
 
 def require_tested_candidate(repo, task, history):
@@ -152,8 +168,41 @@ def write_input(path, argv, repo, task, review):
     return doc["input_id"]
 
 
+def task_brief(task):
+    phase = task.id.partition(".")[0]
+    spec_dir = PLAN / "specs" / phase
+    card = (spec_dir / f"{task.id}.md").read_text().strip()
+    phase_intro, rest = (spec_dir / "README.md").read_text().split("### Пункты", 1)
+    phase_exit = rest.split("### Условия завершения и передача", 1)[1].split("[Карта всех фаз]", 1)[0]
+    sections = (PLAN / "slices.md").read_text().split("\n## E")
+    slices = [s for s in sections[1:] if s.partition("\n")[0].strip() == task.id[1:]]
+    if len(slices) != 1 or not card.startswith(f"# {task.id} ·") or task.check not in card.split("```bash\n")[-1].split("\n```")[0].splitlines():
+        raise ValueError(f"{task.id}: verify the card, its command and the ABI section")
+    fixture = read(PLAN / "examples" / f"{task.id}.json")
+    cases = fixture["cases"]
+    if (fixture.get("task") != task.id or fixture.get("spec") != f"../specs/{phase}/{task.id}.md"
+            or len(cases) < 2 or len({case["id"] for case in cases}) != len(cases)):
+        raise ValueError(f"{task.id}: incomplete example set or broken link to specification")
+    for case in cases:
+        if (not case["id"].startswith(task.id + "/") or not isinstance(case.get("given"), dict) or not case["given"]
+                or not isinstance(case.get("when"), list) or not all(isinstance(a, str) and a for a in case["when"])
+                or not case["when"] or not isinstance(case.get("expect"), dict) or not case["expect"]):
+            raise ValueError(f"{task.id}: incomplete example {case['id']}")
+    abi = sections[0].partition("# Зафиксированный ABI ядра")[2].strip()
+    if not abi:
+        raise ValueError("Missing core ABI")
+    examples = json.dumps(fixture, ensure_ascii=False, indent=2)
+    return "\n\n".join([card, phase_intro.strip(), "Выход фазы\n" + phase_exit.strip(),
+                        "Разрешённые пути в checkout " + task.repo + "\n" + " ".join(task.scope),
+                        "Исходники спецификации в checkout Tariffler: " + str(PLAN),
+                        "Срез реализации\n## E" + slices[0].strip(), "Примеры\n" + examples,
+                        "Общий ABI ядра\n" + abi])
+
+
 def do_launch(args, task, table, repo, directory):
     review = args.command == "review"
+    brief = task_brief(task)
+    brief_digest = hashlib.sha256(brief.encode()).hexdigest()
     if args.extra_grok and (not review or task.id != "E7.3"):
         raise ValueError("The additional Grok review belongs to E7.3")
     if args.feedback and review:
@@ -187,7 +236,8 @@ def do_launch(args, task, table, repo, directory):
             feedback = read(expected)
             if feedback["run"] != last_review["run"] or feedback["candidate"]["head"] != head:
                 raise ValueError("Feedback does not match the current candidate")
-        if args.feedback and sum(r["role"] == "implement" for r in history["launches"]) >= 2:
+        if args.feedback and sum(r["role"] == "implement" and r.get("brief_digest") == brief_digest
+                                 for r in history["launches"]) >= 3:
             raise ValueError("Correction already reviewed or in progress; report remaining findings to the owner")
         if history["launches"]:
             last = history["launches"][-1]
@@ -210,7 +260,8 @@ def do_launch(args, task, table, repo, directory):
     pinned = state_root() / "routes" / f"{task.id}-{lane}.json"
     selected = read(pinned)["reviewer"] if pinned.exists() else ("Grok" if extra else task.reviewer)
     goal = (f"{task.id} · {task.goal}\nПроверка: {task.check}. "
-            f"Прочитай {PLAN / 'README.md'}, architecture.md, data-model.md, implementation-map.md и execution.md рядом с ним.")
+            f"Прочитай {PLAN / 'slices.md'} (раздел ABI и срез {task.id}), а также {PLAN / 'README.md'}, architecture.md, data-model.md, implementation-map.md и execution.md рядом с ним.")
+    goal += "\n\n" + brief
     if args.feedback:
         goal += "\nИсправь подтверждённые замечания из квитанции:\n" + Path(args.feedback).read_text()
     argv = ["orch.py", "input", "adhoc", "--goal", goal]
@@ -251,6 +302,7 @@ def do_launch(args, task, table, repo, directory):
     if review:
         save(pinned, {"reviewer": selected})
     history["launches"].append({"run": launched["run_id"], "log": launched["log"], "input": input_id, "role": args.command,
+                                "brief_digest": brief_digest,
                                 "repo": str(repo), "head": head, "lane": lane})
     save(history_path, history)
     print(json.dumps(launched))
@@ -305,6 +357,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("check")
+    sub.add_parser("brief").add_argument("item")
     sub.add_parser("ready")
     sub.add_parser("status").add_argument("item", nargs="?")
     for name in ("implement", "review", "accept"):
@@ -325,7 +378,12 @@ def main():
     args = parser.parse_args()
     table = tasks()
     if args.command == "check":
-        print(f"7 phases, {len(table)} routed items; graph OK")
+        for task in table.values():
+            task_brief(task)
+        print(f"7 phases, {len(table)} routed items with specifications and examples; graph OK")
+        return
+    if args.command == "brief":
+        print(task_brief(table[args.item]))
         return
     if args.command == "ready":
         for t in table.values():

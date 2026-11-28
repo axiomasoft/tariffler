@@ -1,0 +1,59 @@
+{
+  "task": "E2.1",
+  "spec": "../specs/E2/E2.1.md",
+  "cases": [
+    {
+      "id": "E2.1/mixed",
+      "given": {
+        "school": "B",
+        "included_basis": "ministry-budget",
+        "overage_basis": "school-contract",
+        "payer": "school-B"
+      },
+      "when": [
+        "разрешить допустимую школьную функцию"
+      ],
+      "expect": {
+        "included_funding": "ministry-budget",
+        "overage_funding": "school-contract",
+        "overage_payer": "school-B"
+      }
+    },
+    {
+      "id": "E2.1/tie",
+      "given": {
+        "same_rank": true,
+        "delegated_payers": [
+          "M1",
+          "M2"
+        ]
+      },
+      "when": [
+        "resolve coverage"
+      ],
+      "expect": {
+        "outcome": "unresolved",
+        "reason": "ambiguous_coverage",
+        "selected_payer": null
+      }
+    },
+    {
+      "id": "E2.1/boolean",
+      "given": {
+        "installed": [
+          "core",
+          "sponsorship"
+        ],
+        "valid_edge": true,
+        "feature_kind": "boolean"
+      },
+      "when": [
+        "decide"
+      ],
+      "expect": {
+        "outcome": "allow",
+        "quota_tables": 0
+      }
+    }
+  ]
+}

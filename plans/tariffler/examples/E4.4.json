@@ -1,0 +1,59 @@
+{
+  "task": "E4.4",
+  "spec": "../specs/E4/E4.4.md",
+  "cases": [
+    {
+      "id": "E4.4/covered",
+      "given": {
+        "inputs": 1,
+        "physical": "800",
+        "included": "800"
+      },
+      "when": [
+        "подтвердить вход",
+        "seal"
+      ],
+      "expect": {
+        "input_count": 1,
+        "billable_lines": 0,
+        "zero_billable": true
+      }
+    },
+    {
+      "id": "E4.4/empty",
+      "given": {
+        "inputs": 0,
+        "source_attestation": true,
+        "open_work": 0
+      },
+      "when": [
+        "seal"
+      ],
+      "expect": {
+        "input_count": 0,
+        "zero_billable": true,
+        "manifest_generation": 1
+      }
+    },
+    {
+      "id": "E4.4/late",
+      "given": {
+        "sealed_generation": 1,
+        "late_sample_revision": 2,
+        "ack_received": false
+      },
+      "when": [
+        "repair",
+        "попытаться seal",
+        "подтвердить выход",
+        "повторить seal"
+      ],
+      "expect": {
+        "before_ack": "blocked",
+        "new_generation": 2,
+        "prior_digest": "digest(g1)",
+        "new_logical_basis": false
+      }
+    }
+  ]
+}
