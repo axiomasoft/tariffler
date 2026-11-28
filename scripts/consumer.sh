@@ -9,10 +9,12 @@ if [[ ! -v TARIFFLER_DIST ]]; then
     TARIFFLER_DIST="$candidate/dist" php "$root/scripts/build-dist.php"
 fi
 
-php "$root/scripts/localize-feed.php" "${TARIFFLER_DIST-$candidate/dist}" "$candidate/packages.json"
+index=$(php "$root/scripts/verify-dist.php" "${TARIFFLER_DIST-$candidate/dist}")
 cp "$root/resources/distribution/core/"{composer.json,prove.php} "$candidate/"
 mkdir -p "$candidate/bootstrap/cache"
 cd "$candidate"
 
-COMPOSER=composer.json composer install --no-dev --no-interaction --prefer-dist --no-progress
+export COMPOSER=composer.json
+composer config repositories.tariffler-dist composer "$index"
+composer install --no-dev --no-interaction --prefer-dist --no-progress
 php prove.php

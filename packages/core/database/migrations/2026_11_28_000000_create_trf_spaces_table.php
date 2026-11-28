@@ -6,18 +6,23 @@ use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 
 return new class extends Migration
 {
-    public function getConnection(): string
+    public function shouldRun(): bool
     {
-        return Config::string('tariffler.connection');
+        // Laravel selects the migration ledger through the active connection.
+        return DB::connection()->getConfig('name') === Config::string('tariffler.connection');
     }
 
     public function up(): void
     {
-        $connection = DB::connection($this->getConnection());
+        // Laravel also invokes up() for --pretend without consulting shouldRun().
+        if (! $this->shouldRun()) {
+            return;
+        }
+
+        $connection = DB::connection();
 
         if ($connection->getDriverName() !== 'pgsql') {
             throw new LogicException('Tariffler migrations require PostgreSQL.');
@@ -43,6 +48,8 @@ return new class extends Migration
 
     public function down(): void
     {
-        Schema::connection($this->getConnection())->dropIfExists('trf_spaces');
+        if ($this->shouldRun()) {
+            DB::connection()->getSchemaBuilder()->dropIfExists('trf_spaces');
+        }
     }
 };

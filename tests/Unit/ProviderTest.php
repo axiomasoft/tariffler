@@ -33,6 +33,7 @@ final class ProviderTest extends TestCase
     public function test_migration_rejects_sqlite(): void
     {
         Config::set('tariffler.connection', 'sqlite');
+        Config::set('database.default', 'sqlite');
         Config::set('database.connections.sqlite.database', ':memory:');
         $migration = require $this->migrationFiles()['2026_11_28_000000_create_trf_spaces_table'];
 

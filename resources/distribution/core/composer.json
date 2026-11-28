@@ -4,11 +4,6 @@
     "type": "project",
     "license": "proprietary",
     "repositories": {
-        "tariffler-dist": {
-            "type": "composer",
-            "url": "./packages.json",
-            "only": ["axiomasoft/tariffler"]
-        },
         "packman": {
             "type": "composer",
             "url": "https://raw.githubusercontent.com/axiomasoft/packman/v0.1.2/resources/distribution/packages.json",

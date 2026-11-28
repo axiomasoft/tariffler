@@ -18,7 +18,7 @@ final class SpaceMigrationTest extends TestCase
         return [TarifflerServiceProvider::class];
     }
 
-    public function test_space_migration_uses_named_postgres_connection_and_rolls_back(): void
+    public function test_space_migration_runs_once_in_the_central_ledger_and_rolls_back(): void
     {
         self::assertSame('pgsql', Config::string('database.default'));
         Config::set('database.connections.tariffler_test', Config::array('database.connections.pgsql'));
@@ -28,14 +28,42 @@ final class SpaceMigrationTest extends TestCase
         $database = DB::connection('tariffler_test');
         $schema = $database->getSchemaBuilder();
         $options = ['--database' => 'tariffler_test', '--force' => true];
+        $migration = '2026_11_28_000000_create_trf_spaces_table';
+        self::assertStringEndsWith(suffix: '_test', string: $database->getDatabaseName());
         self::assertSame(1, $database->scalar('SELECT 1'));
         self::assertFalse($schema->hasTable('trf_spaces'));
+
+        foreach (['tenant_a', 'tenant_b'] as $tenant) {
+            $tenantSchema = 'tariffler_'.bin2hex(random_bytes(8));
+            $database->statement("CREATE SCHEMA $tenantSchema");
+
+            try {
+                Config::set(key: "database.connections.$tenant", value: array_replace(
+                    Config::array('database.connections.pgsql'),
+                    ['search_path' => $tenantSchema],
+                ));
+                $exit = Artisan::call(command: 'migrate', parameters: ['--database' => $tenant, '--force' => true]);
+                self::assertSame(expected: 0, actual: $exit, message: Artisan::output());
+
+                $tenantDatabase = DB::connection($tenant);
+                self::assertFalse($tenantDatabase->getSchemaBuilder()->hasTable('trf_spaces'));
+                self::assertSame(0, $tenantDatabase->table('migrations')->where(column: 'migration', operator: $migration)->count());
+                self::assertFalse($schema->hasTable('trf_spaces'));
+            } finally {
+                DB::purge($tenant);
+                $database->statement("DROP SCHEMA $tenantSchema CASCADE");
+            }
+        }
 
         $exit = Artisan::call('migrate', $options);
         self::assertSame(0, $exit, Artisan::output());
         try {
             self::assertTrue($schema->hasTable('trf_spaces'));
             self::assertSame(1, $database->scalar("SELECT count(*) FROM pg_extension WHERE extname = 'btree_gist'"));
+
+            $exit = Artisan::call(command: 'migrate', parameters: $options);
+            self::assertSame(0, $exit, Artisan::output());
+            self::assertSame(1, $database->table('migrations')->where(column: 'migration', operator: $migration)->count());
 
             $spaces = $database->table('trf_spaces');
             $space = [

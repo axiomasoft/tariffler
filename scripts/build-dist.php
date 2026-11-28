@@ -39,12 +39,18 @@ if (! $archive->close()) {
     throw new RuntimeException("Cannot write archive: $archivePath");
 }
 
+$archiveContents = file_get_contents($archivePath);
+if ($archiveContents === false) {
+    throw new RuntimeException("Cannot read archive: $archivePath");
+}
+
 $manifest['version'] = $version;
 $manifest['autoload']['psr-4']['Tariffler\\Core\\'] = "$core/".$manifest['autoload']['psr-4']['Tariffler\\Core\\'];
 $manifest['dist'] = [
     'type' => 'zip',
-    'url' => $archiveName,
-    'shasum' => sha1_file($archivePath),
+    // An embedded URL keeps the Composer feed usable from any working directory after relocation.
+    'url' => 'data:application/zip;base64,'.base64_encode($archiveContents),
+    'shasum' => sha1($archiveContents),
 ];
 $feed = ['packages' => [$manifest['name'] => [$version => $manifest]]];
 if (file_put_contents("$dist/packages.json", json_encode($feed, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)."\n") === false) {
