@@ -8,8 +8,15 @@ Tariffler управляет правами на функции тарифа, п
 - [GitHub Actions и параллельные проверки](plans/tariffler/ci.md)
 - [Стартовый промпт для наблюдателя Hydrogen Low](plans/tariffler/workflows/hydrogen-start.md)
 
-Из корня репозитория таблица проверяется командой `python3 -B plans/tariffler/workflows/launch.py check`. Для интерактивного старта наблюдателя с установленными локальными CLI:
+### Запуск на другом компьютере
+
+На машине с настроенными Git, GitHub CLI, Python 3.9+, SKM ORCH (`orch.py`), Codex и Antigravity выполни команды ниже. Нужен доступ к `axiomasoft/tariffler`. Исполнителю E1.1 также нужны PHP 8.4 или 8.5, Composer и тестовый PostgreSQL. При пустом наборе `DB_*` скрипт запускает одноразовую PostgreSQL 16 в Docker. Для последующих интеграций потребуются checkout владельцев [Edufy](https://github.com/axiomasoft/edufy) и [Billium](https://github.com/axiomasoft/billium).
 
 ```bash
+gh repo clone axiomasoft/tariffler
+cd tariffler
+python3 -B plans/tariffler/workflows/launch.py check
 agy --model gemini-4-hydrogen-low --prompt-interactive "$(cat plans/tariffler/workflows/hydrogen-start.md)"
 ```
+
+В свежем клоне наблюдатель начинает с исправления E1.1. Кандидат `af511117` уже в `main`, открыты три замечания Astra. Лаунчер передаёт их Sol и сохраняет исходный BASE для повторного ревью. [Квитанция Astra](plans/tariffler/review/handoff/E1.1.json) · [Карточка E1.1](plans/tariffler/specs/E1/E1.1.md)

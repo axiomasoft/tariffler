@@ -1,0 +1,101 @@
+{
+  "$schema": "urn:swissknifeman:orch:conductor:review-receipt:v1",
+  "at": "2026-11-28T16:28:00Z",
+  "attempt_id": "att-run-b3e8f6c98ce21aabf1d77ac9-adhoc-ccc959c713c2",
+  "base": "8751650e94b7b953646b81556ef731eff2d8a9c3",
+  "candidate": {
+    "digest": "sha256:b64f63bc6f6f8b7de3ceb2308fdc6e9c7d5ebb5ef1f87fd00f3852555c14a8be",
+    "head": "af511117f4e19ee61948752204c9f02c3baa90b3",
+    "paths": {
+      "composer.json": "100644 77a7c06c19d9e0ad4143b55ed48ccd254f7638cf",
+      "composer.lock": "100644 b6676a01f73bf6f182a56ba2737580d20c3e8478",
+      "packages/core/composer.json": "100644 9ab5ce961e001778036e726b4c0ec3eedc57f579",
+      "packages/core/config/tariffler.php": "100644 b32115851c495cd21da5374c834af4014844f72f",
+      "packages/core/database/migrations/2026_11_28_000000_create_trf_spaces_table.php": "100644 de8a6c92b4244639168b7beac5d798f0affe8b18",
+      "packages/core/src/CorePlugin.php": "100644 cf917a68197e9298f553dc82f6f3f0fa58b05463",
+      "packages/core/src/TarifflerServiceProvider.php": "100644 2ee1e9ee1054ba0197b3bf4cb7b03ba9df5d4fd3",
+      "packman.json": "100644 8da292d77166ac96e764a9a7ce536fd6c101f9d1",
+      "phpstan.neon": "100644 cd122f629d831416fd3fe5cac69b91314bd73df8",
+      "phpunit.xml": "100644 438a6563489f1576f81f329d3503ecc100e4dc32",
+      "pint.json": "100644 39bd54cece283b9050db9d78725f4e8281187c8c",
+      "resources/distribution/core/composer.json": "100644 b153e229ab65ccbe7525e6c2eb626fe7f5fddd82",
+      "resources/distribution/core/prove.php": "100644 39d4fcbc55f65bf2c4cd466c88ba7615bc8d3fec",
+      "scripts/build-dist.php": "100644 76b1a33997ef5213fba8506c3a52c91dce33f5c0",
+      "scripts/consumer.sh": "100644 2434640f217987582c70673c7f4a19e5d1bc4326",
+      "scripts/verify-dist.php": "100644 9b67d474a9dbe35ec9c31a4aa7713d10f1f640c3",
+      "scripts/with-postgres.sh": "100644 64bfaa24337563233815fa480485e81fa9706fcb",
+      "tests/Postgres/SpaceMigrationTest.php": "100644 6656af2cdf5d5344d326bbc762efbd19553f9e34",
+      "tests/Unit/DistributionTest.php": "100644 39363dd2587ada84c599a3a14818336491d47586",
+      "tests/Unit/ProviderTest.php": "100644 c67985c2f2b4c0dff00a6443f0581892e1efb2c8"
+    }
+  },
+  "corrected_after": null,
+  "findings": [
+    {
+      "basis": "input contract",
+      "confidence": "high",
+      "failure_scenario": "Хост задаёт документированную переменную TARIFFLER_CONNECTION=central. Пакет читает TARIFFLER_DB_CONNECTION и сохраняет значение pgsql. Поэтому migrate --database=central успешно завершается с пропущенной миграцией и оставляет центральную БД без trf_spaces. При последующем migrate --database=pgsql таблица создаётся на другом соединении.",
+      "id": "F1",
+      "key": "fk-eaa47a29ba4a19a2",
+      "location": "packages/core/config/tariffler.php:7",
+      "reproduction": "static: slices.md:264 задаёт TARIFFLER_CONNECTION, а shouldRun() сравнивает активное соединение со значением из конфига пакета; run: в чистом Laravel consumer с настроенным PG-соединением central и без кеша конфигурации выполнить `TARIFFLER_CONNECTION=central php artisan migrate --database=central --force` и проверить отсутствие trf_spaces в central.",
+      "severity": "Major",
+      "status": "confirmed"
+    },
+    {
+      "basis": "input contract",
+      "confidence": "high",
+      "failure_scenario": "ABI допускает null для tariffler.connection. Если хост задаёт это значение, Config::string() бросает InvalidArgumentException при проверке shouldRun(). Даже запуск миграций отдельного tenant-соединения прерывается при обработке миграции Tariffler.",
+      "id": "F2",
+      "key": "fk-f5510e55d56c689b",
+      "location": "packages/core/database/migrations/2026_11_28_000000_create_trf_spaces_table.php:15",
+      "reproduction": "static: slices.md:264 объявляет ?string, а Illuminate\\Config\\Repository::string() бросает исключение для null; run: в чистом consumer задать `connection => null` в config/tariffler.php и выполнить `php artisan migrate --database=tenant --force` на настроенном tenant-соединении.",
+      "severity": "Major",
+      "status": "confirmed"
+    },
+    {
+      "basis": "input contract",
+      "confidence": "high",
+      "failure_scenario": "Манифест core допускает установку с axiomasoft/packman 0.1.1. Единственное ограничение приходит от packman-plugins 0.1.2 и равно ^0.1.1. Внешний хост с закреплённой версией 0.1.1 может установить core ниже заявленного минимума ^0.1.2. Корневой lockfile с версией 0.1.2 скрывает это расхождение при разработке.",
+      "id": "F3",
+      "key": "fk-b145e0a2fca9d312",
+      "location": "packages/core/composer.json:10",
+      "reproduction": "static: architecture.md, A1 требует прямую зависимость axiomasoft/packman:^0.1.2, composer.lock:106 показывает более слабое транзитивное ограничение, а build-dist.php копирует require из манифеста core в feed; run: во внешнем Laravel 13 consumer с dist-feed и доступными версиями Packman выполнить `composer require --dry-run axiomasoft/tariffler:0.1.0 axiomasoft/packman-plugins:0.1.2 axiomasoft/packman:0.1.1`.",
+      "severity": "Major",
+      "status": "confirmed"
+    }
+  ],
+  "item": "adhoc@ccc959c713c2",
+  "open": {
+    "blocker": 0,
+    "major": 3
+  },
+  "outside": {},
+  "policy": {
+    "correct_min_severity": "Major",
+    "pre_final": true,
+    "review_mode": "requested",
+    "rounds_max": 2,
+    "source": "run:review",
+    "strategy": "each"
+  },
+  "producer": {
+    "kind": "orch-conductor",
+    "version": "0.1.0"
+  },
+  "questions": [
+    "Доступны ли для af511117f4e19ee61948752204c9f02c3baa90b3 квитанции V1 (`git diff --check`) и пяти команд `ci:*` из E1.1? В переданных материалах conductor не зафиксировал ни одного запуска."
+  ],
+  "residual_risk": "",
+  "reviewer": {
+    "effort": "high",
+    "model": "gpt-6.2-astra",
+    "provider": "codex",
+    "selector_source": "invocation:--options",
+    "session": "01a222e5-bb03-7242-a905-a9ea6ae2053e"
+  },
+  "round": 1,
+  "run": "cnd-20261128T160329Z-88c8af",
+  "subject": "TARIFFLER.E1.1",
+  "verdict": "RED"
+}

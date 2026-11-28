@@ -31,6 +31,7 @@ class Handoff(unittest.TestCase):
         def git(*args):
             return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=ci@example.invalid",
                                             *args], cwd=self.repo, text=True).strip()
+        self.git = git
         git("init", "-q")
         git("commit", "-q", "--allow-empty", "-m", "base")
         self.base = git("rev-parse", "HEAD")
@@ -113,3 +114,57 @@ class Handoff(unittest.TestCase):
         launcher.save(launcher.artifacts(self.repo, self.impl) / "evidence/V1.json", {"check_id": "V1", "exit": 1})
         with self.assertRaises(ValueError):
             self.accept()
+
+    def test_fresh_clone_continues_published_red_and_preserves_base(self):
+        (self.state / "runs/E1.1.json").unlink()
+        (self.state / "routes/E1.1-primary.json").unlink()
+        (self.repo / "product").write_text("candidate\n")
+        self.git("add", "product")
+        self.git("commit", "-qm", "reviewed E1.1")
+        reviewed = self.git("rev-parse", "HEAD")
+        (self.repo / "plan.md").write_text("handoff\n")
+        self.git("add", "plan.md")
+        self.git("commit", "-qm", "publish handoff")
+        tip = self.git("rev-parse", "HEAD")
+        root = self.repo.parent / "plan-root"
+        plan = root / "plans/tariffler"
+        checkpoint = plan / "review/handoff/E1.1.json"
+        proof = dict(self.proof, verdict="RED", open={"major": 3, "blocker": 0},
+                     candidate={"head": reviewed, "paths": {"product": self.git("rev-parse", reviewed + ":product")}},
+                     findings=[{"id": key} for key in ("F1", "F2", "F3")])
+        launcher.save(checkpoint, proof)
+        args = argparse.Namespace(command="implement", start=True, feedback=None, base=None, extra_grok=False)
+        native = launcher.cmd
+
+        def call(argv, cwd):
+            if argv[:2] == ["orch.py", "validate"]:
+                self.assertEqual(argv[2:], ["review-receipt", str(checkpoint)])
+                return '{"valid":true}'
+            if argv[:2] == ["orch.py", "conduct"]:
+                if "--dry-run" in argv:
+                    return json.dumps({"routes": {"executor": {"provider": "codex", "model": launcher.EXECUTOR}},
+                                       "available": {"executor": True}, "unavailable": {}})
+                return json.dumps({"run_id": "cnd-new", "log": str(self.state / "new.log")})
+            return native(argv, cwd)
+
+        with (patch.object(launcher, "ROOT", root), patch.object(launcher, "PLAN", plan),
+              patch.object(launcher, "task_brief", return_value="current specification"),
+              patch.object(launcher, "write_input", return_value="adhoc@fresh") as draft,
+              patch.object(launcher, "cmd", side_effect=call)):
+            launcher.do_launch(args, self.task, self.table, self.repo, self.state)
+            command = draft.call_args.args[1]
+            goal = command[command.index("--goal") + 1]
+            for finding in proof["findings"]:
+                self.assertIn(finding["id"], goal)
+            history = launcher.read(self.state / "runs/E1.1.json")
+            self.assertEqual(history["base"], self.base)
+            self.assertEqual(history["handoff"]["head"], reviewed)
+            self.assertEqual(history["handoff"]["reviewer"], "Astra")
+            self.assertEqual(history["launches"][-1]["head"], tip)
+            self.assertFalse(launcher.receipt_path("E1.1").exists())
+            with self.assertRaises(subprocess.CalledProcessError):
+                launcher.check_transferred_candidate(self.repo, checkpoint, history["handoff"], self.base)
+            (self.repo / "product").write_text("unreviewed\n")
+            self.git("commit", "-qam", "change reviewed code")
+            with self.assertRaisesRegex(ValueError, "differ from the merged candidate"):
+                launcher.check_transferred_candidate(self.repo, checkpoint, history["handoff"], "HEAD")

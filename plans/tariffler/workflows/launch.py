@@ -72,6 +72,35 @@ def read(path):
     return json.loads(path.read_text())
 
 
+def published_review(task):
+    """An unfinished item may ship its last native review with the plan."""
+    path = PLAN / "review" / "handoff" / f"{task.id}.json"
+    if not path.is_file():
+        return None
+    proof = read(path)
+    allowed = ("Neon", "Astra") if task.reviewer == "Neon" else (task.reviewer,)
+    route = tuple(proof["reviewer"].get(key) for key in ("provider", "model", "effort"))
+    reviewer = next((name for name in allowed if REVIEWERS[name] == route), None)
+    head, base = proof["candidate"]["head"], proof["base"]
+    if (proof["subject"] != f"TARIFFLER.{task.id}" or reviewer is None or not proof["run"]
+            or proof["verdict"] not in ("RED", "ATTENTION") or not any(proof["open"].values())
+            or not all(re.fullmatch(r"[a-f0-9]{40}", sha) for sha in (head, base)) or head == base):
+        raise ValueError(f"Invalid published correction receipt for {task.id}")
+    return {"base": base, "head": head, "run": proof["run"], "reviewer": reviewer,
+            "verdict": proof["verdict"], "open": proof["open"], "receipt": str(path.relative_to(ROOT)),
+            "branch": "main"}
+
+
+def check_transferred_candidate(repo, checkpoint, handoff, head):
+    cmd(["orch.py", "validate", "review-receipt", str(checkpoint)], repo)
+    reviewed = handoff["head"]
+    git(repo, "merge-base", "--is-ancestor", handoff["base"], reviewed)
+    git(repo, "merge-base", "--is-ancestor", reviewed, head)
+    paths = list(read(checkpoint)["candidate"]["paths"])
+    if not paths or git(repo, "--literal-pathspecs", "diff", "--name-only", reviewed, head, "--", *paths):
+        raise ValueError("Files from the published review differ from the merged candidate; inspect the current task state")
+
+
 def save(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
@@ -212,9 +241,21 @@ def do_launch(args, task, table, repo, directory):
         if git(repo, "status", "--porcelain"):
             raise ValueError("Start from a clean worktree containing the task dependencies")
     head = revision(repo, "HEAD")
-    base = revision(repo, args.base) if review else head
     history_path = state_root() / "runs" / (task.id + ".json")
     history = read(history_path) if history_path.exists() else {"base": head, "launches": []}
+    transferred = None if history_path.exists() else published_review(task)
+    feedback_file = args.feedback
+    if transferred:
+        if review:
+            raise ValueError(f"Continue {task.id} with implement from the merged candidate on {transferred['branch']}")
+        checkpoint = ROOT / transferred["receipt"]
+        if feedback_file and Path(feedback_file).resolve() != checkpoint:
+            raise ValueError(f"Expected the published SKM receipt at {checkpoint}")
+        check_transferred_candidate(repo, checkpoint, transferred, head)
+        history.update(base=transferred["base"], handoff=transferred)
+        feedback_file = checkpoint
+        print(f"Continuing {transferred['run']} · {transferred['reviewer']} {transferred['verdict']} · {checkpoint}", flush=True)
+    base = revision(repo, args.base) if review else history["base"]
     if args.start:
         if receipt_path(task.id).exists():
             raise ValueError("Item already accepted")
@@ -225,13 +266,17 @@ def do_launch(args, task, table, repo, directory):
         if args.extra_grok and not any(r["role"] == "review" and r["lane"] == "primary" and r["head"] == head
                                        for r in history["launches"]):
             raise ValueError("Complete the primary E7.3 review before requesting Grok")
-        if args.feedback:
+        if feedback_file and not transferred:
             last_review = history["launches"][-1] if history["launches"] else {}
             if last_review.get("role") != "review" or last_review["head"] != head:
                 raise ValueError("Feedback must belong to the last review of the current candidate")
             expected = artifacts(Path(last_review["repo"]), last_review) / "review-receipt.json"
-            if Path(args.feedback).resolve() != expected.resolve():
-                raise ValueError(f"Expected the latest SKM findings at {expected}")
+            if Path(feedback_file).resolve() != expected.resolve():
+                published = published_review(task)
+                if (not published or Path(feedback_file).resolve() != ROOT / published["receipt"]
+                        or Path(feedback_file).read_bytes() != expected.read_bytes()):
+                    raise ValueError(f"Expected the latest SKM findings at {expected}")
+                feedback_file = expected
             cmd(["orch.py", "validate", "review-receipt", str(expected)], repo)
             feedback = read(expected)
             if feedback["run"] != last_review["run"] or feedback["candidate"]["head"] != head:
@@ -258,12 +303,13 @@ def do_launch(args, task, table, repo, directory):
     extra = args.extra_grok
     lane = "extra" if extra else "primary"
     pinned = state_root() / "routes" / f"{task.id}-{lane}.json"
-    selected = read(pinned)["reviewer"] if pinned.exists() else ("Grok" if extra else task.reviewer)
+    initial_reviewer = history.get("handoff", {}).get("reviewer", task.reviewer)
+    selected = read(pinned)["reviewer"] if pinned.exists() else ("Grok" if extra else initial_reviewer)
     goal = (f"{task.id} · {task.goal}\nПроверка: {task.check}. "
             f"Прочитай {PLAN / 'slices.md'} (раздел ABI и срез {task.id}), а также {PLAN / 'README.md'}, architecture.md, data-model.md, implementation-map.md и execution.md рядом с ним.")
     goal += "\n\n" + brief
-    if args.feedback:
-        goal += "\nИсправь подтверждённые замечания из квитанции:\n" + Path(args.feedback).read_text()
+    if feedback_file:
+        goal += "\nИсправь подтверждённые замечания из квитанции:\n" + Path(feedback_file).read_text()
     argv = ["orch.py", "input", "adhoc", "--goal", goal]
     if review:
         argv += ["--review", f"{base}..{head}", "--plan", "TARIFFLER", "--item", task.id,
@@ -288,7 +334,7 @@ def do_launch(args, task, table, repo, directory):
                 return f"{role}: {info['unavailable'].get(role, 'route mismatch')}"
         return None
     problem = probe(selected)
-    if problem and review and selected == "Neon" and not pinned.exists():
+    if problem and review and selected == "Neon" and not pinned.exists() and not history.get("handoff"):
         print(f"Neon unavailable ({problem}). Assigned alternative: Astra.", file=sys.stderr)
         selected = "Astra"
         problem = probe(selected)
@@ -380,6 +426,7 @@ def main():
     if args.command == "check":
         for task in table.values():
             task_brief(task)
+            published_review(task)
         print(f"7 phases, {len(table)} routed items with specifications and examples; graph OK")
         return
     if args.command == "brief":
@@ -389,7 +436,9 @@ def main():
         for t in table.values():
             if (not (state_root() / "runs" / (t.id + ".json")).exists()
                     and not receipt_path(t.id).exists() and all(receipt_path(d).exists() for d in t.deps)):
-                print(f"{t.id}\t{t.repo}\t{t.goal}")
+                restored = published_review(t)
+                action = f"Continue {restored['verdict']} from {restored['branch']} (reviewed {restored['head']})" if restored else t.goal
+                print(f"{t.id}\t{t.repo}\t{action}")
         return
     if args.command == "status":
         if args.item and args.item not in table:
@@ -400,6 +449,10 @@ def main():
                 proof = receipt_path(key)
                 print(json.dumps({"item": key, **read(history), "accepted": proof.exists(),
                                   "ci": read(proof)["ci"] if proof.exists() else None}, ensure_ascii=False))
+            else:
+                restored = published_review(table[key])
+                if restored:
+                    print(json.dumps({"item": key, "accepted": False, "handoff": restored}, ensure_ascii=False))
         return
     if args.item not in table:
         raise ValueError("Unknown item: " + args.item)
