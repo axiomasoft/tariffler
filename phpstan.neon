@@ -1,0 +1,7 @@
+parameters:
+    level: max
+    paths:
+        - packages/core/src
+        - packages/core/config
+        - packages/core/database/migrations
+    tmpDir: build/phpstan

@@ -1,0 +1,18 @@
+{
+    "$schema": "https://raw.githubusercontent.com/axiomasoft/packman/v0.1.2/schemas/packman.schema.json",
+    "schema_version": 1,
+    "name": "axiomasoft/tariffler-monorepo",
+    "profile": "modular-platform",
+    "php": ">=8.4 <8.6",
+    "phpstan_level": "max",
+    "packages": [
+        {
+            "name": "axiomasoft/tariffler",
+            "path": "packages/core",
+            "namespace": "Tariffler\\Core\\",
+            "profile": "laravel-package",
+            "layer": "L1",
+            "type": "kernel"
+        }
+    ]
+}
