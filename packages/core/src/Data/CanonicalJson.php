@@ -27,7 +27,8 @@ final class CanonicalJson
             is_array($value) => array_is_list($value)
                 ? '['.implode(',', array_map(self::encode(...), $value)).']'
                 : self::object($value),
-            is_int($value), is_float($value) => self::number((float) $value),
+            is_int($value) => self::integer($value),
+            is_float($value) => self::number($value),
             is_string($value), is_bool($value), $value === null => json_encode(
                 $value,
                 JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS,
@@ -50,6 +51,17 @@ final class CanonicalJson
         }
 
         return '{'.implode(',', $encoded).'}';
+    }
+
+    private static function integer(int $value): string
+    {
+        // JCS uses binary64 numbers. The canonical spelling must also preserve the PHP integer stored in jsonb.
+        $encoded = self::number((float) $value);
+        if ($encoded !== (string) $value) {
+            throw new InvalidArgumentException('This integer loses precision in canonical JSON. Use a decimal string.');
+        }
+
+        return $encoded;
     }
 
     private static function number(float $value): string

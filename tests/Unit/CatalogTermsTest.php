@@ -30,6 +30,16 @@ final class CatalogTermsTest extends TestCase
         self::assertSame('{"external_id":"opaque/Ω","namespace":"commerce","type":"actor"}', (new Ref('commerce', 'actor', 'opaque/Ω'))->key());
     }
 
+    public function test_digest_v1_rejects_an_integer_that_would_change_in_canonical_json(): void
+    {
+        self::assertSame('9007199254740992', CanonicalJson::encode(9007199254740992));
+        self::assertSame('"9007199254740993"', CanonicalJson::encode('9007199254740993'));
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('Use a decimal string.');
+        CanonicalJson::digest(['number' => 9007199254740993]);
+    }
+
     public function test_uncanonical_quantities_are_rejected_before_sql(): void
     {
         foreach (['-1', '00', '1e3', str_repeat('9', 39), null] as $invalid) {

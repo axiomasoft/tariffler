@@ -13,13 +13,15 @@ use Tariffler\Core\TarifflerServiceProvider;
 
 require dirname(__DIR__, 5).'/vendor/autoload.php';
 
-[, $space, $contested, $independent] = $argv;
+[, $schema, $prefix, $space, $contested, $independent] = $argv;
 $app = Application::create(options: ['extra' => [
     'providers' => [PluginsServiceProvider::class, TarifflerServiceProvider::class],
 ]]);
 Config::set('tariffler.lock_timeout_ms', 10000);
 $publisher = $app->make(PublishPlanVersion::class);
 $database = $app->make(CatalogStore::class)->connection();
+$database->setTablePrefix($prefix);
+$database->statement("SELECT set_config('search_path', ?, false)", [$schema]);
 
 $database->beginTransaction();
 try {

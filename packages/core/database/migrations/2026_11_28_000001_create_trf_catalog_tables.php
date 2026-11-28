@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use Illuminate\Database\Connection;
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Support\Facades\DB;
 use Tariffler\Core\Database\CentralConnection;
@@ -27,9 +28,9 @@ return new class extends Migration
             throw new LogicException('Tariffler migrations require PostgreSQL.');
         }
 
-        $database->unprepared(<<<'SQL'
-            CREATE TABLE trf_commands (
-                space_id uuid NOT NULL REFERENCES trf_spaces (id) ON DELETE RESTRICT,
+        $this->runSql($database, <<<'SQL'
+            CREATE TABLE {trf_commands} (
+                space_id uuid NOT NULL REFERENCES {trf_spaces} (id) ON DELETE RESTRICT,
                 source_ref jsonb NOT NULL,
                 command_kind text NOT NULL,
                 operation_key text NOT NULL,
@@ -42,13 +43,18 @@ return new class extends Migration
                 policy_epoch bigint CHECK (policy_epoch > 0),
                 PRIMARY KEY (space_id, source_ref, command_kind, operation_key)
             );
-            CREATE UNIQUE INDEX trf_commands_policy_epoch
-                ON trf_commands (space_id, policy_epoch) WHERE policy_epoch IS NOT NULL;
-            CREATE INDEX trf_commands_policy_time
-                ON trf_commands (space_id, recorded_at, policy_epoch) WHERE policy_epoch IS NOT NULL;
-
-            CREATE TABLE trf_authority_heads (
-                space_id uuid NOT NULL REFERENCES trf_spaces (id) ON DELETE RESTRICT,
+            SQL,
+            <<<'SQL'
+            CREATE UNIQUE INDEX {trf_commands_policy_epoch}
+                ON {trf_commands} (space_id, policy_epoch) WHERE policy_epoch IS NOT NULL;
+            SQL,
+            <<<'SQL'
+            CREATE INDEX {trf_commands_policy_time}
+                ON {trf_commands} (space_id, recorded_at, policy_epoch) WHERE policy_epoch IS NOT NULL;
+            SQL,
+            <<<'SQL'
+            CREATE TABLE {trf_authority_heads} (
+                space_id uuid NOT NULL REFERENCES {trf_spaces} (id) ON DELETE RESTRICT,
                 authority_ref jsonb NOT NULL,
                 stream_scope_ref jsonb NOT NULL,
                 head_kind text NOT NULL CHECK (head_kind IN ('stream', 'subject')),
@@ -60,9 +66,10 @@ return new class extends Migration
                 proof_policy_version text NOT NULL,
                 PRIMARY KEY (space_id, authority_ref, stream_scope_ref, head_kind, scope_key)
             );
-
-            CREATE TABLE trf_plans (
-                space_id uuid NOT NULL REFERENCES trf_spaces (id) ON DELETE RESTRICT,
+            SQL,
+            <<<'SQL'
+            CREATE TABLE {trf_plans} (
+                space_id uuid NOT NULL REFERENCES {trf_spaces} (id) ON DELETE RESTRICT,
                 id uuid NOT NULL,
                 plan_key text NOT NULL,
                 family_key text NOT NULL,
@@ -71,10 +78,13 @@ return new class extends Migration
                 PRIMARY KEY (space_id, id),
                 UNIQUE (space_id, plan_key)
             );
-            CREATE INDEX trf_plans_family ON trf_plans (space_id, family_key, plan_key);
-
-            CREATE TABLE trf_features (
-                space_id uuid NOT NULL REFERENCES trf_spaces (id) ON DELETE RESTRICT,
+            SQL,
+            <<<'SQL'
+            CREATE INDEX {trf_plans_family} ON {trf_plans} (space_id, family_key, plan_key);
+            SQL,
+            <<<'SQL'
+            CREATE TABLE {trf_features} (
+                space_id uuid NOT NULL REFERENCES {trf_spaces} (id) ON DELETE RESTRICT,
                 id uuid NOT NULL,
                 feature_key text NOT NULL,
                 definition_version integer NOT NULL CHECK (definition_version > 0),
@@ -88,9 +98,10 @@ return new class extends Migration
                 UNIQUE (space_id, feature_key, definition_version),
                 UNIQUE (space_id, id, feature_key)
             );
-
-            CREATE TABLE trf_plan_versions (
-                space_id uuid NOT NULL REFERENCES trf_spaces (id) ON DELETE RESTRICT,
+            SQL,
+            <<<'SQL'
+            CREATE TABLE {trf_plan_versions} (
+                space_id uuid NOT NULL REFERENCES {trf_spaces} (id) ON DELETE RESTRICT,
                 id uuid NOT NULL,
                 plan_id uuid NOT NULL,
                 version integer NOT NULL CHECK (version > 0),
@@ -103,8 +114,8 @@ return new class extends Migration
                 retired_at timestamptz,
                 PRIMARY KEY (space_id, id),
                 UNIQUE (space_id, plan_id, version),
-                FOREIGN KEY (space_id, plan_id) REFERENCES trf_plans (space_id, id) ON DELETE RESTRICT,
-                FOREIGN KEY (space_id, base_version_id) REFERENCES trf_plan_versions (space_id, id) ON DELETE RESTRICT,
+                FOREIGN KEY (space_id, plan_id) REFERENCES {trf_plans} (space_id, id) ON DELETE RESTRICT,
+                FOREIGN KEY (space_id, base_version_id) REFERENCES {trf_plan_versions} (space_id, id) ON DELETE RESTRICT,
                 CHECK (base_version_id IS DISTINCT FROM id),
                 CHECK (
                     (state = 'draft' AND terms_digest IS NULL AND published_at IS NULL AND published_by IS NULL AND retired_at IS NULL)
@@ -113,9 +124,10 @@ return new class extends Migration
                         AND ((state = 'published' AND retired_at IS NULL) OR (state = 'retired' AND retired_at >= published_at AND retired_at IS NOT NULL)))
                 )
             );
-
-            CREATE TABLE trf_plan_terms (
-                space_id uuid NOT NULL REFERENCES trf_spaces (id) ON DELETE RESTRICT,
+            SQL,
+            <<<'SQL'
+            CREATE TABLE {trf_plan_terms} (
+                space_id uuid NOT NULL REFERENCES {trf_spaces} (id) ON DELETE RESTRICT,
                 id uuid NOT NULL,
                 version_id uuid NOT NULL,
                 feature_id uuid NOT NULL,
@@ -129,26 +141,30 @@ return new class extends Migration
                 origin_version_id uuid NOT NULL,
                 PRIMARY KEY (space_id, id),
                 UNIQUE (space_id, version_id, feature_key),
-                FOREIGN KEY (space_id, feature_id, feature_key) REFERENCES trf_features (space_id, id, feature_key) ON DELETE RESTRICT,
-                FOREIGN KEY (space_id, version_id) REFERENCES trf_plan_versions (space_id, id) ON DELETE RESTRICT,
-                FOREIGN KEY (space_id, origin_version_id) REFERENCES trf_plan_versions (space_id, id) ON DELETE RESTRICT,
+                FOREIGN KEY (space_id, feature_id, feature_key) REFERENCES {trf_features} (space_id, id, feature_key) ON DELETE RESTRICT,
+                FOREIGN KEY (space_id, version_id) REFERENCES {trf_plan_versions} (space_id, id) ON DELETE RESTRICT,
+                FOREIGN KEY (space_id, origin_version_id) REFERENCES {trf_plan_versions} (space_id, id) ON DELETE RESTRICT,
                 CHECK (
                     (rule_state = 'limited' AND limit_minor IS NOT NULL AND limit_minor >= 0 AND limit_minor < 'Infinity'::numeric)
                     OR (rule_state IN ('denied', 'enabled', 'unlimited') AND limit_minor IS NULL)
                 )
             );
-            CREATE INDEX trf_plan_terms_feature ON trf_plan_terms (space_id, feature_id, version_id);
-
-            CREATE TABLE trf_assignments (
-                space_id uuid NOT NULL REFERENCES trf_spaces (id) ON DELETE RESTRICT,
+            SQL,
+            <<<'SQL'
+            CREATE INDEX {trf_plan_terms_feature} ON {trf_plan_terms} (space_id, feature_id, version_id);
+            SQL,
+            <<<'SQL'
+            CREATE TABLE {trf_assignments} (
+                space_id uuid NOT NULL REFERENCES {trf_spaces} (id) ON DELETE RESTRICT,
                 id uuid NOT NULL,
                 assignment_key text NOT NULL,
                 PRIMARY KEY (space_id, id),
                 UNIQUE (space_id, assignment_key)
             );
-
-            CREATE TABLE trf_assignment_revisions (
-                space_id uuid NOT NULL REFERENCES trf_spaces (id) ON DELETE RESTRICT,
+            SQL,
+            <<<'SQL'
+            CREATE TABLE {trf_assignment_revisions} (
+                space_id uuid NOT NULL REFERENCES {trf_spaces} (id) ON DELETE RESTRICT,
                 id uuid NOT NULL,
                 assignment_id uuid NOT NULL,
                 revision integer NOT NULL CHECK (revision > 0),
@@ -173,8 +189,8 @@ return new class extends Migration
                 evidence_ref jsonb NOT NULL,
                 PRIMARY KEY (space_id, id),
                 UNIQUE (space_id, assignment_id, revision, segment),
-                FOREIGN KEY (space_id, assignment_id) REFERENCES trf_assignments (space_id, id) ON DELETE RESTRICT,
-                FOREIGN KEY (space_id, plan_version_id) REFERENCES trf_plan_versions (space_id, id) ON DELETE RESTRICT,
+                FOREIGN KEY (space_id, assignment_id) REFERENCES {trf_assignments} (space_id, id) ON DELETE RESTRICT,
+                FOREIGN KEY (space_id, plan_version_id) REFERENCES {trf_plan_versions} (space_id, id) ON DELETE RESTRICT,
                 CHECK (service_context <> ''),
                 CHECK (NOT isempty(valid) AND lower_inc(valid) AND isfinite(lower(valid))
                     AND NOT upper_inc(valid) AND (upper_inf(valid) OR isfinite(upper(valid)))),
@@ -184,9 +200,10 @@ return new class extends Migration
                 CHECK ((overage_basis_ref IS NULL) = (payer_ref IS NULL)),
                 EXCLUDE USING gist (space_id WITH =, subject_key WITH =, context_key WITH =, slot WITH =, valid WITH &&, known WITH &&)
             );
-
-            CREATE TABLE trf_overrides (
-                space_id uuid NOT NULL REFERENCES trf_spaces (id) ON DELETE RESTRICT,
+            SQL,
+            <<<'SQL'
+            CREATE TABLE {trf_overrides} (
+                space_id uuid NOT NULL REFERENCES {trf_spaces} (id) ON DELETE RESTRICT,
                 id uuid NOT NULL,
                 override_key text NOT NULL,
                 revision integer NOT NULL CHECK (revision > 0),
@@ -208,8 +225,8 @@ return new class extends Migration
                 recorded_at timestamptz NOT NULL,
                 PRIMARY KEY (space_id, id),
                 UNIQUE (space_id, override_key, revision, segment),
-                FOREIGN KEY (space_id, assignment_id) REFERENCES trf_assignments (space_id, id) ON DELETE RESTRICT,
-                FOREIGN KEY (space_id, feature_id) REFERENCES trf_features (space_id, id) ON DELETE RESTRICT,
+                FOREIGN KEY (space_id, assignment_id) REFERENCES {trf_assignments} (space_id, id) ON DELETE RESTRICT,
+                FOREIGN KEY (space_id, feature_id) REFERENCES {trf_features} (space_id, id) ON DELETE RESTRICT,
                 CHECK (service_context <> ''),
                 CHECK (NOT isempty(valid) AND lower_inc(valid) AND isfinite(lower(valid))
                     AND NOT upper_inc(valid) AND (upper_inf(valid) OR isfinite(upper(valid)))),
@@ -221,8 +238,8 @@ return new class extends Migration
             );
             SQL);
 
-        $database->unprepared(<<<'SQL'
-            CREATE FUNCTION trf_guard_plan_version() RETURNS trigger LANGUAGE plpgsql AS $$
+        $this->runSql($database, <<<'SQL'
+            CREATE FUNCTION {trf_guard_plan_version}() RETURNS trigger LANGUAGE plpgsql AS $$
             DECLARE
                 base_state text;
             BEGIN
@@ -246,7 +263,7 @@ return new class extends Migration
                 END IF;
 
                 IF NEW.base_version_id IS NOT NULL THEN
-                    EXECUTE format('SELECT state FROM %I.trf_plan_versions WHERE space_id = $1 AND id = $2 FOR SHARE', TG_TABLE_SCHEMA)
+                    EXECUTE format('SELECT state FROM %I.%I WHERE space_id = $1 AND id = $2 FOR SHARE', TG_TABLE_SCHEMA, TG_TABLE_NAME)
                         INTO base_state USING NEW.space_id, NEW.base_version_id;
                     IF base_state IS DISTINCT FROM 'published' THEN
                         RAISE EXCEPTION 'Base version must be published in the same space' USING ERRCODE = '23503';
@@ -255,16 +272,18 @@ return new class extends Migration
                 RETURN NEW;
             END
             $$;
-
-            CREATE TRIGGER trf_guard_plan_version BEFORE INSERT OR UPDATE OR DELETE ON trf_plan_versions
-                FOR EACH ROW EXECUTE FUNCTION trf_guard_plan_version();
-
-            CREATE FUNCTION trf_guard_plan_term() RETURNS trigger LANGUAGE plpgsql AS $$
+            SQL,
+            <<<'SQL'
+            CREATE TRIGGER trf_guard_plan_version BEFORE INSERT OR UPDATE OR DELETE ON {trf_plan_versions}
+                FOR EACH ROW EXECUTE FUNCTION {trf_guard_plan_version}();
+            SQL,
+            <<<'SQL'
+            CREATE FUNCTION {trf_guard_plan_term}() RETURNS trigger LANGUAGE plpgsql AS $$
             DECLARE
                 parent_state text;
             BEGIN
                 IF TG_OP <> 'INSERT' THEN
-                    EXECUTE format('SELECT state FROM %I.trf_plan_versions WHERE space_id = $1 AND id = $2 FOR NO KEY UPDATE', TG_TABLE_SCHEMA)
+                    EXECUTE format('SELECT state FROM %I.%I WHERE space_id = $1 AND id = $2 FOR NO KEY UPDATE', TG_TABLE_SCHEMA, TG_ARGV[0])
                         INTO parent_state USING OLD.space_id, OLD.version_id;
                     IF parent_state IS DISTINCT FROM 'draft' THEN
                         RAISE EXCEPTION 'Published plan terms are immutable' USING ERRCODE = '55000';
@@ -275,7 +294,7 @@ return new class extends Migration
                     RETURN OLD;
                 END IF;
 
-                EXECUTE format('SELECT state FROM %I.trf_plan_versions WHERE space_id = $1 AND id = $2 FOR NO KEY UPDATE', TG_TABLE_SCHEMA)
+                EXECUTE format('SELECT state FROM %I.%I WHERE space_id = $1 AND id = $2 FOR NO KEY UPDATE', TG_TABLE_SCHEMA, TG_ARGV[0])
                     INTO parent_state USING NEW.space_id, NEW.version_id;
                 IF parent_state IS NULL THEN
                     RAISE EXCEPTION 'Term parent version must exist in the same space' USING ERRCODE = '23503';
@@ -283,30 +302,34 @@ return new class extends Migration
                 IF parent_state <> 'draft' THEN
                     RAISE EXCEPTION 'Published plan terms are immutable' USING ERRCODE = '55000';
                 END IF;
-                EXECUTE format('SELECT 1 FROM %I.trf_features WHERE space_id = $1 AND id = $2 FOR SHARE', TG_TABLE_SCHEMA)
+                EXECUTE format('SELECT 1 FROM %I.%I WHERE space_id = $1 AND id = $2 FOR SHARE', TG_TABLE_SCHEMA, TG_ARGV[1])
                     USING NEW.space_id, NEW.feature_id;
                 RETURN NEW;
             END
             $$;
-
-            CREATE TRIGGER trf_guard_plan_term BEFORE INSERT OR UPDATE OR DELETE ON trf_plan_terms
-                FOR EACH ROW EXECUTE FUNCTION trf_guard_plan_term();
-
-            CREATE FUNCTION trf_guard_plan_truncate() RETURNS trigger LANGUAGE plpgsql AS $$
+            SQL,
+            <<<'SQL'
+            CREATE TRIGGER trf_guard_plan_term BEFORE INSERT OR UPDATE OR DELETE ON {trf_plan_terms}
+                FOR EACH ROW EXECUTE FUNCTION {trf_guard_plan_term}({trf_plan_versions}, {trf_features});
+            SQL,
+            <<<'SQL'
+            CREATE FUNCTION {trf_guard_plan_truncate}() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
                 RAISE EXCEPTION 'Catalog history cannot be truncated' USING ERRCODE = '55000';
             END
             $$;
-
-            CREATE TRIGGER trf_guard_plan_truncate BEFORE TRUNCATE ON trf_plan_terms
-                FOR EACH STATEMENT EXECUTE FUNCTION trf_guard_plan_truncate();
-
-            CREATE FUNCTION trf_guard_feature_definition() RETURNS trigger LANGUAGE plpgsql AS $$
+            SQL,
+            <<<'SQL'
+            CREATE TRIGGER trf_guard_plan_truncate BEFORE TRUNCATE ON {trf_plan_terms}
+                FOR EACH STATEMENT EXECUTE FUNCTION {trf_guard_plan_truncate}();
+            SQL,
+            <<<'SQL'
+            CREATE FUNCTION {trf_guard_feature_definition}() RETURNS trigger LANGUAGE plpgsql AS $$
             DECLARE
                 referenced boolean;
             BEGIN
-                EXECUTE format('SELECT EXISTS (SELECT 1 FROM %1$I.trf_plan_terms WHERE space_id = $1 AND feature_id = $2)
-                    OR EXISTS (SELECT 1 FROM %1$I.trf_overrides WHERE space_id = $1 AND feature_id = $2)', TG_TABLE_SCHEMA)
+                EXECUTE format('SELECT EXISTS (SELECT 1 FROM %1$I.%2$I WHERE space_id = $1 AND feature_id = $2)
+                    OR EXISTS (SELECT 1 FROM %1$I.%3$I WHERE space_id = $1 AND feature_id = $2)', TG_TABLE_SCHEMA, TG_ARGV[0], TG_ARGV[1])
                     INTO referenced USING OLD.space_id, OLD.id;
                 IF referenced THEN
                     RAISE EXCEPTION 'Referenced feature definitions are immutable' USING ERRCODE = '55000';
@@ -314,20 +337,23 @@ return new class extends Migration
                 RETURN NEW;
             END
             $$;
-
-            CREATE TRIGGER trf_guard_feature_definition BEFORE UPDATE ON trf_features
-                FOR EACH ROW EXECUTE FUNCTION trf_guard_feature_definition();
-
-            CREATE FUNCTION trf_lock_override_feature() RETURNS trigger LANGUAGE plpgsql AS $$
+            SQL,
+            <<<'SQL'
+            CREATE TRIGGER trf_guard_feature_definition BEFORE UPDATE ON {trf_features}
+                FOR EACH ROW EXECUTE FUNCTION {trf_guard_feature_definition}({trf_plan_terms}, {trf_overrides});
+            SQL,
+            <<<'SQL'
+            CREATE FUNCTION {trf_lock_override_feature}() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
-                EXECUTE format('SELECT 1 FROM %I.trf_features WHERE space_id = $1 AND id = $2 FOR SHARE', TG_TABLE_SCHEMA)
+                EXECUTE format('SELECT 1 FROM %I.%I WHERE space_id = $1 AND id = $2 FOR SHARE', TG_TABLE_SCHEMA, TG_ARGV[0])
                     USING NEW.space_id, NEW.feature_id;
                 RETURN NEW;
             END
             $$;
-
-            CREATE TRIGGER trf_lock_override_feature BEFORE INSERT OR UPDATE OF space_id, feature_id ON trf_overrides
-                FOR EACH ROW EXECUTE FUNCTION trf_lock_override_feature();
+            SQL,
+            <<<'SQL'
+            CREATE TRIGGER trf_lock_override_feature BEFORE INSERT OR UPDATE OF space_id, feature_id ON {trf_overrides}
+                FOR EACH ROW EXECUTE FUNCTION {trf_lock_override_feature}({trf_features});
             SQL);
     }
 
@@ -339,11 +365,26 @@ return new class extends Migration
             throw new LogicException("Tariffler rollback must use the [{$connection}] database connection.");
         }
 
-        DB::connection()->unprepared(<<<'SQL'
-            DROP TABLE trf_overrides, trf_assignment_revisions, trf_assignments, trf_plan_terms,
-                trf_plan_versions, trf_features, trf_plans, trf_authority_heads, trf_commands;
-            DROP FUNCTION trf_lock_override_feature(), trf_guard_feature_definition(), trf_guard_plan_truncate(),
-                trf_guard_plan_term(), trf_guard_plan_version();
+        $this->runSql(DB::connection(), <<<'SQL'
+            DROP TABLE {trf_overrides}, {trf_assignment_revisions}, {trf_assignments}, {trf_plan_terms},
+                {trf_plan_versions}, {trf_features}, {trf_plans}, {trf_authority_heads}, {trf_commands};
+            SQL,
+            <<<'SQL'
+            DROP FUNCTION {trf_lock_override_feature}(), {trf_guard_feature_definition}(), {trf_guard_plan_truncate}(),
+                {trf_guard_plan_term}(), {trf_guard_plan_version}();
             SQL);
+    }
+
+    private function runSql(Connection $database, string ...$statements): void
+    {
+        $grammar = $database->getQueryGrammar();
+        foreach ($statements as $statement) {
+            $sql = preg_replace_callback(
+                '/\{(trf_[a-z_]+)\}/',
+                static fn (array $matches): string => $grammar->wrapTable($matches[1]),
+                $statement,
+            ) ?? throw new LogicException('Could not wrap catalog SQL identifiers.');
+            $database->statement($sql);
+        }
     }
 };

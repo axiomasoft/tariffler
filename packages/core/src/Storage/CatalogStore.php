@@ -139,9 +139,11 @@ final class CatalogStore
                     throw new CatalogRejection('invalid_admin_proof');
                 }
 
+                $grammar = $database->getQueryGrammar();
+                $spaces = $grammar->wrapTable('trf_spaces');
                 /** @var object{policy_epoch: int, recorded_at: string} $position */
-                $position = $database->selectOne(<<<'SQL'
-                    UPDATE trf_spaces SET policy_epoch = policy_epoch + 1,
+                $position = $database->selectOne(<<<SQL
+                    UPDATE $spaces SET policy_epoch = policy_epoch + 1,
                         last_policy_recorded_at = greatest(clock_timestamp(), last_policy_recorded_at + interval '1 microsecond')
                     WHERE id = ?
                     RETURNING policy_epoch, last_policy_recorded_at::text AS recorded_at
@@ -151,8 +153,9 @@ final class CatalogStore
                 $resultRef = $write($database, $epoch, $recordedAt);
 
                 // E1.2 stores the committed policy position. The public replay protocol is owned by CommandJournal.
-                $insert = $database->affectingStatement(<<<'SQL'
-                    INSERT INTO trf_commands (space_id, source_ref, command_kind, operation_key, input_digest,
+                $commands = $grammar->wrapTable('trf_commands');
+                $insert = $database->affectingStatement(<<<SQL
+                    INSERT INTO $commands (space_id, source_ref, command_kind, operation_key, input_digest,
                         result_code, result_ref, recorded_at, policy_epoch)
                     VALUES (?, ?, ?, ?, ?, 'succeeded', ?, ?, ?)
                     ON CONFLICT (space_id, source_ref, command_kind, operation_key) DO NOTHING
@@ -290,8 +293,8 @@ final class CatalogStore
             ->join('trf_features AS f', fn (JoinClause $join) => $join->on('o.space_id', 'f.space_id')->on('o.feature_id', 'f.id'))
             ->where('o.space_id', $spaceId)->where('o.context_key', $context ?? '')
             ->where('f.feature_key', $featureKey)->where('o.action', 'local_block')
-            ->whereRaw('o.target_key = (?::jsonb)::text', [$subject->key()])
-            ->whereRaw('o.valid @> ?::timestamptz AND o.known @> ?::bigint', [self::timestamp($effectiveAt), $knownEpoch])
+            ->whereRaw('target_key = (?::jsonb)::text', [$subject->key()])
+            ->whereRaw('valid @> ?::timestamptz AND known @> ?::bigint', [self::timestamp($effectiveAt), $knownEpoch])
             ->orderBy('o.priority')->orderBy('o.id')->get(['o.*'])->all();
 
         return array_values($rows);
@@ -322,21 +325,22 @@ final class CatalogStore
         }
 
         $revision = $expectedRevision + 1;
+        $grammar = $database->getQueryGrammar();
+        $relation = $grammar->wrapTable($table);
         $database->update(
-            "UPDATE $table SET known = int8range(lower(known), ?::bigint, '[)')
+            "UPDATE $relation SET known = int8range(lower(known), ?::bigint, '[)')
              WHERE space_id = ? AND $keyColumn = ? AND upper_inf(known)",
             [$epoch, $spaceId, $key],
         );
 
-        $grammar = $database->getQueryGrammar();
         $columns = implode(', ', array_map($grammar->wrap(...), array_keys($fields)));
         $database->insert(
-            "INSERT INTO $table (space_id, id, $keyColumn, revision, segment, valid, known, recorded_at, $columns)
+            "INSERT INTO $relation (space_id, id, $keyColumn, revision, segment, valid, known, recorded_at, $columns)
              SELECT space_id, gen_random_uuid(), $keyColumn, ?,
                  row_number() OVER (ORDER BY lower(remainder.valid), id) + 1,
                  remainder.valid, int8range(?::bigint, NULL, '[)'), ?, $columns
-             FROM $table
-             CROSS JOIN LATERAL unnest(tstzmultirange($table.valid) - tstzmultirange(?::tstzrange)) AS remainder(valid)
+             FROM $relation
+             CROSS JOIN LATERAL unnest(tstzmultirange($relation.valid) - tstzmultirange(?::tstzrange)) AS remainder(valid)
              WHERE space_id = ? AND $keyColumn = ? AND upper(known) = ?::bigint",
             [$revision, $epoch, $recordedAt, $valid, $spaceId, $key, $epoch],
         );

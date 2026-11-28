@@ -33,6 +33,8 @@ use Tariffler\Core\TarifflerServiceProvider;
 
 final class CatalogPostgresTest extends TestCase
 {
+    private const string PREFIX = 'app_';
+
     private const string SPACE = 'e1200000-0000-4000-8000-000000000001';
 
     private const string OTHER_SPACE = 'e1200000-0000-4000-8000-000000000002';
@@ -44,6 +46,8 @@ final class CatalogPostgresTest extends TestCase
     private CatalogStore $store;
 
     private PostgresConnection $database;
+
+    private string $schema;
 
     private Ref $actor;
 
@@ -64,7 +68,9 @@ final class CatalogPostgresTest extends TestCase
 
         $this->store = $this->app->make(CatalogStore::class);
         $this->database = $this->store->connection();
-        self::assertSame(0, Artisan::call('migrate', ['--database' => $this->database->getName(), '--force' => true]), Artisan::output());
+        $this->database->setTablePrefix(self::PREFIX);
+        $this->schema = $this->createSchema();
+        $this->migrateCatalog($this->schema);
         $this->actor = new Ref('commerce', 'operator', 'catalog-admin');
         $this->subject = new Ref('edufy', 'school', 'school-A');
         $this->evidence = new Ref('commerce', 'evidence', 'approval');
@@ -76,15 +82,35 @@ final class CatalogPostgresTest extends TestCase
     protected function tearDown(): void
     {
         try {
-            if (isset($this->database)) {
-                self::assertSame(0, Artisan::call('migrate:rollback', [
-                    '--database' => $this->database->getName(),
-                    '--force' => true,
-                ]), Artisan::output());
+            if (isset($this->schema)) {
+                $this->dropSchema($this->schema);
             }
         } finally {
             parent::tearDown();
         }
+    }
+
+    public function test_fixture_migrations_and_cleanup_preserve_a_preexisting_catalog(): void
+    {
+        $version = $this->draft(1, self::V1);
+        $isolated = $this->createSchema();
+        try {
+            $this->migrateCatalog($isolated);
+            self::assertSame($isolated, $this->database->scalar('SELECT current_schema()'));
+            self::assertTrue($this->database->scalar('SELECT to_regclass(?) IS NOT NULL', [self::PREFIX.'trf_plan_versions']));
+            self::assertSame(0, $this->database->table('trf_plan_versions')->count());
+            self::assertSame(0, Artisan::call('migrate:rollback', [
+                '--database' => $this->database->getName(),
+                '--force' => true,
+            ]), Artisan::output());
+            self::assertFalse($this->database->scalar('SELECT to_regclass(?) IS NOT NULL', [self::PREFIX.'trf_plan_versions']));
+            self::assertFalse($this->database->scalar('SELECT to_regprocedure(?) IS NOT NULL', [self::PREFIX.'trf_guard_plan_term()']));
+        } finally {
+            $this->dropSchema($isolated);
+            $this->database->statement("SET search_path TO {$this->schema}");
+        }
+
+        self::assertSame($version, $this->versionRow($version)->id);
     }
 
     public function test_publication_materializes_exact_states_and_retire_preserves_pinned_assignments(): void
@@ -148,7 +174,8 @@ final class CatalogPostgresTest extends TestCase
         $this->assertSqlState('55000', fn () => $this->database->table('trf_plan_terms')->where('version_id', $v2)->delete());
         $this->assertSqlState('55000', fn () => $this->database->table('trf_plan_terms')
             ->insert($this->rawTerm($v2, $journal, 'another')));
-        $this->assertSqlState('55000', fn () => $this->database->statement('TRUNCATE trf_plan_terms'));
+        $termTable = $this->database->getQueryGrammar()->wrapTable('trf_plan_terms');
+        $this->assertSqlState('55000', fn () => $this->database->statement("TRUNCATE $termTable"));
         $this->assertSqlState('55000', fn () => $this->database->table('trf_plan_versions')->where('id', $v1)->delete());
         $this->assertSqlState('55000', fn () => $this->database->table('trf_plan_versions')->where('id', $v1)
             ->update(['retired_at' => '2026-12-01']));
@@ -260,6 +287,28 @@ final class CatalogPostgresTest extends TestCase
         }
     }
 
+    public function test_draft_rejects_a_lossy_integer_before_saving_and_preserves_its_decimal_string(): void
+    {
+        $journal = $this->seedFeature('journal');
+        $term = ['featureId' => $journal, 'ruleState' => RuleState::Enabled, 'schemaVersion' => '1'];
+
+        try {
+            $this->draft(1, self::V1, terms: [
+                'journal' => [...$term, 'params' => ['number' => 9007199254740993]],
+            ]);
+            self::fail('A lossy integer was stored.');
+        } catch (InvalidArgumentException $exception) {
+            self::assertStringContainsString('Use a decimal string.', $exception->getMessage());
+        }
+        self::assertSame(0, $this->database->table('trf_plan_versions')->count());
+
+        $draft = $this->draft(1, self::V1, terms: [
+            'journal' => [...$term, 'params' => ['number' => '9007199254740993']],
+        ]);
+        [$row] = $this->store->termRows($this->database, self::SPACE, $draft);
+        self::assertSame(['number' => '9007199254740993'], $this->store->termView($row)->params);
+    }
+
     public function test_sql_rejects_mismatched_feature_keys_cross_space_links_and_draft_bases(): void
     {
         $sameSpace = $this->seedFeature('journal');
@@ -296,7 +345,9 @@ final class CatalogPostgresTest extends TestCase
         $this->database->table('trf_plan_versions')->whereIn('id', [$contested, $independent])->update(['draft_revision' => 3]);
 
         $input = new InputStream;
-        $worker = new Process([PHP_BINARY, __DIR__.'/Fixtures/publish-worker.php', self::SPACE, $contested, $independent], timeout: 20);
+        $worker = new Process([
+            PHP_BINARY, __DIR__.'/Fixtures/publish-worker.php', $this->schema, self::PREFIX, self::SPACE, $contested, $independent,
+        ], timeout: 20);
         $worker->setInput($input)->start();
         try {
             self::assertTrue($worker->waitUntil(static fn ($type, $bytes) => $type === Process::OUT && str_contains($bytes, "\n")), $worker->getErrorOutput());
@@ -346,7 +397,9 @@ final class CatalogPostgresTest extends TestCase
 
     public function test_policy_time_advances_one_microsecond_if_the_clock_is_behind(): void
     {
-        $this->database->update("UPDATE trf_spaces SET last_policy_recorded_at = clock_timestamp() + interval '1 hour' WHERE id = ?", [self::SPACE]);
+        $this->database->table('trf_spaces')->where('id', self::SPACE)->update([
+            'last_policy_recorded_at' => $this->database->raw("clock_timestamp() + interval '1 hour'"),
+        ]);
         $previous = new DateTimeImmutable($this->database->table('trf_spaces')->where('id', self::SPACE)->value('last_policy_recorded_at'));
         $version = $this->draft(1, self::V1);
         $published = $this->publish($version, 'clock-skew');
@@ -360,6 +413,28 @@ final class CatalogPostgresTest extends TestCase
         $this->assertSqlState('23505', fn () => $this->database->table('trf_commands')->insert(array_replace($entry, [
             'operation_key' => 'duplicate-epoch',
         ])));
+    }
+
+    private function createSchema(): string
+    {
+        $schema = 'trf_catalog_'.bin2hex(random_bytes(12));
+        $this->database->statement("CREATE SCHEMA $schema");
+
+        return $schema;
+    }
+
+    private function migrateCatalog(string $schema): void
+    {
+        $this->database->statement("SET search_path TO $schema");
+        self::assertSame(0, Artisan::call('migrate', [
+            '--database' => $this->database->getName(),
+            '--force' => true,
+        ]), Artisan::output());
+    }
+
+    private function dropSchema(string $schema): void
+    {
+        $this->database->statement("DROP SCHEMA $schema CASCADE");
     }
 
     private function draft(int $version, string $id, ?string $base = null, array $terms = []): string
