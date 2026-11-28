@@ -1,0 +1,7 @@
+**Прочитанная редакция:** **R3-c721f6db04bf** (SHA-256 манифеста `c721f6db04bf9295834fdd77215c2d845dc6df779ec0fd8e98d64451c03ce5de` совпал побайтово, `13/13 OK`).
+
+Сверка с `R2-6481643d5ab4.sha256` подтверждает: 12 из 13 файлов идентичны R2; изменена только строка `trf_grants` в [data-model.md D4](file:///home/vostrikov/projects/packages/tariffler/plans/tariffler/data-model.md#L47). Добавленные `replaced_grant_id?` и `amendment_ref?`, их совместная заполненность, составной внутрипуловый FK `(space_id, pool_id, replaced_grant_id)` на `UNIQUE(space_id, pool_id, id)` и частичный `UNIQUE(space_id, replaced_grant_id, amendment_ref) WHERE replaced_grant_id IS NOT NULL` полностью согласованы с [D1](file:///home/vostrikov/projects/packages/tariffler/plans/tariffler/data-model.md#L7) и описанием S9 / `grant amendment` в [D4](file:///home/vostrikov/projects/packages/tariffler/plans/tariffler/data-model.md#L55).
+
+Все выводы по закрытию R1, сценариям **S1–S12**, внешним условиям экономического пилота и готовности к старту реализации с **E1** (включая E1–E4 и положительный контроль E5 на `second`/`fixed` до новой ревизии Billium с `token`) полностью применимы к редакции **R3-c721f6db04bf**. Новых проблем и регрессий нет.
+
+**Вердикт:** **`APPROVE`** для редакции **R3-c721f6db04bf**. Оставшихся блокеров детализации плана нет.

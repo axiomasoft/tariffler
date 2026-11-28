@@ -1,0 +1,123 @@
+Синтез Codex в целом сильный: решения по `factId` без `rev`, полной неотрицательной замене `250`, HTTP v1 + enrichment, запрету двух писателей для `ai_credits` и выносу S10 в отдельный order authority закрывают ключевые ошибки обоих отчётов в `research/`. Ниже — точечные поправки, опровержения и проверяемые позиции для финальной редакции.
+
+---
+
+### 1. Место портов/SPI и папок
+
+* **Папки vs Composer-имена:** зафиксировать `packages/{core,sponsorship,quotas,testkit}` (как в [architecture.md](file:///home/vostrikov/projects/packages/tariffler/plans/tariffler/architecture.md#L7-L15) и CHATOM/Packman), а не `packages/tariffler-*` из отчёта Neon.
+* **Где живут SPI:** раз `sponsorship` и `quotas` — независимые соседи на `core`, все общие версионированные контракты живут в `packages/core/src/Contracts/` (`Ref` с `(namespace, type, id)` и NFC-нормализацией, `ServiceContext`, `RuleState` = `denied|enabled|limited|unlimited` + отсутствие строки, `AuthorityVerifier` + `AuthorityProof`, `FundingResolver` с двумя слотами `includedFunding` и `overageFunding`, реестр обработчиков `(handlerId, version)`).
+* **Поправка (разрыв связки `sponsorship` ↔ `quotas`):** `core` не должен знать таблицы квот, а `sponsorship` — таблицы `trf_pools`. `sponsorship` отдаёт только непрозрачный маршрут (`coverage_ref`, `included_basis_ref`, `overage_basis_ref`, `payer_ref`, `funding_mode`, `valid_range`), а `quotas` резолвит по нему свой `trf_pool_bindings` и `trf_consent_windows`. Если маршрут выбран, но биндинг/пул в `quotas` отсутствует — **fail-closed `unresolved: MISSING_POOL_BINDING`** (никакого тихого fallback).
+* **Опровержение идеи «положить `beneficiary_ref/holder_ref` везде заранее» (Carbon):** в `trf_assignments` ядра достаточно `subject_ref` + `agreement_ref`/`component_ref`; делегирование остаётся в `trf_coverages` (`sponsorship`), иначе минимальное ядро S1 обрастает чужой семантикой.
+* **Проверка Packman feed:** для `core` обязателен `core-only` consumer-тест (число таблиц, SQL-запросов, сервисов контейнера по образцу `AzGuard::CoreOnlyPanelTest`) + установка из собранного Packman feed вне монорепо. *[Предположение о внешней системе: нужно проверить локально, что `axiomasoft/packman` не тянет в `core` транзитивные зависимости панелей/UI.]*
+
+---
+
+### 2. Контекст и авторизация при гонке с отзывом
+
+* **Опровержение эвристики Carbon по S5:** нельзя проверять контекст только «если у субъекта > 1 назначения» — это маскирует баг до появления второго профиля. **Поправка:** обязательность `service_context` задаётся декларативно на функции (`requires_context = true` в `trf_features`, либо явный контекст обязателен всегда); пропуск всегда даёт `denied/unresolved: CONTEXT_REQUIRED` при 0 списаний.
+* **Гонка `decide → reserve → LLM → settle`:**
+  1. `decide()` — чистое чтение без гарантий; `reserve()` **никогда** не доверяет закэшированному `Decision`.
+  2. `AuthorityVerifier` вызывается **до** короткой транзакции блокировки пула (никаких сетевых вызовов внутри TX!), возвращая `AuthorityProof(verified_at, evidence_ref, evidence_revision)`.
+  3. Внутри TX `reserve()` (под блокировкой ресурсных строк) перепроверяются локальные `trf_assignments`, `trf_overrides` (защищённый `DENY`), `trf_coverages`, `trf_consents` на `effective_at`, свежесть `verified_at >= now() - max_staleness` и ревизия локальных событий (например, `gov.school.jurisdiction_changed`).
+  4. **До отправки во внешний провайдер** (если задача шла через очередь): проверять `lease_until` и маркер отзыва (`Tenant` incarnation / `authority_epoch`); при просрочке или отзыве — **не отправлять** и выполнить `release(pre_dispatch_revoked)`.
+  5. **Точка невозврата:** если работа уже отправлена/выполнена, `settle()` и `correct()` **не перепроверяют** текущее право актора и не перевычисляют покрытие — закрытие идёт строго по замороженному `trf_decision_snapshots`.
+  6. **Исторический `explain`:** проверяет **текущие** права зрителя (`viewer`); отозванный взрослый в S2 получает `403` даже на чтение старых операций.
+* **Уязвимость внешней системы:** в [edufy.md](file:///home/vostrikov/projects/packages/tariffler/plans/tariffler/findings/edufy.md#L20) отмечено, что `Identity::ParentRelationshipReader` отвечает только на текущее состояние. Значит: (а) ретроспективное доказательство держится исключительно на сохранённом `AuthorityProof` в `trf_decision_snapshots`; (б) при раздельных БД Identity и Tariffler остаётся конечное окно асинхронности между проверкой и `COMMIT` — его нужно явно задокументировать как bounded staleness и запретить кэширование `AuthorityVerifier` на write-пути `reserve`.
+
+---
+
+### 3. Строгий порядок блокировок и проекций
+
+* **Опровержение `FOR UPDATE` (Neon):** в PostgreSQL `INSERT` в `trf_reservations` / `trf_reservation_parts` / `trf_movements` с FK на пул/грант берёт `FOR KEY SHARE` на родителя, который конфликтует с `FOR UPDATE`. **Поправка:** использовать **`SELECT ... FOR NO KEY UPDATE`** в `READ COMMITTED` + `SET LOCAL lock_timeout` (и никогда не менять PK/UK-колонки).
+* **Единый глобальный порядок блокировок (иначе дедлок между `reserve`, `settle`, `correct`, `grant_expire`):**
+  1. `trf_reservations` (по `id ASC`) — **только** в `settle`/`release`/`expire`. В `reserve` новой строки ещё нет, конфликт ключа ловится `UNIQUE (space_id, source_ref, operation_key)` (при конфликте повторное чтение вне блокировок ресурсов). Цикла с ресурсами нет.
+  2. `trf_windows` (`(pool_id, period_key)`, по `id ASC`) — сериализует окно пула.
+  3. `trf_binding_windows` (`(binding_id, window_id)`, по `id ASC`) — синхронная проекция подлимита школы.
+  4. `trf_grants` (**строго по `id ASC`**, а не по `(priority, expires_at)` как в Neon! Порядок burn-down `(priority ASC, expires_at ASC NULLS LAST, created_at ASC, id ASC)` вычисляется в памяти после захвата строк — иначе изменение приоритета или возврат при `correct` создаст цикл).
+  5. `trf_consent_windows` (`(space_id, consent_ref, period_key)`, по `id ASC`) — синхронная проекция месячного потолка согласия. **Обязательно после пулов/подлимитов**, т.к. одно согласие плательщика может разделяться между несколькими пулами.
+  6. `trf_outbox_sequences` (по `stream_partition ASC`) — строго последним шагом в `settle`/`correct`.
+* **Поправка по проекциям (дыра в DDL Neon и [data-model.md](file:///home/vostrikov/projects/packages/tariffler/plans/tariffler/data-model.md#L39-L44)):**
+  * На `trf_grants` обязательны раздельные счётчики `granted`, `held`, `consumed`, `expired` (одного `remaining_units` недостаточно: если грант истёк, пока резерв в `open`/`pending_reconciliation`, подтверждённая работа до `expires_at` списывается из `held` в `consumed`, а неиспользованный остаток `held` при `release`/`settle` уходит в `expired`, не воскрешая просроченный лимит).
+  * Для подлимитов и месячных согласий делать **синхронные проекции** (`trf_binding_windows`, `trf_consent_windows`) с `CHECK (held + consumed <= limit)`, а не `SUM()` по движениям на каждый `reserve`.
+  * Все 4 проекции должны проходить `Replay Verification` из `trf_movements` на снимке `REPEATABLE READ`.
+
+---
+
+### 4. Доказательство полноты окна (включая источники без платных фактов)
+
+* **Опровержение опоры только на `outbox.partition_seq` (Carbon и Neon):**
+  1. Плотный `partition_seq` в `trf_outbox` **не ловит пробел на входе** (в потоке коллектора `AiCore` до Tariffler — прямо условие S12).
+  2. Если за период все расходы покрыты включённой квотой (`billable = 0`, как у школы A в S6), в `trf_outbox` будет **0 строк** — без явного сигнала невозможно отличить валидный ноль от зависшего коллектора/релея.
+* **Поправка — двухуровневый барьер `WindowCompletenessProof`:**
+  1. **Входная полнота (коллектор → Tariffler):** каждый зарегистрированный активный источник `(source_ref, stream_scope, period_key)` закрывает окно входным watermark-манифестом (`source_seq` без разрывов или батч-сводка `count + digest`, включая явную **`zero_activity_attestation`** при `0` фактах). Разрыв `source_seq` переводит окно в `BLOCKED_SOURCE_GAP` (S12).
+  2. **Внутренняя и выходная полнота (Tariffler → Billium):** для каждого `(space_id, commercial_basis_ref, period_key)` одновременно:
+     * все ожидаемые источники закрыли входной watermark + истёк буфер опоздавших событий;
+     * `0` резервов в `open` / `pending_reconciliation` с `effective_at` в окне (для `unresolved` — явная политика: блок или отдельный разбор);
+     * `0` недоставленных (`status != acked`) записей в `trf_outbox` за окно;
+     * плотность `outbox` `1..N` (или `N = 0` с явным флагом `zero_billable = true`);
+     * **обязательная публикация манифеста/подтверждения закрытия окна даже при `N = 0`** (с `expected_billable_count = 0`, `included_audit_total`, `source_watermarks`).
+* *[Предположение о внешней системе: в [billium.md](file:///home/vostrikov/projects/packages/tariffler/plans/tariffler/findings/billium.md#L11) указано, что модуль `usage` Billium сам ведёт полноту источника и статус полноты окна. Codex должен сверить в `billium/docs/requirements.md` и `Usage.php` штатную команду/схему закрытия окна в Billium (включая нулевое окно), чтобы не изобретать параллельный `window_ready` мимо контракта Billium.]*
+
+---
+
+### 5. Доставка полной замены через существующий Billium (HTTP v1 + enrichment)
+
+Синтез Codex верен: стабильный `factId` (без `rev`), `revision = 1, 2, ...`, полная неотрицательная `quantity`, HTTP v1 + серверный enrichment. Но есть **4 уязвимых места**, которые нужно явно закрыть в плане:
+
+1. **Критическая поправка по enrichment для `revision > 1` и прошлых дат (S7):** в [billium.md](file:///home/vostrikov/projects/packages/tariffler/plans/tariffler/findings/billium.md#L36-L48) конверт `usage.fact.v1` не несёт `payerRef`, `agreementRef`, `billingAccountRef`, `predecessorDigest`. Если серверный enrichment при приходе `rev = 2` (`quantity = "250"`) посмотрит текущую привязку `subjectRef = school-B`, он ошибочно отнесёт коррекцию на нового спонсора **M2**.
+   * **Решение:** для `rev = 1` enrichment обязан брать историческую атрибуцию строго по ссылке на неизменяемый снимок (`provenance.sourceRef` → `trf_decision_snapshots` / `mappingRef` на `eventAt`); для `rev > 1` enrichment **обязан закреплять и сверять исходную атрибуцию от `rev = 1` того же `(source, factId)`**, а не резолвить текущие связи субъекта.
+2. **Порядок ревизий и квитанция:** релей Outbox должен гарантировать упорядоченную доставку в пределах одного `(source, factId)` (не слать `rev = 2` до `acked` по `rev = 1`) и завершать доставку только по `usage.receipt.v1` (`accepted` или `duplicate`, но не просто HTTP 200; `conflict` → `dead` + алерт).
+3. **Краевые случаи в Billium *[предположения о внешней системе — сверить локально в `DatabaseUsage.php` и схемах `2026-10`]***:
+   * Допускает ли `usage.fact.v1` и нормализованный `v2` значение **`quantity = "0"`** (кейс глубокой коррекции S7: `500 → 150`, когда платный остаток падает `300 → 0`)? Если схемы требуют `> 0`, это блокер полной замены — внести в RFC к Billium.
+   * Примет ли `POST /billium/v1/.../usage/facts` факт `rev = 2` в **уже закрытое/выставленное** окно (S7) с автоматическим созданием денежной коррекции, или для закрытого окна нужен отдельный вызов денежного модуля Billium?
+   * Проверить правило округления при дробных копейках (`253` токена × `200/1000` = `50.6 коп.`): округление должно быть на агрегированной строке счёта и совпадать с формулой разницы при пересчёте (`rated(new) − rated(old)`).
+4. **Блокер `token` и `Tariffler.OverageEvent.v1`:** до выхода новой ревизии схем Billium с `token` в `p4Unit` пилот сквозной цепочки проводить на `second`/`seat`/`byte`, а платный overage в `token` в боевом контуре Billium запрещать (не маскировать `token` под `event` в первичных документах). Wire-совместимость с `Tariffler.OverageEvent.v1` не обещать до обнаружения исходной фикстуры.
+
+---
+
+### 6. Восстановление при cutover (Edufy)
+
+* **Поддержка синтеза Codex:** никаких двух писателей на `ai_credits`. На Фазе 1 (права) `ai_credits` целиком остаётся в Commerce; Tariffler отвечает только за права (и новые пулы в `token`, если появятся).
+* **Поправки для cutover и восстановления:**
+  1. **Двойная семантика прав Edufy:** при переключении `bil_entitlements` сохранить оба пути из [edufy.md](file:///home/vostrikov/projects/packages/tariffler/plans/tariffler/findings/edufy.md#L9) — доменный `ResolveEntitlement` (с fallback на реестр агентов) и wire `commerce.entitlements.check` (с отдельным `not found`), различая `absent`, `denied`, `unavailable`.
+  2. **Клеймение владельца на операции (`owner_engine`):** все `open`/`unknown` резервы до `T_cutover` и все ретро-возвраты по счетам до `T_cutover` доводит до конца строго `commerce_legacy`; новые намерения после `T_cutover` — новый владелец. Никакой конвертации открытых резервов на лету.
+  3. **Безопасный rollback:** «просто выключить фича-флаг назад» после начала записей в Tariffler приведёт к потере прав/назначений, созданных после `T_cutover`. На период канарейки мутации каталога/назначений идут через единый фасад Commerce с журналом отката либо откат распространяется только на новые намерения после дренажа открытых операций. При сбое выдачи права/гранта после оплаты повторяется только выдача по `(agreement_revision, grant_occurrence_ref)`.
+  4. **Будущий перенос `ai_credits` (если потребуется):** только через поаккаунтный короткий `freeze-window` на новые резервы + дренаж `unknown` + атомарный перевод флага владельца на зафиксированном watermark (`last_entry_id`) с нулевым расхождением.
+  5. **Опровержение порога 0,05% в Carbon:** в Shadow Mode допуск по правам, плательщику, несогласованной постоплате и копейкам/единицам — **строго 0** (любое расхождение либо баг, либо явно классифицированное намеренное исправление старого поведения).
+
+---
+
+### 7. S6 и S7: явные владельцы и арифметика
+
+**Исходные условия:** пул министерства **M1** = `1 000` токенов; для школы **B** согласовано до `300` платных токенов (в S6 согласовал и платит **M1**; в варианте типа S4 по другому договору плательщиком overage выступает школа B — оба варианта обслуживаются разделением `includedFunding` / `overageFunding`); ставка = `200 коп. / 1 000 токенов` (`0,2 коп./токен`), налоги = `0`, скидки = `0`.
+
+**Владельцы:**
+* **Edufy (`School`, `Government`, `AzGuard`):** подтверждает членство школ A/B, юрисдикцию M1 на `effective_at` (и переход B → M2 с `T_switch` в S7), выдаёт `AuthorityProof` и `agreement_ref`/`consent_ref`.
+* **Коллектор (`AiCore`):** подтверждает фактические непересекающиеся объёмы (`800`; `500`, повтор `500`, исправление `450`).
+* **`tariffler` (core):** неизменяемая версия плана, правила функции, назначения.
+* **`tariffler-sponsorship`:** выбирает раздельно `includedFunding` (пул M1) и `overageFunding` (согласие и плательщик M1).
+* **`tariffler-quotas`:** атомарно блокирует окно пула M1, подлимит (если задан), гранты и окно согласия B (`cap = 300`); замораживает `decision_snapshot`; ведёт `trf_usage_revisions`, `trf_movements`, `trf_usage_allocations` (с обратной размоткой при уменьшении) и `trf_outbox`.
+* **Адаптер источника + `Billium`:** адаптер доставляет только платную часть B (`normalized_net_billable`, стабильный `factId` без `rev`) с историческим enrichment; Billium дедуплицирует, применяет цену, выставляет счёт и выпускает отдельную денежную коррекцию на **M1**.
+
+**Арифметика:**
+
+| Сценарий и шаг | Пул M1 (остаток) | Покрыто (`included`) | Платно (`billable`) | Передача в Billium (`factId` B) | Деньги и плательщик |
+|---|---|---|---|---|---|
+| Старт | `1 000` | `0` | `0` | — | `0 коп.` |
+| **S6 (постоплата разрешена, cap 300):** A = `800` | `200` | A: `800` | A: `0` | не отправляется | `0 коп.` |
+| **S6:** B = `500` | `0` | B: `200` (итого `1 000`) | B: `300` (`≤ 300`) | `rev=1`, `quantity="300"` | `300 × 200 / 1000` = **`+60 коп.`** на **M1** |
+| **S6 (запрет постоплаты, cap 0):** B = `500` | **`200`** (не тронут) | B: `0` | B: `0` | не отправляется | Отказ до запуска работы (`QuotaExceeded`), `0 коп.` |
+| **S7 (B перешла к M2):** повтор факта `500` | `0` | B: `200` | B: `300` (Δ `0`) | replay `rev=1` (`duplicate`) | **`0 коп.`** (без изменений) |
+| **S7:** исправление B `500 → 450` | `0` | B: `200` (Δ `0`, Reverse Waterfall) | B: **`250`** (Δ `−50`) | `rev=2`, **`quantity="250"`** | Новый итог `50 коп.`, коррекция **`−10 коп.`** на **M1**; на **M2 = `0 коп.`** |
+
+*(Краевые проверки S7 для тест-набора: `500 → 150` даёт `billable = 0` (`−60 коп.` на M1) + возврат `50` в пул M1 **только если грант/окно не истёк**; `500 → 540` даёт `included = 200`, `billable = 300`, `40` в `unresolved/absorbed_overrun` без отправки в Billium.)*
+
+---
+
+### 8. Уязвимые места для второго ревью (чеклист Codex)
+
+1. **Локальная верификация Billium (блокеры E):** (а) проходит ли `quantity = "0"` через `usage.fact.v1` и `v2`; (б) как `DatabaseUsage` / rating обрабатывают `rev = 2` для уже закрытого/выставленного окна; (в) какой штатный контракт полноты окна (включая нулевое окно) уже есть в Billium; (г) точный механизм, гарантирующий, что enrichment на `rev > 1` не перепишет `M1` на `M2`.
+2. **Контеншн на горячем пуле министерства:** при высоком RPS одна строка `trf_windows` под `FOR NO KEY UPDATE` станет точкой сериализации всех школ региона — зафиксировать предел и критерий перехода к выделенным школьным пулам/траншам (S3).
+3. **Истечение гранта с висящим `unknown` резервом:** проверить, что `trf_grants` разделяет `held` и `expired`, и `release`/`settle` после `expires_at` не возвращает просроченные единицы в доступный остаток.
+4. **S10 и исключительность потоков Billium:** проверить, чтобы внетарифные `2 700 second` и фиксированный отчёт шли под собственными `commercialBasisRef` (и не смешивались в одном основании с `normalized_net_billable` из Tariffler).
+5. **Откат прав и `Identity` без истории:** явно прописать стратегию rollback на канарейке прав и политику `max_staleness` для `AuthorityProof` при сетевой проверке `Identity`/`School`/`Government`.
