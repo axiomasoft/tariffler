@@ -151,9 +151,10 @@
             "dist": {
                 "type": "path",
                 "url": "packages/core",
-                "reference": "7c501809683c2a7e3ac1e96b55de56355ca32198"
+                "reference": "6ea6d49ffe14c29c3d7671e355f833eb25973ed1"
             },
             "require": {
+                "axiomasoft/packman": "^0.1.2",
                 "axiomasoft/packman-plugins": "^0.1.2",
                 "ext-pdo": "*",
                 "ext-pdo_pgsql": "*",

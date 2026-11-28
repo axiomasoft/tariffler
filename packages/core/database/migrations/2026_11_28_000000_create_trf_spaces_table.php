@@ -4,15 +4,15 @@ declare(strict_types=1);
 
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
-use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
+use Tariffler\Core\Database\CentralConnection;
 
 return new class extends Migration
 {
     public function shouldRun(): bool
     {
         // Laravel selects the migration ledger through the active connection.
-        return DB::connection()->getConfig('name') === Config::string('tariffler.connection');
+        return DB::getDefaultConnection() === CentralConnection::name();
     }
 
     public function up(): void
@@ -49,7 +49,7 @@ return new class extends Migration
     public function down(): void
     {
         if (! $this->shouldRun()) {
-            $connection = Config::string('tariffler.connection');
+            $connection = CentralConnection::name();
 
             throw new LogicException("Tariffler rollback must use the [{$connection}] database connection.");
         }

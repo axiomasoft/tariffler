@@ -6,14 +6,14 @@ use Composer\InstalledVersions;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Foundation\Application;
 use Illuminate\Support\Facades\Artisan;
-use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\Schema;
 use Packman\Plugins\Contracts\Registry\PluginInspector;
+use Tariffler\Core\Database\CentralConnection;
 use Tariffler\Core\TarifflerServiceProvider;
 
 require __DIR__.'/vendor/autoload.php';
 
-$app = Application::configure(__DIR__)->create();
+$app = Application::configure(__DIR__)->withExceptions()->create();
 $app->make(Kernel::class)->bootstrap();
 
 $expectedPath = __DIR__.'/vendor/axiomasoft/tariffler';
@@ -24,10 +24,12 @@ if (realpath(InstalledVersions::getInstallPath('axiomasoft/tariffler')) !== $exp
     throw new RuntimeException('The archived core package and its discovered provider must be installed.');
 }
 
-$database = Config::string('tariffler.connection');
+$database = CentralConnection::name();
 $schema = Schema::connection($database);
-if ($schema->hasTable('trf_spaces')) {
-    throw new RuntimeException('The consumer requires a test database without trf_spaces.');
+$connection = $schema->getConnection();
+$ledger = $connection->table('migrations')->where('migration', '2026_11_28_000000_create_trf_spaces_table');
+if ($schema->hasTable('trf_spaces') || ($schema->hasTable('migrations') && $ledger->exists())) {
+    throw new RuntimeException('The consumer requires a test database without the Tariffler migration.');
 }
 
 if (Artisan::call('migrate', ['--database' => $database, '--force' => true]) !== 0) {
@@ -35,10 +37,12 @@ if (Artisan::call('migrate', ['--database' => $database, '--force' => true]) !==
 }
 
 try {
+    $appliedRows = $ledger->count();
     if (! $schema->hasTable('trf_spaces')
-        || $schema->getConnection()->scalar("SELECT count(*) FROM pg_extension WHERE extname = 'btree_gist'") !== 1
+        || $appliedRows !== 1
+        || $connection->scalar("SELECT count(*) FROM pg_extension WHERE extname = 'btree_gist'") !== 1
     ) {
-        throw new RuntimeException('The installed core migration must create trf_spaces and enable btree_gist.');
+        throw new RuntimeException('The installed core migration must create trf_spaces, enable btree_gist and record one migration row.');
     }
 } finally {
     if (Artisan::call('migrate:rollback', ['--database' => $database, '--force' => true]) !== 0) {
@@ -46,8 +50,17 @@ try {
     }
 }
 
-if ($schema->hasTable('trf_spaces')) {
-    throw new RuntimeException('The installed migration must remove trf_spaces on rollback.');
+$remainingRows = $ledger->count();
+if ($schema->hasTable('trf_spaces') || $remainingRows !== 0) {
+    throw new RuntimeException('Rollback must remove trf_spaces and its migration row.');
 }
 
-echo "Core archive, Laravel discovery and PostgreSQL migration verified.\n";
+printf(
+    "PHP %s, Laravel %s, PostgreSQL %s, connection %s, database %s\n",
+    PHP_VERSION,
+    $app->version(),
+    $connection->scalar('SHOW server_version'),
+    $database,
+    $connection->scalar('SELECT current_database()'),
+);
+printf("Core provider and plugin discovered. Migration ledger rows after up: %d; after rollback: %d.\n", $appliedRows, $remainingRows);

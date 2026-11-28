@@ -3,18 +3,62 @@ set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 candidate=$(mktemp -d /tmp/tariffler-consumer.XXXXXXXX)
-trap 'rm -rf "$candidate"' EXIT
+server=
+trap 'if [[ -n $server ]]; then kill "$server" 2>/dev/null || true; fi; rm -rf "$candidate"' EXIT
 
 if [[ ! -v TARIFFLER_DIST ]]; then
     TARIFFLER_DIST="$candidate/dist" php "$root/scripts/build-dist.php"
 fi
 
-index=$(php "$root/scripts/verify-dist.php" "${TARIFFLER_DIST-$candidate/dist}")
+dist=${TARIFFLER_DIST-$candidate/dist}
+mkdir "$candidate/feed" "$candidate/received"
+cp -- "$dist/packages.json" "$dist"/tariffler-*.zip "$candidate/feed/"
+
+python3 -u -m http.server 0 --bind 127.0.0.1 --directory "$candidate/feed" >"$candidate/http.log" 2>&1 &
+server=$!
+port=
+for ((attempt = 0; attempt < 50; attempt++)); do
+    if [[ -s $candidate/http.log ]] && read -r line <"$candidate/http.log" &&
+        [[ $line =~ Serving\ HTTP\ on\ 127\.0\.0\.1\ port\ ([0-9]+) ]]; then
+        port=${BASH_REMATCH[1]}
+        break
+    fi
+    sleep 0.1
+done
+if [[ -z $port ]]; then
+    cat "$candidate/http.log" >&2
+    exit 1
+fi
+
+feed="http://127.0.0.1:$port"
+for file in "$candidate/feed/"*; do
+    name=${file##*/}
+    curl --noproxy 127.0.0.1 --fail --silent --show-error "$feed/$name" --output "$candidate/received/$name"
+done
+cmp -- "$dist/packages.json" "$candidate/received/packages.json"
+index=$(php "$root/scripts/verify-dist.php" "$candidate/received")
+sha256sum "$candidate/received"/tariffler-*.zip
+
 cp "$root/resources/distribution/core/"{composer.json,prove.php} "$candidate/"
 mkdir -p "$candidate/bootstrap/cache"
 cd "$candidate"
 
-export COMPOSER=composer.json
+export COMPOSER=composer.json COMPOSER_HOME="$candidate/composer" COMPOSER_CACHE_DIR="$candidate/cache"
 composer config repositories.tariffler-dist composer "$index"
-composer install --no-dev --no-interaction --prefer-dist --no-progress
+require=(composer require axiomasoft/tariffler:0.1.0 --update-no-dev --no-interaction --prefer-dist --no-progress)
+for ((attempt = 1; ; attempt++)); do
+    status=0
+    "${require[@]}" || status=$?
+    printf '%s -> exit %d\n' "${require[*]}" "$status"
+    if (( status == 0 )); then
+        break
+    fi
+    # Composer reports transport failures with exit 100.
+    if (( status != 100 || attempt == 4 )); then
+        exit "$status"
+    fi
+    printf 'Retrying Composer after a transport failure in %d second(s).\n' "$attempt" >&2
+    sleep "$attempt"
+    php "$root/scripts/verify-dist.php" "$candidate/received" >/dev/null
+done
 php prove.php

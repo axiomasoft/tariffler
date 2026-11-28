@@ -10,6 +10,7 @@ use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
 use LogicException;
 use Orchestra\Testbench\TestCase;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tariffler\Core\TarifflerServiceProvider;
 
 final class SpaceMigrationTest extends TestCase
@@ -19,18 +20,24 @@ final class SpaceMigrationTest extends TestCase
         return [TarifflerServiceProvider::class];
     }
 
-    public function test_space_migration_runs_once_in_the_central_ledger_and_rolls_back(): void
-    {
+    #[DataProvider('centralConnectionNames')]
+    public function test_space_migration_runs_once_in_the_central_ledger_and_rolls_back(
+        ?string $configuredConnection,
+        string $central,
+        string $alias,
+    ): void {
         self::assertSame('pgsql', Config::string('database.default'));
-        Config::set('database.connections.tariffler_test', Config::array('database.connections.pgsql'));
-        Config::set('tariffler.connection', 'tariffler_test');
+        $postgres = Config::array('database.connections.pgsql');
+        Config::set("database.connections.$central", $postgres);
+        Config::set("database.connections.$alias", $postgres);
+        Config::set('tariffler.connection', $configuredConnection);
         Config::set('database.default', 'sqlite');
 
-        $database = DB::connection('tariffler_test');
+        $database = DB::connection($central);
         $schema = $database->getSchemaBuilder();
-        $options = ['--database' => 'tariffler_test', '--force' => true];
+        $options = ['--database' => $central, '--force' => true];
         $migration = '2026_11_28_000000_create_trf_spaces_table';
-        self::assertSame(1, $database->scalar('SELECT 1'));
+        self::assertSame($postgres['database'], $database->scalar('SELECT current_database()'));
         self::assertFalse($schema->hasTable('trf_spaces'));
 
         foreach (['tenant_a', 'tenant_b'] as $tenant) {
@@ -39,11 +46,16 @@ final class SpaceMigrationTest extends TestCase
 
             try {
                 Config::set(key: "database.connections.$tenant", value: array_replace(
-                    Config::array('database.connections.pgsql'),
+                    $postgres,
                     ['search_path' => $tenantSchema],
                 ));
-                $exit = Artisan::call(command: 'migrate', parameters: ['--database' => $tenant, '--force' => true]);
+                $tenantOptions = ['--database' => $tenant, '--force' => true];
+                $exit = Artisan::call('migrate', $tenantOptions);
                 self::assertSame(expected: 0, actual: $exit, message: Artisan::output());
+                $exit = Artisan::call('migrate', $tenantOptions + ['--pretend' => true]);
+                $output = Artisan::output();
+                self::assertSame(0, $exit, $output);
+                self::assertStringNotContainsString('create table "trf_spaces"', $output);
 
                 $tenantDatabase = DB::connection($tenant);
                 self::assertFalse($tenantDatabase->getSchemaBuilder()->hasTable('trf_spaces'));
@@ -54,6 +66,13 @@ final class SpaceMigrationTest extends TestCase
                 $database->statement("DROP SCHEMA $tenantSchema CASCADE");
             }
         }
+
+        $exit = Artisan::call('migrate', $options + ['--pretend' => true]);
+        $output = Artisan::output();
+        self::assertSame(0, $exit, $output);
+        self::assertStringContainsString('create table "trf_spaces"', $output);
+        self::assertFalse($schema->hasTable('trf_spaces'));
+        self::assertSame(0, $database->table('migrations')->where('migration', $migration)->count());
 
         $exit = Artisan::call('migrate', $options);
         self::assertSame(0, $exit, Artisan::output());
@@ -66,11 +85,11 @@ final class SpaceMigrationTest extends TestCase
             self::assertSame(1, $database->table('migrations')->where(column: 'migration', operator: $migration)->count());
 
             try {
-                Artisan::call(command: 'migrate:rollback', parameters: ['--database' => 'pgsql', '--force' => true]);
+                Artisan::call(command: 'migrate:rollback', parameters: ['--database' => $alias, '--force' => true]);
                 self::fail('Rollback through another connection to the same database was accepted.');
             } catch (LogicException $exception) {
                 self::assertSame(
-                    expected: 'Tariffler rollback must use the [tariffler_test] database connection.',
+                    expected: "Tariffler rollback must use the [$central] database connection.",
                     actual: $exception->getMessage(),
                 );
             }
@@ -107,5 +126,14 @@ final class SpaceMigrationTest extends TestCase
         self::assertFalse($schema->hasTable('trf_spaces'));
         self::assertSame(0, $database->table('migrations')->where(column: 'migration', operator: $migration)->count());
         self::assertSame(1, $database->scalar("SELECT count(*) FROM pg_extension WHERE extname = 'btree_gist'"));
+    }
+
+    /** @return array<string, array{?string, string, string}> */
+    public static function centralConnectionNames(): array
+    {
+        return [
+            'custom connection' => ['central', 'central', 'pgsql'],
+            'null uses named pgsql' => [null, 'pgsql', 'tariffler_alias'],
+        ];
     }
 }

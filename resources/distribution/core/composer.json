@@ -12,7 +12,6 @@
     },
     "require": {
         "php": ">=8.4 <8.6",
-        "axiomasoft/tariffler": "0.1.0",
         "laravel/framework": "^13.0"
     }
 }
