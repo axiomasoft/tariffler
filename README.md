@@ -13,7 +13,7 @@ Tariffler управляет правами на функции тарифа, п
 На машине с настроенными Git, GitHub CLI, Python 3.9+, SKM ORCH (`orch.py`), Codex и Antigravity выполни команды ниже. Нужен доступ к `axiomasoft/tariffler`. Исполнителю E1.1 также нужны PHP 8.4 или 8.5, Composer и тестовый PostgreSQL. При пустом наборе `DB_*` скрипт запускает одноразовую PostgreSQL 16 в Docker. Для последующих интеграций потребуются checkout владельцев [Edufy](https://github.com/axiomasoft/edufy) и [Billium](https://github.com/axiomasoft/billium).
 
 ```bash
-gh repo clone axiomasoft/tariffler
+git clone https://github.com/axiomasoft/tariffler.git
 cd tariffler
 python3 -B plans/tariffler/workflows/launch.py check
 agy --model gemini-4-hydrogen-low --prompt-interactive "$(cat plans/tariffler/workflows/hydrogen-start.md)"
