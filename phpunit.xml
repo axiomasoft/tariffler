@@ -12,6 +12,7 @@
         </testsuite>
         <testsuite name="postgres">
             <directory>tests/Postgres</directory>
+            <directory>packages/core/tests/Catalog</directory>
         </testsuite>
     </testsuites>
 </phpunit>

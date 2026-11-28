@@ -1,0 +1,63 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tariffler\Tests\Unit;
+
+use InvalidArgumentException;
+use PHPUnit\Framework\TestCase;
+use Tariffler\Core\Catalog\BuiltinFeatureEvaluator;
+use Tariffler\Core\Data\CanonicalJson;
+use Tariffler\Core\Data\PlanTermView;
+use Tariffler\Core\Data\Ref;
+use Tariffler\Core\Enums\FeatureKind;
+use Tariffler\Core\Enums\OverridePolicy;
+use Tariffler\Core\Enums\RuleState;
+
+final class CatalogTermsTest extends TestCase
+{
+    public function test_digest_v1_preserves_rfc_8785_object_order_and_number_forms(): void
+    {
+        $input = json_decode(<<<'JSON'
+            {"\ufb33":1,"\u20ac":2,"\ud83d\ude00":3,"\r":4,"1":5,"ö":6,"\u0080":7}
+            JSON, flags: JSON_THROW_ON_ERROR);
+        self::assertSame('{"\r":4,"1":5,"'.chr(194).chr(128).'":7,"ö":6,"€":2,"😀":3,"דּ":1}', CanonicalJson::encode($input));
+
+        $input = [333333333.33333329, 1E30, 4.50, 2e-3, 1e-27, -0.0, 1e-6, 1e20, 1e21];
+        self::assertSame('[333333333.3333333,1e+30,4.5,0.002,1e-27,0,0.000001,100000000000000000000,1e+21]', CanonicalJson::encode($input));
+        self::assertSame(CanonicalJson::digest(['a' => 1, 'b' => 2]), CanonicalJson::digest(['b' => 2, 'a' => 1]));
+        self::assertNotSame(CanonicalJson::digest([[]]), CanonicalJson::digest([(object) []]));
+        self::assertSame('{"external_id":"opaque/Ω","namespace":"commerce","type":"actor"}', (new Ref('commerce', 'actor', 'opaque/Ω'))->key());
+    }
+
+    public function test_uncanonical_quantities_are_rejected_before_sql(): void
+    {
+        foreach (['-1', '00', '1e3', str_repeat('9', 39), null] as $invalid) {
+            try {
+                PlanTermView::validateLimit(RuleState::Limited, $invalid);
+                self::fail('Noncanonical quantity was accepted.');
+            } catch (InvalidArgumentException $exception) {
+                self::assertStringContainsString('canonical numeric(38,0)', $exception->getMessage());
+            }
+        }
+    }
+
+    public function test_evaluator_applies_exact_narrowing_and_local_block_without_widening(): void
+    {
+        $large = '99999999999999999999999999999999999998';
+        $larger = '99999999999999999999999999999999999999';
+        $term = new PlanTermView(
+            'term', 'tokens', 'feature', 1, FeatureKind::Metered, RuleState::Limited, $larger, OverridePolicy::NarrowOnly,
+            'version', BuiltinFeatureEvaluator::ID, BuiltinFeatureEvaluator::VERSION, '1',
+        );
+        $evaluator = new BuiltinFeatureEvaluator;
+        $overrides = [
+            ['action' => 'narrow_limit', 'value' => ['limit_minor' => $large]],
+            ['action' => 'narrow_limit', 'value' => ['limit_minor' => $larger]],
+            ['action' => 'replace_rule', 'value' => ['rule_state' => 'unlimited']],
+        ];
+        self::assertSame($large, $evaluator->evaluate($term, $overrides, [])->limitMinor);
+        self::assertSame('0', $evaluator->evaluate($term, [['action' => 'narrow_limit', 'value' => ['limit_minor' => '0']]], [])->limitMinor);
+        self::assertSame(RuleState::Denied, $evaluator->evaluate($term, [...$overrides, ['action' => 'local_block']], [])->ruleState);
+    }
+}
