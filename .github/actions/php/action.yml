@@ -1,0 +1,28 @@
+name: Tariffler PHP
+description: Set up the specified PHP and Composer versions for a library job
+inputs:
+  php:
+    description: PHP major.minor
+    required: true
+  install:
+    description: Install the locked project toolchain
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+      with:
+        php-version: ${{ inputs.php }}
+        extensions: mbstring, bcmath, pdo_pgsql, intl, zip
+        coverage: none
+        tools: composer:v2
+    - id: files
+      shell: bash
+      run: echo "dir=$(composer config cache-files-dir --absolute)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.files.outputs.dir }}
+        key: composer-dist-${{ runner.os }}-${{ hashFiles('composer.lock') }}
+    - if: inputs.install == 'true'
+      shell: bash
+      run: composer install --no-interaction --prefer-dist --no-progress

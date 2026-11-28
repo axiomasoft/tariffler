@@ -1,0 +1,8 @@
+.swissknifeman/state/
+.swissknifeman/orch/
+.swissknifeman/orch-artifacts/
+__pycache__/
+vendor/
+.phpunit.cache/
+.phpunit.result.cache
+/build/
