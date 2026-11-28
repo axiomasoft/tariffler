@@ -11,8 +11,11 @@ return new class extends Migration
 {
     public function shouldRun(): bool
     {
-        // Laravel selects the migration ledger through the active connection.
-        return DB::getDefaultConnection() === CentralConnection::name();
+        // Laravel selects the migration ledger through the active connection, including its direct variant.
+        $active = DB::getDefaultConnection();
+        $central = CentralConnection::name();
+
+        return $active === $central || $active === $central.'::direct';
     }
 
     public function up(): void

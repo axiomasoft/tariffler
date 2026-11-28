@@ -25,9 +25,11 @@ final class SpaceMigrationTest extends TestCase
         ?string $configuredConnection,
         string $central,
         string $alias,
+        bool $direct,
     ): void {
         self::assertSame('pgsql', Config::string('database.default'));
         $postgres = Config::array('database.connections.pgsql');
+        $postgres['direct'] = $direct ? ['host' => $postgres['host']] : [];
         Config::set("database.connections.$central", $postgres);
         Config::set("database.connections.$alias", $postgres);
         Config::set('tariffler.connection', $configuredConnection);
@@ -128,12 +130,13 @@ final class SpaceMigrationTest extends TestCase
         self::assertSame(1, $database->scalar("SELECT count(*) FROM pg_extension WHERE extname = 'btree_gist'"));
     }
 
-    /** @return array<string, array{?string, string, string}> */
+    /** @return array<string, array{?string, string, string, bool}> */
     public static function centralConnectionNames(): array
     {
         return [
-            'custom connection' => ['central', 'central', 'pgsql'],
-            'null uses named pgsql' => [null, 'pgsql', 'tariffler_alias'],
+            'custom connection' => ['central', 'central', 'pgsql', false],
+            'null uses named pgsql' => [null, 'pgsql', 'tariffler_alias', false],
+            'pgsql with direct endpoint' => ['pgsql', 'pgsql', 'tariffler_alias', true],
         ];
     }
 }
