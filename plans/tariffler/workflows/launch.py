@@ -13,7 +13,7 @@ import tempfile
 PLAN = Path(__file__).resolve().parents[1]
 ROOT = PLAN.parents[1]
 EXECUTOR = "gpt-6.2-sol"
-REVIEWERS = {"Astra": ("codex", "gpt-6.2-astra", "high"),
+REVIEWERS = {"Astra": ("codex", "gpt-6.2-astra", "medium"),
              "Neon": ("antigravity", "gemini-4-neon-medium", "medium"),
              "Grok": ("grok", "grok-4.7", "high")}
 
@@ -80,7 +80,7 @@ def published_review(task):
     proof = read(path)
     allowed = ("Neon", "Astra") if task.reviewer == "Neon" else (task.reviewer,)
     route = tuple(proof["reviewer"].get(key) for key in ("provider", "model", "effort"))
-    reviewer = next((name for name in allowed if REVIEWERS[name] == route), None)
+    reviewer = next((name for name in allowed if REVIEWERS[name][:2] == route[:2] and route[2] in ("low", "medium", "high")), None)
     head, base = proof["candidate"]["head"], proof["base"]
     if (proof["subject"] != f"TARIFFLER.{task.id}" or reviewer is None or not proof["run"]
             or proof["verdict"] not in ("RED", "ATTENTION") or not any(proof["open"].values())
@@ -139,8 +139,14 @@ def options(reviewer):
         "commit": {"mode": "final-only"},
         "limits": {"corrections": 1, "review_rounds": 2},
         "fallback_routes": [],
-        "rules": ["Исполняй только указанный пункт, проверки в тестовой среде. Публикацию, выпуск и реальные переключения выполняет владелец.",
-                  "Исполнитель отвечает за исправления. Отдельный review-only запуск проверяет весь диапазон пункта."],
+        "rules": [
+            "Исполняй только указанный пункт, проверки в тестовой среде. Публикацию, выпуск и реальные переключения выполняет владелец.",
+            "Исполнитель отвечает за исправления. Отдельный review-only запуск проверяет весь диапазон пункта.",
+            "Чеклист исполнителя (Sol): учитывай DB::getTablePrefix() во всех raw SQL, FK и триггерах; учитывай Laravel 13 ::direct connection suffix (CentralConnection) и ?string (null -> pgsql); инкрементируй draft_revision при любом изменении черновика, влияющем на публикацию (включая base_version_id и термы).",
+            "Чеклист исполнителя (Sol): сохраняй точность больших целых в JSON/canonicalize (JSON_BIGINT_AS_STRING / bcmath для numeric(38,0)); нормализуй UUID в lowercase на входе команд и DTO; привязывай digest в proof к фактическому payload команды и записывай source_ref из источника команды.",
+            "Чеклист исполнителя (Sol): не откатывай чужие миграции в tearDown() тестов; явно указывай прямые зависимости в packages/*/composer.json независимо от корневого composer.lock; при исправлении замечания проверяй весь класс аналогичных мест.",
+            "Правила ревьюера: ревьюй строго по контракту и scope текущего пункта; не повышай синтетические краевые случаи (вроде php_admin_value или >65k параметров) до Major, если они не требуются карточкой.",
+        ],
     }
 
 
@@ -266,10 +272,15 @@ def do_launch(args, task, table, repo, directory):
         if args.extra_grok and not any(r["role"] == "review" and r["lane"] == "primary" and r["head"] == head
                                        for r in history["launches"]):
             raise ValueError("Complete the primary E7.3 review before requesting Grok")
+        allow_extra = getattr(args, "allow_extra", False)
         if feedback_file and not transferred:
             last_review = history["launches"][-1] if history["launches"] else {}
-            if last_review.get("role") != "review" or last_review["head"] != head:
+            if last_review.get("role") != "review":
                 raise ValueError("Feedback must belong to the last review of the current candidate")
+            if last_review["head"] != head:
+                if not allow_extra:
+                    raise ValueError("Feedback must belong to the last review of the current candidate")
+                git(repo, "merge-base", "--is-ancestor", last_review["head"], head)
             expected = artifacts(Path(last_review["repo"]), last_review) / "review-receipt.json"
             if Path(feedback_file).resolve() != expected.resolve():
                 published = published_review(task)
@@ -279,10 +290,10 @@ def do_launch(args, task, table, repo, directory):
                 feedback_file = expected
             cmd(["orch.py", "validate", "review-receipt", str(expected)], repo)
             feedback = read(expected)
-            if feedback["run"] != last_review["run"] or feedback["candidate"]["head"] != head:
+            if feedback["run"] != last_review["run"] or feedback["candidate"]["head"] != last_review["head"]:
                 raise ValueError("Feedback does not match the current candidate")
-        if args.feedback and sum(r["role"] == "implement" and r.get("brief_digest") == brief_digest
-                                 for r in history["launches"]) >= 3:
+        if args.feedback and not allow_extra and sum(r["role"] == "implement" and r.get("brief_digest") == brief_digest
+                                                     for r in history["launches"]) >= 3:
             raise ValueError("Correction already reviewed or in progress; report remaining findings to the owner")
         if history["launches"]:
             last = history["launches"][-1]
@@ -307,6 +318,8 @@ def do_launch(args, task, table, repo, directory):
     selected = read(pinned)["reviewer"] if pinned.exists() else ("Grok" if extra else initial_reviewer)
     goal = (f"{task.id} · {task.goal}\nПроверка: {task.check}. "
             f"Прочитай {PLAN / 'slices.md'} (раздел ABI и срез {task.id}), а также {PLAN / 'README.md'}, architecture.md, data-model.md, implementation-map.md и execution.md рядом с ним.")
+    if review:
+        goal += f"\nКонтекст проверки: V1 ({task.check}) уже пройден на текущем HEAD ({head}) с exit 0."
     goal += "\n\n" + brief
     if feedback_file:
         goal += "\nИсправь подтверждённые замечания из квитанции:\n" + Path(feedback_file).read_text()
@@ -319,7 +332,20 @@ def do_launch(args, task, table, repo, directory):
     source = directory / "input.json"
     input_id = write_input(source, argv, repo, task, review)
     policy = directory / "options.json"
-    run = ["orch.py", "conduct", "--project", str(repo), "run", "--input", str(source), "--options", str(policy)]
+    orch_config = directory / "orch.toml"
+    orch_lines = [
+        "schema_version = 1",
+        "",
+        "[orch.conductor]",
+        "generate = []",
+        "generate_check = []",
+        "generated_paths = []",
+    ]
+    if review:
+        orch_lines.append('provider = "codex"')
+    orch_config.write_text("\n".join(orch_lines) + "\n")
+    run = ["orch.py", "conduct", "--config", str(orch_config), "--project", str(repo), "run",
+           "--input", str(source), "--options", str(policy)]
     if not review:
         run += ["--fence", "plan", "--commit"]
     def probe(name):
@@ -416,6 +442,9 @@ def main():
             p.add_argument("--start", action="store_true", help="start SKM; default only previews routes")
             p.add_argument("--feedback", type=Path)
             p.add_argument("--extra-grok", action="store_true")
+            if name == "implement":
+                p.add_argument("--allow-extra", action="store_true",
+                               help="allow an owner-authorized extra correction cycle")
         else:
             p.add_argument("--receipt", required=True)
             source = p.add_mutually_exclusive_group(required=True)

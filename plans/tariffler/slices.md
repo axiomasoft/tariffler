@@ -439,7 +439,7 @@ final readonly class CommandReceipt
   - `packages/quotas/tests/Concurrency/*` (2 живых PG-соединения на остаток и общий cap, падение отправителя, истечение без отмены)
 - **Таблицы и миграции:**
   - `packages/quotas/database/migrations/*`:
-    - D4: `trf_decision_snapshots` (индекс по исходному основанию/периоду), `trf_reservations` (`UNIQUE(space_id, source, operation_key)`, CHECK `state IN (held, dispatching, pending_reconciliation, settled, released, expired)`, частичный индекс `(lease_until, id)` для `held`/`dispatching`, индекс `(space_id, source, state, id)` для `pending_reconciliation`), `trf_reservation_parts` (`UNIQUE(space_id, reservation_id, ordinal)`, составные FK `(space_id, pool_id, grant_id)` -> `trf_grants`, `(space_id, binding_window_id)` -> `trf_binding_windows`, `(space_id, consent_window_id)` -> `trf_consent_windows`).
+    - D4: `trf_decision_snapshots` (индекс по исходному основанию/периоду), `trf_reservations` (`UNIQUE(space_id, source_ref, operation_key)`, CHECK `state IN (held, dispatching, pending_reconciliation, settled, released, expired)`, частичный индекс `(lease_until, id)` для `held`/`dispatching`, индекс `(space_id, source_ref, state, id)` для `pending_reconciliation`), `trf_reservation_parts` (`UNIQUE(space_id, reservation_id, ordinal)`, составные FK `(space_id, pool_id, grant_id)` -> `trf_grants`, `(space_id, binding_window_id)` -> `trf_binding_windows`, `(space_id, consent_window_id)` -> `trf_consent_windows`).
     - D5 (необходимая часть для D6-блокировки и учёта открытых резервов окна): `trf_stream_windows` (`UNIQUE(space_id, export_partition, period_ref)`), `trf_window_work` (`UNIQUE(space_id, stream_window_id, reservation_id)`, обратный индекс).
 - **Контракты и поведение:**
   - `BillingRouteSupport::qualify(basis, meter, unit, priceRef)`: при отсутствии привязки или несовместимой единице/версии платный резерв (`billable_max > 0`) закрывается до dispatch (в тестах E3 маршрут задаётся фикстурой).
@@ -633,7 +633,7 @@ final readonly class CommandReceipt
   - `modules/commerce/Billing/tests/` (`make test-module MODULE=Billing`)
 - **Таблицы и миграции:**
   - `modules/commerce/Billing/database/migrations/*` (D5/D7):
-    - `trf_manifest_deliveries` (`UNIQUE(space_id, destination, window_id, generation)`, `UNIQUE(space_id, destination, manifest_id)`, `UNIQUE(seller_ref, environment, billium_source_ref, evidence_seq)`).
+    - `trf_manifest_deliveries` (`UNIQUE(space_id, destination, window_id, generation)`, `UNIQUE(space_id, destination, manifest_id)`, `UNIQUE(destination, seller_ref, environment, billium_source_ref, evidence_seq)`).
     - `trf_evidence_heads` (`PK(destination, seller_ref, environment, billium_source_ref)` для монотонного выделения `evidenceSeq`).
     - Журнал квитанций `PeriodBilling` (aggregate ID, rated basis ID, booking/invoice/correction квитанции).
 - **Контракты и поведение:**
