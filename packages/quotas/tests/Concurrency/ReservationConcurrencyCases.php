@@ -40,6 +40,7 @@ use Tariffler\Quotas\Funding\GrantLedger;
 use Tariffler\Quotas\QuotasServiceProvider;
 use Tariffler\Quotas\Tests\Concurrency\ReservationHarness as Fixture;
 use Tariffler\Quotas\Tests\Delivery\DeliveryCases;
+use Tariffler\Quotas\Tests\Meters\MeterCases;
 use Tariffler\Quotas\Tests\Revisions\UsageRevisionCases;
 use Tariffler\Quotas\Usage\DispatchReservation;
 use Tariffler\Quotas\Usage\ReadUsage;
@@ -48,10 +49,11 @@ use Tariffler\Quotas\Usage\ReserveUsage;
 require_once __DIR__.'/ReservationHarness.php';
 require_once __DIR__.'/../Revisions/UsageRevisionCases.php';
 require_once __DIR__.'/../Delivery/DeliveryCases.php';
+require_once __DIR__.'/../Meters/MeterCases.php';
 
 abstract class ReservationConcurrencyCases extends TestCase
 {
-    use DeliveryCases, UsageRevisionCases;
+    use DeliveryCases, MeterCases, UsageRevisionCases;
 
     private PostgresConnection $db;
 

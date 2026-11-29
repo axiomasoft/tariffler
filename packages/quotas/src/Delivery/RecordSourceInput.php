@@ -12,7 +12,9 @@ use Tariffler\Core\Catalog\CatalogRejection;
 use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Storage\CatalogStore;
+use Tariffler\Quotas\Data\GaugeSeries;
 use Tariffler\Quotas\Data\SourcePosition;
+use Tariffler\Quotas\Enums\MeterAggregation;
 use Tariffler\Quotas\Funding\MinorUnits;
 use Tariffler\Quotas\Storage\StreamStore;
 use Tariffler\Quotas\Storage\UsageStore;
@@ -29,11 +31,12 @@ final readonly class RecordSourceInput
      *
      * @param  list<Ref>  $bases
      * @param  array<string, Ref>  $requiredInputs  Partition keys are unique within the space, including across windows.
+     * @param  list<GaugeSeries>  $gaugeSeries
      */
     public function registerWindow(
         string $space, string $window, string $exportPartition, string $periodRef, DateTimeImmutable $startsAt, DateTimeImmutable $endsAt,
         array $bases, array $requiredInputs, ?Ref $seller = null, ?string $environment = null, ?Ref $billiumSource = null,
-        ?DateTimeImmutable $minimumWatermark = null,
+        ?DateTimeImmutable $minimumWatermark = null, array $gaugeSeries = [],
     ): void {
         $space = UsageStore::uuid($space);
         $window = UsageStore::uuid($window);
@@ -53,6 +56,18 @@ final readonly class RecordSourceInput
         $basisKeys = array_values(array_unique(array_map(static fn (Ref $basis): string => $basis->key(), $bases)));
         sort($basisKeys, SORT_STRING);
         ksort($sources, SORT_STRING);
+        $series = [];
+        $sourceKeys = array_map(static fn (Ref $source): string => $source->key(), $sources);
+        foreach ($gaugeSeries as $gauge) {
+            $key = $gauge->series->key();
+            if (isset($series[$key]) || ! in_array($gauge->source->key(), $sourceKeys, true) || ! in_array($gauge->basis->key(), $basisKeys, true)) {
+                throw new InvalidArgumentException('Each gauge series requires a distinct key, registered input source and window basis.');
+            }
+            $series[$key] = [
+                'space_id' => $space, 'window_id' => $window, 'series_ref' => $key,
+                'meter_id' => $gauge->meterId, 'source_ref' => $gauge->source->key(), 'basis_ref' => $gauge->basis->key(), 'metric' => $gauge->metric->value,
+            ];
+        }
         $row = [
             'space_id' => $space, 'id' => $window, 'export_partition' => $exportPartition, 'period_ref' => $periodRef,
             'starts_at' => CatalogStore::timestamp($startsAt), 'ends_at' => CatalogStore::timestamp($endsAt),
@@ -64,7 +79,8 @@ final readonly class RecordSourceInput
             'input_watermark_at' => CatalogStore::timestamp($minimumWatermark),
         ];
 
-        $this->store->transaction(function (PostgresConnection $db) use ($space, $window, $row, $registration, $sources): void {
+        $this->store->transaction(function (PostgresConnection $db) use ($space, $window, $row, $registration, $sources, $series): void {
+            $this->store->lockSeries($db, $space, array_keys($series));
             // Serialize registrations even when the export partition has no windows yet.
             $db->table('trf_spaces')->where('id', $space)->lock('for no key update')->first(['id']);
             $windows = $this->store->table($db, 'trf_stream_windows', $space);
@@ -77,11 +93,21 @@ final readonly class RecordSourceInput
                 $gate = $this->store->lockWindow($db, $space, $window);
                 // PostgreSQL compares timestamps and JSONB by value.
                 if ((clone $windows)->where($row + $registration)->exists()) {
+                    $registered = $this->store->table($db, 'trf_window_series', $space)->where('window_id', $window);
+                    if ($registered->count() !== count($series)) {
+                        throw new CatalogRejection('window_registration_conflict');
+                    }
+                    foreach ($series as $binding) {
+                        if (! (clone $registered)->where($binding)->exists()) {
+                            throw new CatalogRejection('window_registration_conflict');
+                        }
+                    }
+
                     return;
                 }
                 $legacy = $windows->where($row)->where('required_inputs', '[]')
                     ->whereNull('input_watermark_at')->whereNull('sealed_out_through')->where('status', 'open');
-                if ($gate === null || $this->store->table($db, 'trf_window_work', $space)->where('stream_window_id', $window)->exists()
+                if ($gate === null || $series !== [] || $this->store->table($db, 'trf_window_work', $space)->where('stream_window_id', $window)->exists()
                     || $this->store->table($db, 'trf_decision_snapshots', $space)->whereJsonContains('body->windows', [['id' => $window]])->exists()
                     || $legacy->update($registration) !== 1) {
                     throw new CatalogRejection('window_registration_conflict');
@@ -93,6 +119,22 @@ final readonly class RecordSourceInput
                 ]) !== 1) {
                     throw new CatalogRejection('input_partition_already_registered');
                 }
+            }
+            foreach ($series as $key => $binding) {
+                if (! $this->store->table($db, 'trf_meters', $space)->where([
+                    'id' => $binding['meter_id'], 'aggregation' => MeterAggregation::StorageGauge->value, 'unit' => 'byte', 'scale' => 0,
+                ])->exists()) {
+                    throw new CatalogRejection('gauge_meter_unavailable');
+                }
+                if ($this->store->table($db, 'trf_window_series', $space)->where('series_ref', $key)
+                    ->where(fn (Builder $query) => $query->where('meter_id', '<>', $binding['meter_id'])
+                        ->orWhere('source_ref', '<>', $binding['source_ref']))->exists()) {
+                    throw new CatalogRejection('gauge_series_conflict');
+                }
+                $db->table('trf_window_series')->insert($binding);
+            }
+            if ($series !== []) {
+                $this->store->refreshWindowSeries($db, $space, $window);
             }
         });
     }

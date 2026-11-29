@@ -6,6 +6,7 @@ namespace Tariffler\Quotas\Usage;
 
 use Illuminate\Database\PostgresConnection;
 use InvalidArgumentException;
+use stdClass;
 use Tariffler\Core\Catalog\CatalogRejection;
 use Tariffler\Core\Contracts\AuthorityVerifier;
 use Tariffler\Core\Data\AccessQuery;
@@ -19,6 +20,7 @@ use Tariffler\Quotas\Storage\StreamStore;
 use Tariffler\Quotas\Storage\UsageRevisions;
 use Tariffler\Quotas\Storage\UsageStore;
 
+/** @phpstan-import-type Window from UsageStore */
 final readonly class CorrectUsage
 {
     public const string ACTION = 'correct_usage';
@@ -42,7 +44,8 @@ final readonly class CorrectUsage
 
     public function correct(CommandIdentity $identity, AccessQuery $query, UsageFact $replacement, Ref $reason): AllocationResult
     {
-        if ($replacement->revision < 2 || $replacement->source->key() !== $identity->source->key()) {
+        if ($replacement->revision < 2 || $replacement->source->key() !== $identity->source->key()
+            || str_starts_with($replacement->factId, UsageFact::GAUGE_PREFIX)) {
             throw new InvalidArgumentException('A correction requires a later revision from the original command source.');
         }
         $proof = $this->store->authorizeRevision($this->verifier, $identity, $query, self::ACTION, self::input($query, $replacement, $reason));
@@ -59,8 +62,14 @@ final readonly class CorrectUsage
         return new AllocationResult($receipt);
     }
 
-    private function correctLocked(PostgresConnection $db, string $space, AccessQuery $query, UsageFact $fact, Ref $reason): CommandEffect
-    {
+    /**
+     * @internal Runs after authorization, with the gauge window gate held when provided.
+     *
+     * @param  Window|null  $gaugeWindow
+     */
+    public function correctLocked(
+        PostgresConnection $db, string $space, AccessQuery $query, UsageFact $fact, Ref $reason, ?stdClass $gaugeWindow = null,
+    ): CommandEffect {
         $head = $this->revisions->revision($db, $space, $fact->source, $fact->factId);
         if ($head === null) {
             throw new CatalogRejection('predecessor_expected');
@@ -87,7 +96,7 @@ final readonly class CorrectUsage
         if (! hash_equals($head->digest, $fact->predecessorDigest ?? '')) {
             return UsageStore::reject('conflict');
         }
-        $windows = $this->store->lockSnapshotWindows($db, $space, $snapshot);
+        $windows = $gaugeWindow === null ? $this->store->lockSnapshotWindows($db, $space, $snapshot) : [$gaugeWindow];
         if (count($windows) !== count($snapshot->windows)) {
             return UsageStore::reject('stream_window_unavailable');
         }
@@ -95,7 +104,11 @@ final readonly class CorrectUsage
             ? (isset($snapshot->record_part) ? [$snapshot->record_part] : [])
             : $this->store->parts($db, $space, $head->reservation_id);
         $result = $this->revisions->write($db, $space, $fact, $snapshot, $digest, $parts, $head->reservation_id, $head, $reason);
-        $this->streams->recordRevision($db, $space, $windows, $fact, $snapshot, $result, $head->id);
+        if ($gaugeWindow === null) {
+            $this->streams->recordRevision($db, $space, $windows, $fact, $snapshot, $result, $head->id);
+        } else {
+            $this->streams->publishRevision($db, $space, $windows, $fact, $snapshot, $result);
+        }
 
         return $result;
     }

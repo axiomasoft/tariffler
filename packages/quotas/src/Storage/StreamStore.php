@@ -6,6 +6,7 @@ namespace Tariffler\Quotas\Storage;
 
 use Closure;
 use DateTimeImmutable;
+use Generator;
 use Illuminate\Database\PostgresConnection;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\Config;
@@ -23,6 +24,8 @@ use Tariffler\Quotas\Data\BillableWindow;
 use Tariffler\Quotas\Data\SourcePosition;
 use Tariffler\Quotas\Data\UsageFact;
 use Tariffler\Quotas\Data\WindowManifest;
+use Tariffler\Quotas\Data\WindowSealResult;
+use Tariffler\Quotas\Delivery\DeliveryDigest;
 use Tariffler\Quotas\Funding\MinorUnits;
 use Throwable;
 
@@ -32,6 +35,8 @@ use Throwable;
  * @phpstan-import-type Snapshot from UsageStore
  * @phpstan-import-type Window from UsageStore
  *
+ * @phpstan-type InputRange array{input_partition: string, source_ref: Ref, first_seq: ?numeric-string,
+ *     last_seq: ?numeric-string, count: numeric-string, digest: string, watermark: string, repair_ref: ?Ref}
  * @phpstan-type LineRow stdClass&object{space_id: string, id: string, window_id: string, out_seq: numeric-string,
  *     line_key: string, source_ref: string, fact_id: string, export_revision: numeric-string, mapping_ref: string,
  *     quantity: numeric-string, payload: string, digest: string, usage_revision_id: string}
@@ -95,6 +100,108 @@ final readonly class StreamStore
         return $this->table($db, 'trf_stream_windows', $space)->where('id', $window)->lock('for no key update')->first();
     }
 
+    /** @return list<string> */
+    public function windowSeriesKeys(PostgresConnection $db, string $space, string $window): array
+    {
+        /** @var list<string> */
+        return $this->table($db, 'trf_window_series', $space)->where('window_id', $window)->orderBy('series_ref')->pluck('series_ref')->all();
+    }
+
+    /** @param list<string> $series */
+    public function lockSeries(PostgresConnection $db, string $space, array $series): void
+    {
+        sort($series, SORT_STRING);
+        foreach ($series as $key) {
+            $db->selectOne('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))', [
+                CanonicalJson::encode(['storage_gauge', $space, $key]),
+            ], false);
+        }
+    }
+
+    /**
+     * @param  list<string>  $ids
+     * @return array<string, Window>
+     */
+    public function lockWindows(PostgresConnection $db, string $space, array $ids): array
+    {
+        /** @var array<string, Window> */
+        return $this->table($db, 'trf_stream_windows', $space)->whereIn('id', $ids)
+            ->orderBy('id')->lock('for no key update')->get()->keyBy('id')->all();
+    }
+
+    /** The window gate is held while a series updates its digest or clears its dirty flag. */
+    public function refreshWindowSeries(PostgresConnection $db, string $space, string $window): void
+    {
+        /** @var list<object{series_ref: string, revision_digest: ?string, dirty: bool}> $series */
+        $series = $this->table($db, 'trf_window_series', $space)->where('window_id', $window)->orderBy('series_ref')->get()->all();
+        $this->table($db, 'trf_stream_windows', $space)->where('id', $window)->update([
+            'dirty' => in_array(true, array_column($series, 'dirty'), true),
+            'series_revision_digest' => CanonicalJson::commandDigest(array_map(
+                static fn (object $row): array => [$row->series_ref, $row->revision_digest], $series,
+            )),
+        ]);
+    }
+
+    /**
+     * @param  Window  $window
+     * @return non-empty-list<InputRange>|WindowSealResult
+     */
+    public function confirmedInputs(PostgresConnection $db, string $space, stdClass $window, int $generation): array|WindowSealResult
+    {
+        $required = self::requiredInputs($window->required_inputs);
+        if ($required === []) {
+            return new WindowSealResult(reason: 'required_inputs_unregistered');
+        }
+        $ranges = [];
+        foreach ($required as $partition => $source) {
+            $partition = (string) $partition;
+            $key = ['window_id' => $window->id, 'input_partition' => $partition];
+            /** @var object{source_ref: string, first_seq: ?numeric-string, last_seq: ?numeric-string, count: numeric-string,
+             *     digest: string, watermark: string, repair_ref: ?string}|null $attestation
+             */
+            $attestation = $this->table($db, 'trf_source_attestations', $space)->where($key)->where('generation', $generation)->first();
+            if ($attestation === null) {
+                return new WindowSealResult(reason: 'source_attestation_missing', partition: $partition);
+            }
+            if (Ref::fromKey($attestation->source_ref)?->key() !== $source->key()) {
+                throw new LogicException('The source attestation does not match the registered source.');
+            }
+            $watermark = new DateTimeImmutable($attestation->watermark);
+            if ($watermark < new DateTimeImmutable($window->input_watermark_at ?? $window->ends_at)) {
+                return new WindowSealResult(reason: 'input_watermark_incomplete', partition: $partition);
+            }
+            /** @var iterable<object{source_seq: numeric-string, input_digest: string}> $rows */
+            $rows = $this->table($db, 'trf_source_inputs', $space)->where($key)->orderBy('source_seq')->cursor();
+            $expected = $attestation->first_seq;
+            $count = '0';
+            $continuous = true;
+            $digest = DeliveryDigest::pairs((static function () use ($rows, &$expected, &$count, &$continuous): Generator {
+                foreach ($rows as $row) {
+                    if ($row->source_seq !== $expected) {
+                        $continuous = false;
+                    }
+                    $expected = bcadd($row->source_seq, '1', 0);
+                    $count = bcadd($count, '1', 0);
+                    yield [$row->source_seq, $row->input_digest];
+                }
+            })());
+            if (! $continuous || $count !== $attestation->count
+                || ($attestation->last_seq !== null && $expected !== bcadd($attestation->last_seq, '1', 0))) {
+                return new WindowSealResult(reason: 'source_input_gap', partition: $partition);
+            }
+            if (! hash_equals($attestation->digest, $digest)) {
+                return new WindowSealResult(reason: 'source_input_digest_mismatch', partition: $partition);
+            }
+            $ranges[] = [
+                'input_partition' => $partition, 'source_ref' => $source, 'first_seq' => $attestation->first_seq,
+                'last_seq' => $attestation->last_seq, 'count' => $count, 'digest' => $digest,
+                'watermark' => CatalogStore::timestamp($watermark), 'repair_ref' => Ref::fromKey($attestation->repair_ref),
+            ];
+        }
+
+        return $ranges;
+    }
+
     /** @return array<string, Ref> */
     public static function requiredInputs(string $json): array
     {
@@ -131,12 +238,12 @@ final readonly class StreamStore
      */
     public function recordInput(
         PostgresConnection $db, string $space, stdClass $window, Ref $source, SourcePosition $position, string $outcome,
-        ?string $revision = null,
+        ?string $revision = null, ?string $sample = null,
     ): bool {
         self::requireSource($window, $position->partition, $source);
         $key = ['input_partition' => $position->partition, 'source_seq' => $position->sequence];
         $input = ['window_id' => $window->id, 'source_ref' => $source->key(), 'input_digest' => $position->digest,
-            'fact_revision_id' => $revision, 'outcome' => $outcome];
+            'fact_revision_id' => $revision, 'gauge_sample_id' => $sample, 'outcome' => $outcome];
         if ($db->table('trf_source_inputs')->insertOrIgnore(['space_id' => $space] + $key + $input) === 1) {
             if ($window->sealed_out_through !== null) {
                 /** @var numeric-string|null $last */
@@ -150,10 +257,10 @@ final readonly class StreamStore
 
             return true;
         }
-        /** @var object{window_id: string, source_ref: string, input_digest: string, fact_revision_id: ?string, outcome: string}|null $existing */
+        /** @var object{window_id: string, source_ref: string, input_digest: string, fact_revision_id: ?string, gauge_sample_id: ?string, outcome: string}|null $existing */
         $existing = $this->table($db, 'trf_source_inputs', $space)->where($key)->first();
         if ($existing === null || $existing->window_id !== $window->id || Ref::fromKey($existing->source_ref)?->key() !== $source->key()
-            || $existing->fact_revision_id !== $revision || $existing->outcome !== $outcome
+            || $existing->fact_revision_id !== $revision || $existing->gauge_sample_id !== $sample || $existing->outcome !== $outcome
             || ! hash_equals($existing->input_digest, $position->digest)) {
             throw new CatalogRejection('source_position_conflict');
         }
@@ -193,8 +300,20 @@ final readonly class StreamStore
         if ($positions !== []) {
             throw new CatalogRejection('source_position_window_mismatch');
         }
-        $this->usage->reopenWindows($db, $space, $windows);
+        $this->publishRevision($db, $space, $windows, $fact, $snapshot, $result);
+    }
 
+    /**
+     * Writes delivery for a fact after the input positions have been recorded or confirmed.
+     *
+     * @param  list<Window>  $windows
+     * @param  Snapshot  $snapshot
+     */
+    public function publishRevision(
+        PostgresConnection $db, string $space, array $windows, UsageFact $fact, stdClass $snapshot, CommandEffect $result,
+    ): void {
+        $revision = $result->ref ?? throw new LogicException('A recorded fact has no revision ID.');
+        $this->usage->reopenWindows($db, $space, $windows);
         $quantity = $result->body['billable'] ?? null;
         assert(is_string($quantity));
         $this->writeLine($db, $space, $windows, $fact, $snapshot, $revision, MinorUnits::validate($quantity));

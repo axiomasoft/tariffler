@@ -29,7 +29,10 @@ use Tariffler\Quotas\Storage\StreamStore;
 use Tariffler\Quotas\Storage\UsageRevisions;
 use Tariffler\Quotas\Storage\UsageStore;
 
-/** @phpstan-import-type Consent from QuotaStore */
+/**
+ * @phpstan-import-type Consent from QuotaStore
+ * @phpstan-import-type Window from UsageStore
+ */
 final readonly class SettleUsage
 {
     public const string SETTLE = 'settle_usage';
@@ -134,12 +137,7 @@ final readonly class SettleUsage
         $capability = null;
         if ($basis->allowsPostpaidWithoutReservation && ! $basis->requiresHardLimit && $fact->final
             && $this->revisions->revision($direct, $space, $fact->source, $fact->factId, 1) === null) {
-            $consent = $this->recordConsent($direct, $space, $basis, $fact, $this->quotas->policyEpoch($direct, $space));
-            $paidBasis = Ref::fromKey($consent?->overage_basis_ref);
-            $price = Ref::fromKey($consent?->price_ref);
-            if ($paidBasis !== null && $price !== null) {
-                $capability = $this->billing?->qualify($paidBasis, $fact->meter, $fact->unit, $price);
-            }
+            $capability = $this->qualifyRecord($direct, $space, $basis, $fact);
         }
         $receipt = $this->store->runRevision(
             $identity, $query, $proof,
@@ -150,9 +148,12 @@ final readonly class SettleUsage
         return new AllocationResult($receipt);
     }
 
-    private function recordLocked(
+    /** @internal Runs after authorization and billing qualification, with the gauge window gate held when provided.
+     * @param  Window|null  $gaugeWindow
+     */
+    public function recordLocked(
         PostgresConnection $db, string $space, AccessQuery $query, PreapprovedBasis $basis, UsageFact $fact, int $epoch,
-        ?BillingRouteProof $capability,
+        ?BillingRouteProof $capability, ?stdClass $gaugeWindow = null, ?Ref $gaugeBasis = null,
     ): CommandEffect {
         $previous = $this->revisions->revision($db, $space, $fact->source, $fact->factId, 1);
         if ($previous !== null) {
@@ -174,13 +175,16 @@ final readonly class SettleUsage
         }
         $consent = $this->recordConsent($db, $space, $basis, $fact, $epoch);
         $paidBasis = Ref::fromKey($consent?->overage_basis_ref);
-        if ($consent === null || $paidBasis === null) {
+        if ($consent === null || $paidBasis === null || ($gaugeBasis !== null && $paidBasis->key() !== $gaugeBasis->key())) {
             return UsageStore::reject('consent_unavailable');
         }
         if ($capability === null || $capability->version !== $consent->billing_route_version || $capability->validUntil <= CommandJournal::now($db)) {
             throw new CatalogRejection('billing_route_unqualified');
         }
-        $windows = UsageStore::workWindows($this->store->lockWindows($db, $space, [$paidBasis], $fact->from, exclusive: true), $paidBasis, null);
+        $windows = UsageStore::workWindows(
+            $gaugeWindow === null ? $this->store->lockWindows($db, $space, [$paidBasis], $fact->from, exclusive: true) : [$gaugeWindow],
+            $paidBasis, null,
+        );
         if ($windows === []) {
             return UsageStore::reject('stream_window_unavailable');
         }
@@ -211,9 +215,23 @@ final readonly class SettleUsage
         $part = $snapshot->record_part ?? throw new \LogicException('Record snapshot has no original consent part.');
         $result = $this->revisions->write($db, $space, $fact, $snapshot,
             UsageRevisions::digest($fact, $snapshot, approval: (array) $basis), [$part]);
-        $this->streams->recordRevision($db, $space, $windows, $fact, $snapshot, $result);
+        if ($gaugeWindow === null) {
+            $this->streams->recordRevision($db, $space, $windows, $fact, $snapshot, $result);
+        } else {
+            $this->streams->publishRevision($db, $space, $windows, $fact, $snapshot, $result);
+        }
 
         return $result;
+    }
+
+    /** @internal Qualifies the original commercial route before starting an economic transaction. */
+    public function qualifyRecord(PostgresConnection $db, string $space, PreapprovedBasis $basis, UsageFact $fact): ?BillingRouteProof
+    {
+        $consent = $this->recordConsent($db, $space, $basis, $fact, $this->quotas->policyEpoch($db, $space));
+        $paidBasis = Ref::fromKey($consent?->overage_basis_ref);
+        $price = Ref::fromKey($consent?->price_ref);
+
+        return $paidBasis === null || $price === null ? null : $this->billing?->qualify($paidBasis, $fact->meter, $fact->unit, $price);
     }
 
     /** @return Consent|null */
@@ -233,7 +251,7 @@ final readonly class SettleUsage
 
     private static function validateFact(CommandIdentity $identity, UsageFact $fact): void
     {
-        if ($fact->revision !== 1 || $fact->source->key() !== $identity->source->key()) {
+        if ($fact->revision !== 1 || $fact->source->key() !== $identity->source->key() || str_starts_with($fact->factId, UsageFact::GAUGE_PREFIX)) {
             throw new InvalidArgumentException('Initial usage requires revision one from the command source.');
         }
     }

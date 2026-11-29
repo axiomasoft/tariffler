@@ -14,6 +14,9 @@ use Tariffler\Quotas\Storage\UsageStore;
 
 final readonly class UsageFact
 {
+    /** @internal Reserved for facts derived by the gauge service. */
+    public const string GAUGE_PREFIX = 'storage-gauge/';
+
     public string $factId;
 
     public ?string $attempt;

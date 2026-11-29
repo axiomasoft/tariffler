@@ -46,7 +46,7 @@ use Tariffler\Quotas\Enums\ReservationState;
  * @phpstan-type Window stdClass&object{space_id: string, id: string, export_partition: string, period_ref: string,
  *     starts_at: string, ends_at: string, status: string, basis_refs: string, required_inputs: string,
  *     seller_ref: ?string, environment: ?string, billium_source_ref: ?string, generation: int, dirty: bool,
- *     sealed_out_through: ?numeric-string, input_watermark_at: ?string, out_through?: ?numeric-string}
+ *     sealed_out_through: ?numeric-string, input_watermark_at: ?string, series_revision_digest: ?string, out_through?: ?numeric-string}
  * @phpstan-type Snapshot stdClass&object{id: string, space_id: string, query: object{beneficiary: stdClass, context: ?string, feature: string, seller: ?stdClass, environment: ?string},
  *     coverage: stdClass&object{included_basis?: ?stdClass}, admitted_until: string, meter: object{id: string, unit: string}, binding_id: string,
  *     included_max: numeric-string, billable_max: numeric-string, consent?: object{id: string, billing_route_version: string, cap_minor: numeric-string,

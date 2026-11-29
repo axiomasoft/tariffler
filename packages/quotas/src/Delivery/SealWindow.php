@@ -4,14 +4,10 @@ declare(strict_types=1);
 
 namespace Tariffler\Quotas\Delivery;
 
-use DateTimeImmutable;
 use Generator;
 use Illuminate\Database\PostgresConnection;
-use LogicException;
-use stdClass;
 use Tariffler\Core\Catalog\CatalogRejection;
 use Tariffler\Core\Data\CanonicalJson;
-use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Quotas\Contracts\DeliveryEvidence;
 use Tariffler\Quotas\Data\WindowManifest;
@@ -25,9 +21,6 @@ use Tariffler\Quotas\Storage\UsageStore;
  * @phpstan-import-type Window from UsageStore
  * @phpstan-import-type LineRow from StreamStore
  * @phpstan-import-type ManifestRow from StreamStore
- *
- * @phpstan-type InputRange array{input_partition: string, source_ref: Ref, first_seq: ?numeric-string,
- *     last_seq: ?numeric-string, count: numeric-string, digest: string, watermark: string, repair_ref: ?Ref}
  */
 final readonly class SealWindow
 {
@@ -51,9 +44,15 @@ final readonly class SealWindow
 
     private function sealLocked(PostgresConnection $db, string $space, string $id): WindowSealResult
     {
+        $series = $this->store->windowSeriesKeys($db, $space, $id);
+        $this->store->lockSeries($db, $space, $series);
         $window = $this->store->lockWindow($db, $space, $id);
         if ($window === null) {
             return new WindowSealResult(reason: 'window_unavailable');
+        }
+        // A registration can become visible between the first lookup and the window lock.
+        if ($series !== $this->store->windowSeriesKeys($db, $space, $id)) {
+            return new WindowSealResult(reason: 'busy');
         }
         if ($window->dirty) {
             return new WindowSealResult(reason: 'window_dirty');
@@ -73,7 +72,7 @@ final readonly class SealWindow
             return new WindowSealResult(reason: 'unresolved_allocation');
         }
         $generation = $prior === null ? 1 : $prior->generation + 1;
-        $inputs = $this->inputs($db, $space, $window, $generation);
+        $inputs = $this->store->confirmedInputs($db, $space, $window, $generation);
         if ($inputs instanceof WindowSealResult) {
             return $inputs;
         }
@@ -131,7 +130,7 @@ final readonly class SealWindow
             'schema' => 'tariffler.window-manifest.v1', 'inputs' => $inputs, 'outbox_digest' => $outboxDigest,
             'input_count' => array_reduce($inputs, static fn (string $count, array $input): string => bcadd($count, $input['count'], 0), '0'),
             'watermark' => min(array_column($inputs, 'watermark')),
-        ]));
+        ] + ($window->series_revision_digest === null ? [] : ['series_revision_digest' => $window->series_revision_digest])));
         $digest = hash('sha256', $payload);
         $db->table('trf_window_manifests')->insert(['space_id' => $space, 'payload' => $payload, 'digest' => $digest] + $body);
         $this->store->table($db, 'trf_stream_windows', $space)->where('id', $id)
@@ -152,65 +151,5 @@ final readonly class SealWindow
 
         return $this->store->table($db, 'trf_usage_allocations', $space)->where('kind', AllocationKind::Unresolved->value)
             ->whereIn('usage_revision_id', $effective)->whereNotIn('id', $resolved)->exists();
-    }
-
-    /**
-     * @param  Window  $window
-     * @return non-empty-list<InputRange>|WindowSealResult
-     */
-    private function inputs(PostgresConnection $db, string $space, stdClass $window, int $generation): array|WindowSealResult
-    {
-        $required = StreamStore::requiredInputs($window->required_inputs);
-        if ($required === []) {
-            return new WindowSealResult(reason: 'required_inputs_unregistered');
-        }
-        $ranges = [];
-        foreach ($required as $partition => $source) {
-            $partition = (string) $partition;
-            $key = ['window_id' => $window->id, 'input_partition' => $partition];
-            /** @var object{source_ref: string, first_seq: ?numeric-string, last_seq: ?numeric-string, count: numeric-string,
-             *     digest: string, watermark: string, repair_ref: ?string}|null $attestation
-             */
-            $attestation = $this->store->table($db, 'trf_source_attestations', $space)->where($key)->where('generation', $generation)->first();
-            if ($attestation === null) {
-                return new WindowSealResult(reason: 'source_attestation_missing', partition: $partition);
-            }
-            if (Ref::fromKey($attestation->source_ref)?->key() !== $source->key()) {
-                throw new LogicException('The source attestation does not match the registered source.');
-            }
-            $watermark = new DateTimeImmutable($attestation->watermark);
-            if ($watermark < new DateTimeImmutable($window->input_watermark_at ?? $window->ends_at)) {
-                return new WindowSealResult(reason: 'input_watermark_incomplete', partition: $partition);
-            }
-            /** @var iterable<object{source_seq: numeric-string, input_digest: string}> $rows */
-            $rows = $this->store->table($db, 'trf_source_inputs', $space)->where($key)->orderBy('source_seq')->cursor();
-            $expected = $attestation->first_seq;
-            $count = '0';
-            $continuous = true;
-            $digest = DeliveryDigest::pairs((static function () use ($rows, &$expected, &$count, &$continuous): Generator {
-                foreach ($rows as $row) {
-                    if ($row->source_seq !== $expected) {
-                        $continuous = false;
-                    }
-                    $expected = bcadd($row->source_seq, '1', 0);
-                    $count = bcadd($count, '1', 0);
-                    yield [$row->source_seq, $row->input_digest];
-                }
-            })());
-            if (! $continuous || $count !== $attestation->count
-                || ($attestation->last_seq !== null && $expected !== bcadd($attestation->last_seq, '1', 0))) {
-                return new WindowSealResult(reason: 'source_input_gap', partition: $partition);
-            }
-            if (! hash_equals($attestation->digest, $digest)) {
-                return new WindowSealResult(reason: 'source_input_digest_mismatch', partition: $partition);
-            }
-            $ranges[] = [
-                'input_partition' => $partition, 'source_ref' => $source, 'first_seq' => $attestation->first_seq,
-                'last_seq' => $attestation->last_seq, 'count' => $count, 'digest' => $digest,
-                'watermark' => CatalogStore::timestamp($watermark), 'repair_ref' => Ref::fromKey($attestation->repair_ref),
-            ];
-        }
-
-        return $ranges;
     }
 }
