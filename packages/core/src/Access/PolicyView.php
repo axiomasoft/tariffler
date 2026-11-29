@@ -13,6 +13,7 @@ use stdClass;
 use Tariffler\Core\Data\AccessQuery;
 use Tariffler\Core\Data\CoverageCandidate;
 use Tariffler\Core\Data\PlanTermView;
+use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Enums\PlanVersionState;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Core\Storage\CommandJournal;
@@ -23,16 +24,18 @@ use Tariffler\Core\Storage\RefKey;
  *
  * @phpstan-import-type AssignmentRow from CatalogStore
  */
-final readonly class PolicyView
+final class PolicyView
 {
+    private bool $unresolvedCoverageChain = false;
+
     private function __construct(
-        private PostgresConnection $database,
-        private CatalogStore $catalog,
-        public string $spaceId,
-        public DateTimeImmutable $effectiveAt,
-        public int $knownEpoch,
-        public DateTimeImmutable $now,
-        public DateTimeImmutable $knownAt,
+        private readonly PostgresConnection $database,
+        private readonly CatalogStore $catalog,
+        public readonly string $spaceId,
+        public readonly DateTimeImmutable $effectiveAt,
+        public readonly int $knownEpoch,
+        public readonly DateTimeImmutable $now,
+        public readonly DateTimeImmutable $knownAt,
     ) {}
 
     /**
@@ -119,6 +122,30 @@ final readonly class PolicyView
         return $this->database->table($table)->useWritePdo()->where('space_id', $this->spaceId);
     }
 
+    /** A contributor had an applicable edge without a complete, authorized path. */
+    public function reportUnresolvedCoverageChain(): void
+    {
+        $this->unresolvedCoverageChain = true;
+    }
+
+    /** @internal */
+    public function hasUnresolvedCoverageChain(): bool
+    {
+        return $this->unresolvedCoverageChain;
+    }
+
+    /** @return AssignmentRow|null */
+    public function sponsorAssignment(string $assignmentId, Ref $owner, ?string $context): ?stdClass
+    {
+        $assignments = RefKey::where($this->table('trf_assignment_revisions'), 'subject_key', $owner);
+        /** @var AssignmentRow|null $row */
+        $row = RefKey::whereContext($assignments, $context, includeFallback: true)->where('assignment_id', $assignmentId)
+            ->whereRaw('valid @> ?::timestamptz AND known @> ?::bigint', [CatalogStore::timestamp($this->effectiveAt), $this->knownEpoch])
+            ->first();
+
+        return $row;
+    }
+
     /** @internal */
     public function requiresContext(AccessQuery $query): bool
     {
@@ -170,7 +197,7 @@ final readonly class PolicyView
         );
     }
 
-    /** @internal */
+    /** Read the immutable term pinned to a plan version. */
     public function term(string $versionId, string $featureKey): ?PlanTermView
     {
         $version = $this->catalog->version($this->database, $this->spaceId, $versionId);
@@ -180,6 +207,12 @@ final readonly class PolicyView
         $row = $this->catalog->termRows($this->database, $this->spaceId, $versionId, $featureKey)[0] ?? null;
 
         return $row === null ? null : $this->catalog->termView($row);
+    }
+
+    /** @internal */
+    public function termRequiresContext(PlanTermView $term): bool
+    {
+        return $this->table('trf_features')->where('id', $term->featureId)->where('requires_context', true)->exists();
     }
 
     /** @internal */

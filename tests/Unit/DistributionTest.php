@@ -83,6 +83,26 @@ final class DistributionTest extends TestCase
         self::assertSame('^0.1.2', $manifest['require']['axiomasoft/packman-plugins'] ?? null);
     }
 
+    public function test_sponsorship_feed_pins_core_and_verifies_the_satellite_archive(): void
+    {
+        $dist = $this->buildDist();
+        $core = 'axiomasoft/tariffler';
+        $satellite = 'axiomasoft/tariffler-sponsorship';
+        $feed = json_decode(file_get_contents("$dist/packages.json"), true, flags: JSON_THROW_ON_ERROR)['packages'];
+        self::assertArrayNotHasKey($satellite, $feed[$core]['0.1.0']['require']);
+        $dependencies = $feed[$satellite]['0.1.0']['require'];
+        self::assertSame('0.1.0', $dependencies[$core]);
+        self::assertSame('^0.1.2', $dependencies['axiomasoft/packman']);
+        self::assertSame('^0.1.2', $dependencies['axiomasoft/packman-plugins']);
+        self::assertArrayNotHasKey('axiomasoft/tariffler-quotas', $dependencies);
+
+        self::assertSame(0, file_put_contents("$dist/tariffler-sponsorship-0.1.0.zip", ''));
+        $process = $this->verifyDist($dist);
+        self::assertNotSame(0, $process->run());
+        self::assertStringContainsString('Candidate archive checksum mismatch', $process->getErrorOutput());
+        self::assertStringContainsString('tariffler-sponsorship-0.1.0.zip', $process->getErrorOutput());
+    }
+
     public function test_external_composer_resolution_rejects_packman_0_1_1(): void
     {
         $dist = $this->buildDist();

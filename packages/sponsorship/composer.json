@@ -1,0 +1,26 @@
+{
+    "name": "axiomasoft/tariffler-sponsorship",
+    "description": "Delegated Tariffler coverage policies for Laravel.",
+    "type": "library",
+    "license": "proprietary",
+    "require": {
+        "php": ">=8.4 <8.6",
+        "axiomasoft/packman": "^0.1.2",
+        "axiomasoft/packman-plugins": "^0.1.2",
+        "axiomasoft/tariffler": "^0.1.0",
+        "illuminate/database": "^13.0",
+        "illuminate/support": "^13.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Tariffler\\Sponsorship\\": "src/"
+        }
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "Tariffler\\Sponsorship\\SponsorshipServiceProvider"
+            ]
+        }
+    }
+}

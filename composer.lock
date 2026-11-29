@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "741c4c3a6fe0dd4306350fb707b61054",
+    "content-hash": "78d705649782565851665f0e865e51cd",
     "packages": [
         {
             "name": "axiomasoft/packman",
@@ -151,7 +151,7 @@
             "dist": {
                 "type": "path",
                 "url": "packages/core",
-                "reference": "6ea6d49ffe14c29c3d7671e355f833eb25973ed1"
+                "reference": "2e915755b310707ba9fbba2379b16a9a55f214c9"
             },
             "require": {
                 "axiomasoft/packman": "^0.1.2",
@@ -180,6 +180,43 @@
                 "proprietary"
             ],
             "description": "Tariffler catalogue and access policies for Laravel.",
+            "transport-options": {
+                "relative": true
+            }
+        },
+        {
+            "name": "axiomasoft/tariffler-sponsorship",
+            "version": "dev-main",
+            "dist": {
+                "type": "path",
+                "url": "packages/sponsorship",
+                "reference": "eb952b4a4a238ea3f3bfc4c6ec18152d70c71dd2"
+            },
+            "require": {
+                "axiomasoft/packman": "^0.1.2",
+                "axiomasoft/packman-plugins": "^0.1.2",
+                "axiomasoft/tariffler": "^0.1.0",
+                "illuminate/database": "^13.0",
+                "illuminate/support": "^13.0",
+                "php": ">=8.4 <8.6"
+            },
+            "type": "library",
+            "extra": {
+                "laravel": {
+                    "providers": [
+                        "Tariffler\\Sponsorship\\SponsorshipServiceProvider"
+                    ]
+                }
+            },
+            "autoload": {
+                "psr-4": {
+                    "Tariffler\\Sponsorship\\": "src/"
+                }
+            },
+            "license": [
+                "proprietary"
+            ],
+            "description": "Delegated Tariffler coverage policies for Laravel.",
             "transport-options": {
                 "relative": true
             }
@@ -9333,10 +9370,18 @@
             "published-time": "2025-12-08T11:19:39+00:00"
         }
     ],
-    "aliases": [],
+    "aliases": [
+        {
+            "package": "axiomasoft/tariffler",
+            "version": "dev-main",
+            "alias": "0.1.0",
+            "alias_normalized": "0.1.0.0"
+        }
+    ],
     "minimum-stability": "stable",
     "stability-flags": {
-        "axiomasoft/tariffler": 20
+        "axiomasoft/tariffler": 20,
+        "axiomasoft/tariffler-sponsorship": 20
     },
     "prefer-stable": false,
     "prefer-lowest": false,

@@ -39,26 +39,44 @@ cmp -- "$dist/packages.json" "$candidate/received/packages.json"
 index=$(php "$root/scripts/verify-dist.php" "$candidate/received")
 sha256sum "$candidate/received"/tariffler-*.zip
 
-cp "$root/resources/distribution/core/"{composer.json,prove.php} "$candidate/"
-mkdir -p "$candidate/bootstrap/cache"
-cd "$candidate"
+prove_profile() (
+    profile=$1
+    shift
+    workspace="$candidate/$profile"
+    mkdir -p "$workspace/bootstrap/cache"
+    cp "$root/resources/distribution/$profile/"{composer.json,prove.php} "$workspace/"
+    if [[ $profile == sponsorship ]]; then
+        cp "$root/tests/Consumer/SponsorshipApplication.php" "$workspace/"
+    fi
+    cd "$workspace"
 
-export COMPOSER=composer.json COMPOSER_HOME="$candidate/composer" COMPOSER_CACHE_DIR="$candidate/cache"
-composer config repositories.tariffler-dist composer "$index"
-require=(composer require axiomasoft/tariffler:0.1.0 --update-no-dev --no-interaction --prefer-dist --no-progress)
-for ((attempt = 1; ; attempt++)); do
-    status=0
-    "${require[@]}" || status=$?
-    printf '%s -> exit %d\n' "${require[*]}" "$status"
-    if (( status == 0 )); then
-        break
-    fi
-    # Composer reports transport failures with exit 100.
-    if (( status != 100 || attempt == 4 )); then
-        exit "$status"
-    fi
-    printf 'Retrying Composer after a transport failure in %d second(s).\n' "$attempt" >&2
-    sleep "$attempt"
-    php "$root/scripts/verify-dist.php" "$candidate/received" >/dev/null
-done
-php prove.php
+    export COMPOSER=composer.json COMPOSER_HOME="$candidate/composer" COMPOSER_CACHE_DIR="$candidate/cache"
+    composer config repositories.tariffler-dist composer "$index"
+    require=(composer require "$@" --update-no-dev --no-interaction --prefer-dist --no-progress)
+    for ((attempt = 1; ; attempt++)); do
+        status=0
+        "${require[@]}" || status=$?
+        printf '%s -> exit %d\n' "${require[*]}" "$status"
+        if (( status == 0 )); then
+            break
+        fi
+        # Composer reports transport failures with exit 100.
+        if (( status != 100 || attempt == 4 )); then
+            exit "$status"
+        fi
+        printf 'Retrying Composer after a transport failure in %d second(s).\n' "$attempt" >&2
+        sleep "$attempt"
+        php "$root/scripts/verify-dist.php" "$candidate/received" >/dev/null
+    done
+    php prove.php
+)
+
+case ${1:-all} in
+    core) prove_profile core axiomasoft/tariffler:0.1.0 ;;
+    sponsorship) prove_profile sponsorship axiomasoft/tariffler-sponsorship:0.1.0 ;;
+    all)
+        prove_profile core axiomasoft/tariffler:0.1.0
+        prove_profile sponsorship axiomasoft/tariffler-sponsorship:0.1.0
+        ;;
+    *) printf 'Unknown consumer profile: %s\n' "$1" >&2; exit 2 ;;
+esac

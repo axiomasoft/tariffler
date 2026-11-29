@@ -9,7 +9,8 @@
             "url": "packages/*",
             "options": {
                 "versions": {
-                    "axiomasoft/tariffler": "dev-main"
+                    "axiomasoft/tariffler": "dev-main",
+                    "axiomasoft/tariffler-sponsorship": "dev-main"
                 }
             }
         },
@@ -21,7 +22,8 @@
     },
     "require": {
         "php": ">=8.4 <8.6",
-        "axiomasoft/tariffler": "dev-main"
+        "axiomasoft/tariffler": "dev-main as 0.1.0",
+        "axiomasoft/tariffler-sponsorship": "dev-main"
     },
     "require-dev": {
         "ext-zip": "*",

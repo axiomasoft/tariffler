@@ -71,6 +71,7 @@ final readonly class DecideAccess
         bool $lock = false,
         ?string $operationKey = null,
         bool $historical = false,
+        ?CoverageTrace $trace = null,
     ): CoverageDecision {
         if (! AuthorityHeads::binds($proof, $query, $action, $operationKey)) {
             return self::failure($historical ? DecisionReason::HistoryUnavailable : DecisionReason::AuthorityUnavailable);
@@ -109,7 +110,7 @@ final readonly class DecideAccess
             return self::failure(DecisionReason::ContextRequired, $policy->knownEpoch);
         }
 
-        $candidate = $this->coverage->resolve($query, $proof, $policy);
+        $candidate = $this->coverage->resolve($query, $proof, $policy, $trace);
         if ($candidate instanceof DecisionReason) {
             return self::failure($candidate, $policy->knownEpoch);
         }
@@ -144,6 +145,9 @@ final readonly class DecideAccess
         $outcome = DecisionOutcome::Deny;
 
         if ($term !== null) {
+            if ($query->serviceContext === null && $policy->termRequiresContext($term)) {
+                return self::failure(DecisionReason::ContextRequired, $policy->knownEpoch);
+            }
             try {
                 $evaluator = $this->handlers->resolve(FeatureEvaluator::class, $term->handlerId, $term->handlerVersion);
             } catch (MissingExtensionException $exception) {

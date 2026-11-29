@@ -23,6 +23,13 @@ if (realpath(InstalledVersions::getInstallPath('axiomasoft/tariffler')) !== $exp
 ) {
     throw new RuntimeException('The archived core package and its discovered provider must be installed.');
 }
+if (InstalledVersions::isInstalled('axiomasoft/tariffler-sponsorship')
+    || class_exists('Tariffler\\Sponsorship\\SponsorshipServiceProvider')
+    || InstalledVersions::isInstalled('axiomasoft/tariffler-quotas')
+    || class_exists('Tariffler\\Quotas\\QuotasServiceProvider')
+) {
+    throw new RuntimeException('The core dependency graph must exclude the satellites.');
+}
 
 $database = CentralConnection::name();
 $schema = Schema::connection($database);

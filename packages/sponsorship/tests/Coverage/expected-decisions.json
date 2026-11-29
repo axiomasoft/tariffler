@@ -1,0 +1,27 @@
+{
+    "mixed": {
+        "outcome": "allow",
+        "reason": "delegated",
+        "selector": "mixed",
+        "included": "ministry-budget",
+        "overage": "school-contract",
+        "payer": "B",
+        "candidates": [
+            {"selector": "mixed", "rank": [1, 3, 0], "payer": "B", "relationship": "mixed", "disposition": "selected"},
+            {"selector": "general", "rank": [1, 0, -100], "payer": null, "relationship": "general", "disposition": "lower_rank"}
+        ]
+    },
+    "tie": {
+        "outcome": "unresolved",
+        "reason": "ambiguous_coverage",
+        "selector": null,
+        "included": null,
+        "overage": null,
+        "payer": null,
+        "candidates": [
+            {"selector": "a", "rank": [1, 3, 0], "payer": "B", "relationship": "a", "disposition": "ambiguous_coverage"},
+            {"selector": "b", "rank": [1, 3, 0], "payer": "M2", "relationship": "b", "disposition": "ambiguous_coverage"},
+            {"selector": "c", "rank": [1, 3, 1], "payer": null, "relationship": "c", "disposition": "lower_rank"}
+        ]
+    }
+}

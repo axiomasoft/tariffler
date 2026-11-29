@@ -56,18 +56,25 @@ final readonly class ExplainAccess
                     : DecisionReason::AuthorityUnavailable;
             }
 
+            $trace = array_filter($reasons) === [] ? new CoverageTrace : null;
             $decision = $this->decide->onSnapshot(
                 $database, $query, $this->verifier->verify($query, DecideAccess::ACTION),
                 DecideAccess::ACTION, Config::boolean('tariffler.authority.require_proof_for_read', true),
                 historical: $query->knownAt !== null || $query->knownEpoch !== null,
+                trace: $trace,
             );
 
-            return $this->visible($decision, $reasons[self::DETAILS] === null, $reasons[self::FUNDING] === null, $reasons[self::EVIDENCE] === null);
+            return $this->visible($decision, $reasons[self::DETAILS] === null, $reasons[self::FUNDING] === null, $reasons[self::EVIDENCE] === null, $trace);
         });
     }
 
-    private function visible(CoverageDecision $decision, bool $details, bool $funding, bool $evidence): CoverageDecision
+    private function visible(CoverageDecision $decision, bool $details, bool $funding, bool $evidence, ?CoverageTrace $trace): CoverageDecision
     {
+        $metadata = $details ? array_intersect_key($decision->metadata, ['terms_digest' => true]) : [];
+        if ($trace !== null && $trace->candidates !== []) {
+            $metadata['coverage_candidates'] = $trace->candidates;
+        }
+
         return new CoverageDecision(
             $decision->outcome, $decision->reason,
             planVersionId: $details ? $decision->planVersionId : null,
@@ -85,7 +92,7 @@ final readonly class ExplainAccess
             overageFunding: $funding ? $decision->overageFunding : null,
             payerRef: $funding ? $decision->payerRef : null,
             verifiedEvidences: $evidence ? $decision->verifiedEvidences : [],
-            metadata: $details ? array_intersect_key($decision->metadata, ['terms_digest' => true]) : [],
+            metadata: $metadata,
         );
     }
 }

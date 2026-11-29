@@ -16,32 +16,37 @@ if ($directory === false || ! is_file("$directory/packages.json")) {
 $index = "$directory/packages.json";
 $feed = json_decode(file_get_contents($index), true, flags: JSON_THROW_ON_ERROR);
 $packages = $feed['packages'] ?? [];
-$versions = $packages['axiomasoft/tariffler'] ?? [];
-if (! is_array($packages) || array_keys($packages) !== ['axiomasoft/tariffler']
-    || ! is_array($versions) || $versions === []
+$archiveNames = ['axiomasoft/tariffler' => 'tariffler', 'axiomasoft/tariffler-sponsorship' => 'tariffler-sponsorship'];
+if (! is_array($packages) || ! isset($packages['axiomasoft/tariffler'])
+    || array_diff_key($packages, $archiveNames) !== []
 ) {
-    throw new RuntimeException('The candidate Composer index must contain only the core profile.');
+    throw new RuntimeException('The candidate Composer index must contain core and only supported satellites.');
 }
 
-foreach ($versions as $version => $manifest) {
-    if (preg_match('/\A[0-9][0-9A-Za-z.+-]*\z/', (string) $version) !== 1) {
-        throw new RuntimeException("Invalid candidate version: $version");
+foreach ($packages as $package => $versions) {
+    if (! is_array($versions) || $versions === []) {
+        throw new RuntimeException("No candidate versions for $package");
     }
+    foreach ($versions as $version => $manifest) {
+        if (preg_match('/\A[0-9][0-9A-Za-z.+-]*\z/', (string) $version) !== 1) {
+            throw new RuntimeException("Invalid candidate version: $version");
+        }
 
-    $archive = "$directory/tariffler-$version.zip";
-    if (! is_file($archive) || ($contents = file_get_contents($archive)) === false) {
-        throw new RuntimeException("Missing or unreadable candidate archive: $archive");
-    }
+        $archive = "$directory/{$archiveNames[$package]}-$version.zip";
+        if (! is_file($archive) || ($contents = file_get_contents($archive)) === false) {
+            throw new RuntimeException("Missing or unreadable candidate archive: $archive");
+        }
 
-    $distribution = $manifest['dist'] ?? [];
-    if (($distribution['shasum'] ?? null) !== sha1($contents)) {
-        throw new RuntimeException("Candidate archive checksum mismatch: $archive");
-    }
+        $distribution = $manifest['dist'] ?? [];
+        if (($distribution['shasum'] ?? null) !== sha1($contents)) {
+            throw new RuntimeException("Candidate archive checksum mismatch: $archive");
+        }
 
-    if (($distribution['type'] ?? null) !== 'zip'
-        || ($distribution['url'] ?? null) !== 'data:application/zip;base64,'.base64_encode($contents)
-    ) {
-        throw new RuntimeException("Composer index does not embed the candidate archive: $archive");
+        if (($distribution['type'] ?? null) !== 'zip'
+            || ($distribution['url'] ?? null) !== 'data:application/zip;base64,'.base64_encode($contents)
+        ) {
+            throw new RuntimeException("Composer index does not embed the candidate archive: $archive");
+        }
     }
 }
 

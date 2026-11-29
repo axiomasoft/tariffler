@@ -1,0 +1,17 @@
+{
+    "name": "tariffler-ci/sponsorship-consumer",
+    "description": "Independent Laravel installation proof for Tariffler core and sponsorship archives.",
+    "type": "project",
+    "license": "proprietary",
+    "repositories": {
+        "packman": {
+            "type": "composer",
+            "url": "https://raw.githubusercontent.com/axiomasoft/packman/v0.1.2/resources/distribution/packages.json",
+            "only": ["axiomasoft/packman", "axiomasoft/packman-plugins"]
+        }
+    },
+    "require": {
+        "php": ">=8.4 <8.6",
+        "laravel/framework": "^13.0"
+    }
+}

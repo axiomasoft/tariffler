@@ -21,7 +21,7 @@ final readonly class ResolveCoverage
 {
     public function __construct(private Extensions $extensions) {}
 
-    public function resolve(AccessQuery $query, AuthorityProof $proof, PolicyView $policy): CoverageCandidate|DecisionReason|null
+    public function resolve(AccessQuery $query, AuthorityProof $proof, PolicyView $policy, ?CoverageTrace $trace = null): CoverageCandidate|DecisionReason|null
     {
         if ($policy->locallyBlocked($query)) {
             return DecisionReason::LocalBlock;
@@ -41,7 +41,7 @@ final readonly class ResolveCoverage
             }
         }
 
-        return $this->select($candidates);
+        return $this->select($candidates, $policy, $query->featureKey, $trace);
     }
 
     /** @param AssignmentRow $row */
@@ -64,25 +64,45 @@ final readonly class ResolveCoverage
     }
 
     /** @param list<CoverageCandidate> $candidates */
-    private function select(array $candidates): CoverageCandidate|DecisionReason|null
+    private function select(array $candidates, PolicyView $policy, string $featureKey, ?CoverageTrace $trace): CoverageCandidate|DecisionReason|null
     {
+        $unresolvedChain = $policy->hasUnresolvedCoverageChain();
         if ($candidates === []) {
-            return null;
+            return $unresolvedChain ? DecisionReason::UnresolvedChain : null;
         }
 
         usort($candidates, fn (CoverageCandidate $a, CoverageCandidate $b): int => $this->rank($a) <=> $this->rank($b));
         $winner = $candidates[0];
         $rank = $this->rank($winner);
-        $conditions = $this->conditions($winner);
         $evidences = $winner->evidences;
-        foreach (array_slice($candidates, 1) as $candidate) {
-            if ($this->rank($candidate) !== $rank) {
-                break;
+        $agreement = null;
+        $failure = $unresolvedChain && $winner->fundingMode === FundingMode::Delegated ? DecisionReason::UnresolvedChain : null;
+        if ($failure === null) {
+            foreach (array_slice($candidates, 1) as $candidate) {
+                if ($this->rank($candidate) !== $rank) {
+                    break;
+                }
+                $agreement ??= $this->agreement($winner, $policy, $featureKey);
+                if ($this->agreement($candidate, $policy, $featureKey) !== $agreement) {
+                    $failure = DecisionReason::AmbiguousCoverage;
+                    break;
+                }
+                array_push($evidences, ...$candidate->evidences);
             }
-            if ($this->conditions($candidate) !== $conditions) {
-                return DecisionReason::AmbiguousCoverage;
+        }
+
+        if ($trace !== null) {
+            foreach ($candidates as $index => $candidate) {
+                $trace->record($candidate, match (true) {
+                    $this->rank($candidate) !== $rank => 'lower_rank',
+                    $failure !== null => $failure->value,
+                    $index === 0 => 'selected',
+                    default => 'equivalent',
+                });
             }
-            array_push($evidences, ...$candidate->evidences);
+        }
+        if ($failure !== null) {
+            return $failure;
         }
 
         if ($evidences === $winner->evidences) {
@@ -103,8 +123,15 @@ final readonly class ResolveCoverage
         return [$candidate->fundingMode === FundingMode::Delegated ? 1 : 0, $candidate->pathLength, -$candidate->specificity, $candidate->priority];
     }
 
-    private function conditions(CoverageCandidate $candidate): string
+    private function agreement(CoverageCandidate $candidate, PolicyView $policy, string $featureKey): string
     {
+        if ($candidate->fundingMode === FundingMode::Delegated) {
+            return CanonicalJson::encode([
+                $candidate->assignmentId, $candidate->includedFunding, $candidate->overageFunding, $candidate->payerRef,
+                $policy->term($candidate->planVersionId, $featureKey)?->id,
+            ]);
+        }
+
         return CanonicalJson::encode([
             $candidate->ruleRef, $candidate->planVersionId, $candidate->assignmentId, $candidate->assignmentRevisionId,
             $candidate->coverageSelector, $candidate->scopeRef, $candidate->fundingMode->value, $candidate->includedFunding,
