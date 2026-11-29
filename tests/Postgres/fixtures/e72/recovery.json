@@ -1,0 +1,331 @@
+{
+    "scenario": "remote-ahead / archived forward recovery",
+    "postgres": {
+        "version": "PostgreSQL 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+        "version_num": "160015",
+        "max_connections": "100",
+        "shared_buffers": "128MB",
+        "fsync": "on",
+        "synchronous_commit": "on",
+        "deadlock_timeout": "1s",
+        "track_activities": "on"
+    },
+    "php": "8.4.28",
+    "pg_dump": "pg_dump (PostgreSQL) 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)",
+    "pg_restore": "pg_restore (PostgreSQL) 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1)",
+    "backup_position": {
+        "out_through": "10",
+        "input_through": "12",
+        "archive_sha256": "c89ba0116cd939e929286417d460c6580aed6d4aee9a289c4e616f71d39d2fe4"
+    },
+    "frontier": {
+        "common_through": "11",
+        "input_through": "13",
+        "archive_sha256": "63b0905b10db3ea1d2a0f6607b2d960bbb7c2a711ebee699be81ab9b6f00edac"
+    },
+    "pre_writer_refusals": [
+        "remote_ahead",
+        "remote_position_gap",
+        "digest_mismatch",
+        "key_mismatch"
+    ],
+    "before_backup_and_after_restore": {
+        "projections": {
+            "trf_pool_balances": [
+                {
+                    "pool_id": "0909bac2-e91d-43c9-b1a1-fb46eef3e190",
+                    "granted": "2",
+                    "held": "0",
+                    "used": "1",
+                    "expired": "0"
+                },
+                {
+                    "pool_id": "98fdd203-ced1-4183-a87b-6c853146e6cd",
+                    "granted": "9007199254741193",
+                    "held": "62",
+                    "used": "28",
+                    "expired": "0"
+                }
+            ],
+            "trf_grants": [
+                {
+                    "id": "27cebc87-eb20-44db-9563-aeb454f8119a",
+                    "pool_id": "98fdd203-ced1-4183-a87b-6c853146e6cd",
+                    "initial_minor": "9007199254741093",
+                    "starts_at": "2026-12-01 00:00:00+00",
+                    "expires_at": "2027-01-01 00:00:00+00",
+                    "granted": "9007199254741093",
+                    "held": "0",
+                    "used": "0",
+                    "expired": "0"
+                },
+                {
+                    "id": "51e678a9-65d9-4cea-bd1a-1643ee741117",
+                    "pool_id": "98fdd203-ced1-4183-a87b-6c853146e6cd",
+                    "initial_minor": "100",
+                    "starts_at": "2026-11-01 00:00:00+00",
+                    "expires_at": "2026-12-01 00:00:00+00",
+                    "granted": "100",
+                    "held": "62",
+                    "used": "28",
+                    "expired": "0"
+                }
+            ],
+            "trf_binding_windows": [
+                {
+                    "id": "653e1968-aefa-46f6-8917-56cb47421647",
+                    "sublimit_key": "A",
+                    "starts_at": "2026-11-01 00:00:00+00",
+                    "limit_minor": "70",
+                    "held": "62",
+                    "used": "8"
+                },
+                {
+                    "id": "a6978662-096c-4a4f-83c1-17515ef8c7ad",
+                    "sublimit_key": "B",
+                    "starts_at": "2026-11-01 00:00:00+00",
+                    "limit_minor": "20",
+                    "held": "0",
+                    "used": "20"
+                }
+            ],
+            "trf_consent_windows": [
+                {
+                    "id": "4a9b1410-1dcd-4bb7-94d6-87ec5b75fa26",
+                    "payer_ref": "{\"external_id\":\"A\",\"namespace\":\"fixture\",\"type\":\"school\"}",
+                    "starts_at": "2026-11-01 00:00:00+00",
+                    "cap_minor": "1000",
+                    "held": "2",
+                    "used": "0"
+                },
+                {
+                    "id": "72ff7ac6-0dce-44fb-bff2-8c462e737b92",
+                    "payer_ref": "{\"external_id\":\"B\",\"namespace\":\"fixture\",\"type\":\"school\"}",
+                    "starts_at": "2026-11-01 00:00:00+00",
+                    "cap_minor": "1000",
+                    "held": "12",
+                    "used": "51"
+                }
+            ]
+        },
+        "projection_differences": [],
+        "movements": 35,
+        "movement_digest": "54d26d56d5eecfc45b5f1d16ccf8c5bba47f4c1bca3382b05ca5c2cbda0f24f9",
+        "outbox_rows": 10,
+        "reservation_states": {
+            "after-backup": "dispatching",
+            "included": "settled",
+            "partial-hold": "held",
+            "unknown": "pending_reconciliation"
+        },
+        "seats": [
+            {
+                "space_id": "47335b57-0e80-48d9-82d3-9ab8724627b8",
+                "id": "07bca41d-6cd1-4417-9ac1-26c2f139ce71",
+                "pool_id": "0909bac2-e91d-43c9-b1a1-fb46eef3e190",
+                "member_ref": "{\"type\": \"school\", \"namespace\": \"fixture\", \"external_id\": \"B\"}",
+                "acquired_at": "2026-11-30 23:45:00+00",
+                "released_at": "2026-11-30 23:45:00+00",
+                "acquire_key": "seat-B",
+                "release_key": "release-B"
+            },
+            {
+                "space_id": "47335b57-0e80-48d9-82d3-9ab8724627b8",
+                "id": "e7dbdc06-1471-4d7b-aff6-d2a9c260ae93",
+                "pool_id": "0909bac2-e91d-43c9-b1a1-fb46eef3e190",
+                "member_ref": "{\"type\": \"school\", \"namespace\": \"fixture\", \"external_id\": \"A\"}",
+                "acquired_at": "2026-11-30 23:45:00+00",
+                "released_at": null,
+                "acquire_key": "seat-A",
+                "release_key": null
+            }
+        ],
+        "available_by_date": {
+            "2026-11-30T23:47:00+00:00": "10",
+            "2026-12-01T00:00:00+00:00": "9007199254741093"
+        },
+        "active_grants": [
+            [
+                "51e678a9-65d9-4cea-bd1a-1643ee741117"
+            ],
+            [
+                "27cebc87-eb20-44db-9563-aeb454f8119a"
+            ]
+        ],
+        "last_full_allocation": {
+            "revision_id": "357ce37d-6937-458d-ac96-e1765d7dfef4",
+            "unit": "token",
+            "parts": [
+                {
+                    "slice_key": "6ed9457a-4dd2-4263-886a-601c43e157ce",
+                    "kind": "included",
+                    "quantity": "8"
+                }
+            ]
+        },
+        "handler_versions": {
+            "meter": "v1",
+            "feature_evaluator": "1"
+        },
+        "input_through": "12"
+    },
+    "primary_and_restored_after_replay": {
+        "projections": {
+            "trf_pool_balances": [
+                {
+                    "pool_id": "0909bac2-e91d-43c9-b1a1-fb46eef3e190",
+                    "granted": "2",
+                    "held": "0",
+                    "used": "1",
+                    "expired": "0"
+                },
+                {
+                    "pool_id": "98fdd203-ced1-4183-a87b-6c853146e6cd",
+                    "granted": "9007199254741193",
+                    "held": "62",
+                    "used": "28",
+                    "expired": "0"
+                }
+            ],
+            "trf_grants": [
+                {
+                    "id": "27cebc87-eb20-44db-9563-aeb454f8119a",
+                    "pool_id": "98fdd203-ced1-4183-a87b-6c853146e6cd",
+                    "initial_minor": "9007199254741093",
+                    "starts_at": "2026-12-01 00:00:00+00",
+                    "expires_at": "2027-01-01 00:00:00+00",
+                    "granted": "9007199254741093",
+                    "held": "0",
+                    "used": "0",
+                    "expired": "0"
+                },
+                {
+                    "id": "51e678a9-65d9-4cea-bd1a-1643ee741117",
+                    "pool_id": "98fdd203-ced1-4183-a87b-6c853146e6cd",
+                    "initial_minor": "100",
+                    "starts_at": "2026-11-01 00:00:00+00",
+                    "expires_at": "2026-12-01 00:00:00+00",
+                    "granted": "100",
+                    "held": "62",
+                    "used": "28",
+                    "expired": "0"
+                }
+            ],
+            "trf_binding_windows": [
+                {
+                    "id": "653e1968-aefa-46f6-8917-56cb47421647",
+                    "sublimit_key": "A",
+                    "starts_at": "2026-11-01 00:00:00+00",
+                    "limit_minor": "70",
+                    "held": "62",
+                    "used": "8"
+                },
+                {
+                    "id": "a6978662-096c-4a4f-83c1-17515ef8c7ad",
+                    "sublimit_key": "B",
+                    "starts_at": "2026-11-01 00:00:00+00",
+                    "limit_minor": "20",
+                    "held": "0",
+                    "used": "20"
+                }
+            ],
+            "trf_consent_windows": [
+                {
+                    "id": "4a9b1410-1dcd-4bb7-94d6-87ec5b75fa26",
+                    "payer_ref": "{\"external_id\":\"A\",\"namespace\":\"fixture\",\"type\":\"school\"}",
+                    "starts_at": "2026-11-01 00:00:00+00",
+                    "cap_minor": "1000",
+                    "held": "2",
+                    "used": "0"
+                },
+                {
+                    "id": "72ff7ac6-0dce-44fb-bff2-8c462e737b92",
+                    "payer_ref": "{\"external_id\":\"B\",\"namespace\":\"fixture\",\"type\":\"school\"}",
+                    "starts_at": "2026-11-01 00:00:00+00",
+                    "cap_minor": "1000",
+                    "held": "0",
+                    "used": "63"
+                }
+            ]
+        },
+        "projection_differences": [],
+        "movements": 36,
+        "movement_digest": "9b8c9a7fe2fc2582355436f1284825b36207d8f15129707cea56c9f7b37e9395",
+        "outbox_rows": 11,
+        "reservation_states": {
+            "after-backup": "settled",
+            "included": "settled",
+            "partial-hold": "held",
+            "unknown": "pending_reconciliation"
+        },
+        "seats": [
+            {
+                "space_id": "47335b57-0e80-48d9-82d3-9ab8724627b8",
+                "id": "07bca41d-6cd1-4417-9ac1-26c2f139ce71",
+                "pool_id": "0909bac2-e91d-43c9-b1a1-fb46eef3e190",
+                "member_ref": "{\"type\": \"school\", \"namespace\": \"fixture\", \"external_id\": \"B\"}",
+                "acquired_at": "2026-11-30 23:45:00+00",
+                "released_at": "2026-11-30 23:45:00+00",
+                "acquire_key": "seat-B",
+                "release_key": "release-B"
+            },
+            {
+                "space_id": "47335b57-0e80-48d9-82d3-9ab8724627b8",
+                "id": "e7dbdc06-1471-4d7b-aff6-d2a9c260ae93",
+                "pool_id": "0909bac2-e91d-43c9-b1a1-fb46eef3e190",
+                "member_ref": "{\"type\": \"school\", \"namespace\": \"fixture\", \"external_id\": \"A\"}",
+                "acquired_at": "2026-11-30 23:45:00+00",
+                "released_at": null,
+                "acquire_key": "seat-A",
+                "release_key": null
+            }
+        ],
+        "available_by_date": {
+            "2026-11-30T23:47:00+00:00": "10",
+            "2026-12-01T00:00:00+00:00": "9007199254741093"
+        },
+        "active_grants": [
+            [
+                "51e678a9-65d9-4cea-bd1a-1643ee741117"
+            ],
+            [
+                "27cebc87-eb20-44db-9563-aeb454f8119a"
+            ]
+        ],
+        "last_full_allocation": {
+            "revision_id": "357ce37d-6937-458d-ac96-e1765d7dfef4",
+            "unit": "token",
+            "parts": [
+                {
+                    "slice_key": "6ed9457a-4dd2-4263-886a-601c43e157ce",
+                    "kind": "included",
+                    "quantity": "8"
+                }
+            ]
+        },
+        "handler_versions": {
+            "meter": "v1",
+            "feature_evaluator": "1"
+        },
+        "input_through": "13"
+    },
+    "original_money_row": {
+        "window_id": "fa7f64aa-248c-4a07-bdee-dcb94e29f65c",
+        "out_seq": "11",
+        "line_key": "2f6499a7c50077a02c7040da1d0975e7fdb0252e5c227e442a4152d407fc2dbe",
+        "export_revision": "1",
+        "digest": "69f5c64a218271343594e84e426ffbdc78104711ff8f6ce3ea50ac3626d8f83a",
+        "payload": "{\"category\":{\"external_id\":\"overage\",\"namespace\":\"fixture\",\"type\":\"component\"},\"commercial_basis\":{\"external_id\":\"B\",\"namespace\":\"fixture\",\"type\":\"basis\"},\"commercial_mapping\":{\"agreementRef\":{\"external_id\":\"B\",\"namespace\":\"fixture\",\"type\":\"agreement\"},\"agreementRevision\":\"v1\",\"billingAccountRef\":{\"external_id\":\"B\",\"namespace\":\"fixture\",\"type\":\"account\"},\"componentRef\":{\"external_id\":\"overage\",\"namespace\":\"fixture\",\"type\":\"component\"},\"consentValid\":\"[\\\"2026-11-01 00:00:00+00\\\",)\",\"customerRef\":{\"external_id\":\"B\",\"namespace\":\"fixture\",\"type\":\"school\"},\"mappingRef\":{\"external_id\":\"B\",\"namespace\":\"fixture\",\"type\":\"mapping\"},\"periodEnd\":\"2026-12-01 00:00:00+00\",\"periodRef\":\"recovery\",\"periodStart\":\"2026-11-01 00:00:00+00\",\"priceRef\":{\"external_id\":\"token-v1\",\"namespace\":\"fixture\",\"type\":\"price\"},\"routeVersion\":\"v1\",\"subjectRef\":{\"external_id\":\"B\",\"namespace\":\"fixture\",\"type\":\"school\"}},\"evidence_ref\":{\"external_id\":\"e35-agreement\",\"namespace\":\"fixture\",\"type\":\"evidence\"},\"export_revision\":\"1\",\"fact_id\":\"2f6499a7c50077a02c7040da1d0975e7fdb0252e5c227e442a4152d407fc2dbe\",\"from\":\"2026-11-30T23:47:00.000000Z\",\"line_key\":\"2f6499a7c50077a02c7040da1d0975e7fdb0252e5c227e442a4152d407fc2dbe\",\"mapping_ref\":\"{\\\"external_id\\\":\\\"B\\\",\\\"namespace\\\":\\\"fixture\\\",\\\"type\\\":\\\"mapping\\\"}\",\"meter\":\"ce46684f-f35a-4fa8-93a1-ec954e3b3593\",\"operation\":\"after-backup\",\"out_seq\":\"11\",\"predecessor_digest\":null,\"quantity\":\"12\",\"schema\":\"tariffler.billable-line.v1\",\"source\":{\"external_id\":\"quota-worker\",\"namespace\":\"fixture\",\"type\":\"source\"},\"space\":\"47335b57-0e80-48d9-82d3-9ab8724627b8\",\"unit\":\"token\",\"until\":\"2026-11-30T23:47:01.000000Z\",\"usage_fact_id\":\"fact-after-backup\",\"usage_revision_id\":\"a305f23a-acd8-425e-81e8-354bfc139ce3\",\"window_id\":\"fa7f64aa-248c-4a07-bdee-dcb94e29f65c\"}",
+        "amount_minor": "84"
+    },
+    "remote_effects_before_and_after_replay": [
+        11,
+        11
+    ],
+    "delivery_replays": {
+        "writer_closed": 11,
+        "writer_open": 11
+    },
+    "remote_new_effects": 0,
+    "duplicate_money_rows": 0
+}

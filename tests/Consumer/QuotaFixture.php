@@ -72,8 +72,11 @@ final class QuotaFixture implements BillingRouteSupport
 
     private readonly string $feature;
 
-    public function __construct(public readonly Container $app, public readonly QuotaSandbox $sandbox, ?DateTimeImmutable $at = null)
-    {
+    /** @param array{space: string, meter: string, version: string, feature: string}|null $existing */
+    public function __construct(
+        public readonly Container $app, public readonly QuotaSandbox $sandbox, ?DateTimeImmutable $at = null,
+        ?array $existing = null,
+    ) {
         $this->clock = new FrozenClock($at ?? new DateTimeImmutable('2026-11-30T23:45:00Z'));
         $this->start = $this->clock->now()->modify('first day of this month')->setTime(0, 0);
         $sandbox->sync($this->clock);
@@ -84,6 +87,15 @@ final class QuotaFixture implements BillingRouteSupport
         $this->source = Fixture::ref('source', 'quota-worker');
         $this->evidence = Fixture::ref('evidence', 'e35-agreement');
         $this->calendar = new FundingCalendar(Fixture::ref('calendar', 'utc'), 'v1', 'UTC');
+
+        if ($existing !== null) {
+            $this->space = $existing['space'];
+            $this->feature = $existing['feature'];
+            $this->version = $existing['version'];
+            $this->meter = $existing['meter'];
+
+            return;
+        }
 
         $this->space = (string) Str::uuid();
         $this->db->table('trf_spaces')->insert(Fixture::space($this->space));
@@ -116,10 +128,25 @@ final class QuotaFixture implements BillingRouteSupport
         $stream = Fixture::ref('stream', 'schools');
         $this->head($authority, $stream);
         foreach (['A', 'B'] as $school) {
-            $query = $this->query($school);
-            $this->head($authority, $stream, $query->actor);
-            $this->authority->grant($query, $authority, $stream, $query->actor);
+            $this->allowSchool($school, recordHead: true);
         }
+    }
+
+    /** @return array{space: string, meter: string, version: string, feature: string} */
+    public function references(): array
+    {
+        return ['space' => $this->space, 'meter' => $this->meter, 'version' => $this->version, 'feature' => $this->feature];
+    }
+
+    public function allowSchool(string $school, bool $recordHead = false): void
+    {
+        $authority = Fixture::ref('authority', 'identity');
+        $stream = Fixture::ref('stream', 'schools');
+        $query = $this->query($school);
+        if ($recordHead) {
+            $this->head($authority, $stream, $query->actor);
+        }
+        $this->authority->grant($query, $authority, $stream, $query->actor);
     }
 
     public function query(string $school): AccessQuery
@@ -198,7 +225,7 @@ final class QuotaFixture implements BillingRouteSupport
     public function consent(Ref $basis, Ref $payer, string $cap, string $price = 'token-v1'): void
     {
         $priceRef = Fixture::ref('price', $price);
-        $this->routes[$basis->key()] = ['payer' => $payer, 'price' => $priceRef];
+        $this->allowRoute($basis, $payer, $price);
         $args = ['cap-'.$payer->externalId, $basis, $payer, $payer, Fixture::ref('agreement', $basis->externalId),
             'v1', Fixture::ref('component', 'overage'), $this->meter, 'token', $cap, $this->calendar,
             'postpaid', $this->evidence, hash('sha256', $this->evidence->key()), $this->start, null, $priceRef, 'v1'];
@@ -206,6 +233,11 @@ final class QuotaFixture implements BillingRouteSupport
         self::result($this->app->make(ConfigureFunding::class)->setConsent(
             $this->proof(ConfigureFunding::SET_CONSENT, $key, $key, ConfigureFunding::consentInput(...$args)), 0, ...$args,
         ));
+    }
+
+    public function allowRoute(Ref $basis, Ref $payer, string $price = 'token-v1'): void
+    {
+        $this->routes[$basis->key()] = ['payer' => $payer, 'price' => Fixture::ref('price', $price)];
     }
 
     public function qualify(Ref $basis, string $meter, string $unit, Ref $priceRef): ?BillingRouteProof

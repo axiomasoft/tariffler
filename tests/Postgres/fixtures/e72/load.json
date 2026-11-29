@@ -1,0 +1,599 @@
+{
+    "scenario": "E7.2 reference load",
+    "postgres": {
+        "version": "PostgreSQL 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit",
+        "version_num": "160015",
+        "max_connections": "100",
+        "shared_buffers": "128MB",
+        "fsync": "on",
+        "synchronous_commit": "on",
+        "deadlock_timeout": "1s",
+        "track_activities": "on"
+    },
+    "stand": {
+        "php": "8.4.28",
+        "architecture": "x86_64",
+        "os": "Linux",
+        "table_prefix": "e35_"
+    },
+    "workload": {
+        "schools": 8,
+        "workers": 8,
+        "seed": 7201,
+        "iterations_per_worker": 100,
+        "warmup_per_worker": 10,
+        "mix": {
+            "reserve": 50,
+            "settle": 30,
+            "correct": 20
+        },
+        "included_quantity_minor": "2",
+        "correction_quantity_minor": "1",
+        "oversized_reserve_minor": "1000000",
+        "sublimit_minor_per_school": "10000",
+        "consent_cap_minor_per_school": "1000",
+        "grant_capacity_minor_per_school": "9007199254740993",
+        "unit": "token",
+        "retry_max_attempts": 3,
+        "retry_backoff_ms": 5,
+        "isolation": "One source window and consent bucket per school in both topologies, same total grant capacity."
+    },
+    "measurement": {
+        "latency": "Nearest rank in milliseconds, including retries and backoff, for every measured request.",
+        "sample": "First measured request start through last measured request completion. Excludes preparation, warmup and teardown.",
+        "committed_throughput": "Succeeded, non-replayed commands per second. Committed rejections are counted separately.",
+        "lock_wait": "Sampled PostgreSQL pg_locks.waitstart of writer backends. Longest observed age per episode is a lower bound. Short waits can be missed.",
+        "poll_sleep_us": 1000,
+        "timeout_sqlstate": "55P03",
+        "deadlock_sqlstate": "40P01",
+        "canceled_sqlstate": "57014"
+    },
+    "profiles": [
+        {
+            "topology": "shared",
+            "pool_count": 1,
+            "lock_timeout_ms": 5,
+            "classified_requests": 800,
+            "outcomes": {
+                "succeeded": 314,
+                "rejected": 15,
+                "busy": 471,
+                "canceled": 0
+            },
+            "refusals": {
+                "consent_cap_exceeded": 15
+            },
+            "operations": [
+                {
+                    "operation": "reserve",
+                    "requests": 400,
+                    "succeeded": 143,
+                    "rejected": 15,
+                    "busy": 242,
+                    "canceled": 0
+                },
+                {
+                    "operation": "settle",
+                    "requests": 240,
+                    "succeeded": 111,
+                    "rejected": 0,
+                    "busy": 129,
+                    "canceled": 0
+                },
+                {
+                    "operation": "correct",
+                    "requests": 160,
+                    "succeeded": 60,
+                    "rejected": 0,
+                    "busy": 100,
+                    "canceled": 0
+                }
+            ],
+            "sql": {
+                "attempts": 2023,
+                "retries": 1223,
+                "timeouts": 1694,
+                "deadlocks": 0
+            },
+            "worker_os_pids": [
+                269736,
+                269737,
+                269738,
+                269739,
+                269740,
+                269741,
+                269742,
+                269743
+            ],
+            "writer_backend_pids": [
+                269758,
+                269750,
+                269745,
+                269760,
+                269751,
+                269759,
+                269761,
+                269762
+            ],
+            "sample_seconds": 10.614958,
+            "committed_throughput_per_second": 29.58,
+            "business_refusal_fraction": 0.01875,
+            "busy_fraction": 0.58875,
+            "technical_failure_fraction": 0.58875,
+            "latency_ms": {
+                "p50": 96.286,
+                "p95": 152.159,
+                "p99": 182.236
+            },
+            "lock_wait": {
+                "polls": 2664,
+                "all_writer_locks": {
+                    "observed_episodes": 2424,
+                    "total_lower_bound_ms": 7691.646,
+                    "lower_bound_ms": {
+                        "p50": 3.143,
+                        "p95": 5.291,
+                        "p99": 5.598
+                    }
+                },
+                "pool_balance_statements": {
+                    "observed_episodes": 2424,
+                    "total_lower_bound_ms": 7691.646,
+                    "lower_bound_ms": {
+                        "p50": 3.143,
+                        "p95": 5.291,
+                        "p99": 5.598
+                    }
+                }
+            },
+            "projection_row_counts": {
+                "trf_pool_balances": 1,
+                "trf_grants": 1,
+                "trf_binding_windows": 8,
+                "trf_consent_windows": 8
+            },
+            "unexplained_projection_differences": 0,
+            "negative_free": false,
+            "usage_revisions_reconciled": 387,
+            "pool_balance_lock_plan": {
+                "Node Type": "LockRows",
+                "Parallel Aware": false,
+                "Async Capable": false,
+                "Startup Cost": 0.15,
+                "Total Cost": 8.18,
+                "Plan Rows": 1,
+                "Plan Width": 206,
+                "Plans": [
+                    {
+                        "Node Type": "Index Scan",
+                        "Parent Relationship": "Outer",
+                        "Parallel Aware": false,
+                        "Async Capable": false,
+                        "Scan Direction": "Forward",
+                        "Index Name": "e35_trf_pool_balances_pkey",
+                        "Relation Name": "e35_trf_pool_balances",
+                        "Alias": "e35_trf_pool_balances",
+                        "Startup Cost": 0.15,
+                        "Total Cost": 8.17,
+                        "Plan Rows": 1,
+                        "Plan Width": 206,
+                        "Index Cond": "((space_id = '0d716b83-4910-4e31-8a29-4f6e7572aab0'::uuid) AND (pool_id = 'eab0ecff-cd32-4978-9b6e-e4487214974d'::uuid))"
+                    }
+                ]
+            },
+            "pilot_sla": null
+        },
+        {
+            "topology": "independent",
+            "pool_count": 8,
+            "lock_timeout_ms": 5,
+            "classified_requests": 800,
+            "outcomes": {
+                "succeeded": 757,
+                "rejected": 43,
+                "busy": 0,
+                "canceled": 0
+            },
+            "refusals": {
+                "consent_cap_exceeded": 43
+            },
+            "operations": [
+                {
+                    "operation": "reserve",
+                    "requests": 400,
+                    "succeeded": 357,
+                    "rejected": 43,
+                    "busy": 0,
+                    "canceled": 0
+                },
+                {
+                    "operation": "settle",
+                    "requests": 240,
+                    "succeeded": 240,
+                    "rejected": 0,
+                    "busy": 0,
+                    "canceled": 0
+                },
+                {
+                    "operation": "correct",
+                    "requests": 160,
+                    "succeeded": 160,
+                    "rejected": 0,
+                    "busy": 0,
+                    "canceled": 0
+                }
+            ],
+            "sql": {
+                "attempts": 800,
+                "retries": 0,
+                "timeouts": 0,
+                "deadlocks": 0
+            },
+            "worker_os_pids": [
+                271481,
+                271482,
+                271483,
+                271484,
+                271485,
+                271486,
+                271487,
+                271488
+            ],
+            "writer_backend_pids": [
+                271496,
+                271498,
+                271500,
+                271495,
+                271504,
+                271502,
+                271490,
+                271503
+            ],
+            "sample_seconds": 6.884797,
+            "committed_throughput_per_second": 109.95,
+            "business_refusal_fraction": 0.05375,
+            "busy_fraction": 0,
+            "technical_failure_fraction": 0,
+            "latency_ms": {
+                "p50": 55.468,
+                "p95": 105.235,
+                "p99": 109.885
+            },
+            "lock_wait": {
+                "polls": 1696,
+                "all_writer_locks": {
+                    "observed_episodes": 0,
+                    "total_lower_bound_ms": 0,
+                    "lower_bound_ms": {
+                        "p50": null,
+                        "p95": null,
+                        "p99": null
+                    }
+                },
+                "pool_balance_statements": {
+                    "observed_episodes": 0,
+                    "total_lower_bound_ms": 0,
+                    "lower_bound_ms": {
+                        "p50": null,
+                        "p95": null,
+                        "p99": null
+                    }
+                }
+            },
+            "projection_row_counts": {
+                "trf_pool_balances": 8,
+                "trf_grants": 8,
+                "trf_binding_windows": 8,
+                "trf_consent_windows": 8
+            },
+            "unexplained_projection_differences": 0,
+            "negative_free": false,
+            "usage_revisions_reconciled": 616,
+            "pool_balance_lock_plan": {
+                "Node Type": "LockRows",
+                "Parallel Aware": false,
+                "Async Capable": false,
+                "Startup Cost": 0.14,
+                "Total Cost": 8.16,
+                "Plan Rows": 1,
+                "Plan Width": 92,
+                "Plans": [
+                    {
+                        "Node Type": "Index Scan",
+                        "Parent Relationship": "Outer",
+                        "Parallel Aware": false,
+                        "Async Capable": false,
+                        "Scan Direction": "Forward",
+                        "Index Name": "e35_trf_pool_balances_pkey",
+                        "Relation Name": "e35_trf_pool_balances",
+                        "Alias": "e35_trf_pool_balances",
+                        "Startup Cost": 0.14,
+                        "Total Cost": 8.15,
+                        "Plan Rows": 1,
+                        "Plan Width": 92,
+                        "Index Cond": "((space_id = '699e19ad-7fee-438e-b092-ada2ee0f908b'::uuid) AND (pool_id = '61e5b460-1728-4dbc-87fd-f18281a756f7'::uuid))"
+                    }
+                ]
+            },
+            "pilot_sla": null
+        },
+        {
+            "topology": "shared",
+            "pool_count": 1,
+            "lock_timeout_ms": 50,
+            "classified_requests": 800,
+            "outcomes": {
+                "succeeded": 756,
+                "rejected": 43,
+                "busy": 1,
+                "canceled": 0
+            },
+            "refusals": {
+                "consent_cap_exceeded": 43
+            },
+            "operations": [
+                {
+                    "operation": "reserve",
+                    "requests": 400,
+                    "succeeded": 356,
+                    "rejected": 43,
+                    "busy": 1,
+                    "canceled": 0
+                },
+                {
+                    "operation": "settle",
+                    "requests": 240,
+                    "succeeded": 240,
+                    "rejected": 0,
+                    "busy": 0,
+                    "canceled": 0
+                },
+                {
+                    "operation": "correct",
+                    "requests": 160,
+                    "succeeded": 160,
+                    "rejected": 0,
+                    "busy": 0,
+                    "canceled": 0
+                }
+            ],
+            "sql": {
+                "attempts": 898,
+                "retries": 98,
+                "timeouts": 99,
+                "deadlocks": 0
+            },
+            "worker_os_pids": [
+                272409,
+                272410,
+                272411,
+                272412,
+                272413,
+                272414,
+                272415,
+                272416
+            ],
+            "writer_backend_pids": [
+                272424,
+                272425,
+                272429,
+                272430,
+                272431,
+                272427,
+                272432,
+                272426
+            ],
+            "sample_seconds": 25.127315,
+            "committed_throughput_per_second": 30.09,
+            "business_refusal_fraction": 0.05375,
+            "busy_fraction": 0.00125,
+            "technical_failure_fraction": 0.00125,
+            "latency_ms": {
+                "p50": 220.526,
+                "p95": 489.861,
+                "p99": 601.096
+            },
+            "lock_wait": {
+                "polls": 6042,
+                "all_writer_locks": {
+                    "observed_episodes": 4834,
+                    "total_lower_bound_ms": 132499.537,
+                    "lower_bound_ms": {
+                        "p50": 26.312,
+                        "p95": 42.611,
+                        "p99": 48.738
+                    }
+                },
+                "pool_balance_statements": {
+                    "observed_episodes": 4834,
+                    "total_lower_bound_ms": 132499.537,
+                    "lower_bound_ms": {
+                        "p50": 26.312,
+                        "p95": 42.611,
+                        "p99": 48.738
+                    }
+                }
+            },
+            "projection_row_counts": {
+                "trf_pool_balances": 1,
+                "trf_grants": 1,
+                "trf_binding_windows": 8,
+                "trf_consent_windows": 8
+            },
+            "unexplained_projection_differences": 0,
+            "negative_free": false,
+            "usage_revisions_reconciled": 616,
+            "pool_balance_lock_plan": {
+                "Node Type": "LockRows",
+                "Parallel Aware": false,
+                "Async Capable": false,
+                "Startup Cost": 0.14,
+                "Total Cost": 8.16,
+                "Plan Rows": 1,
+                "Plan Width": 92,
+                "Plans": [
+                    {
+                        "Node Type": "Index Scan",
+                        "Parent Relationship": "Outer",
+                        "Parallel Aware": false,
+                        "Async Capable": false,
+                        "Scan Direction": "Forward",
+                        "Index Name": "e35_trf_pool_balances_pkey",
+                        "Relation Name": "e35_trf_pool_balances",
+                        "Alias": "e35_trf_pool_balances",
+                        "Startup Cost": 0.14,
+                        "Total Cost": 8.15,
+                        "Plan Rows": 1,
+                        "Plan Width": 92,
+                        "Index Cond": "((space_id = '6c2d8434-53e4-4887-8ba8-286a05ec86f8'::uuid) AND (pool_id = 'bc80a31f-ed69-4418-a881-5ca49789d4f8'::uuid))"
+                    }
+                ]
+            },
+            "pilot_sla": null
+        },
+        {
+            "topology": "independent",
+            "pool_count": 8,
+            "lock_timeout_ms": 50,
+            "classified_requests": 800,
+            "outcomes": {
+                "succeeded": 757,
+                "rejected": 43,
+                "busy": 0,
+                "canceled": 0
+            },
+            "refusals": {
+                "consent_cap_exceeded": 43
+            },
+            "operations": [
+                {
+                    "operation": "reserve",
+                    "requests": 400,
+                    "succeeded": 357,
+                    "rejected": 43,
+                    "busy": 0,
+                    "canceled": 0
+                },
+                {
+                    "operation": "settle",
+                    "requests": 240,
+                    "succeeded": 240,
+                    "rejected": 0,
+                    "busy": 0,
+                    "canceled": 0
+                },
+                {
+                    "operation": "correct",
+                    "requests": 160,
+                    "succeeded": 160,
+                    "rejected": 0,
+                    "busy": 0,
+                    "canceled": 0
+                }
+            ],
+            "sql": {
+                "attempts": 800,
+                "retries": 0,
+                "timeouts": 0,
+                "deadlocks": 0
+            },
+            "worker_os_pids": [
+                274699,
+                274700,
+                274701,
+                274702,
+                274703,
+                274704,
+                274705,
+                274706
+            ],
+            "writer_backend_pids": [
+                274716,
+                274713,
+                274714,
+                274718,
+                274719,
+                274721,
+                274722,
+                274715
+            ],
+            "sample_seconds": 7.111389,
+            "committed_throughput_per_second": 106.45,
+            "business_refusal_fraction": 0.05375,
+            "busy_fraction": 0,
+            "technical_failure_fraction": 0,
+            "latency_ms": {
+                "p50": 56.151,
+                "p95": 105.747,
+                "p99": 110.113
+            },
+            "lock_wait": {
+                "polls": 1734,
+                "all_writer_locks": {
+                    "observed_episodes": 0,
+                    "total_lower_bound_ms": 0,
+                    "lower_bound_ms": {
+                        "p50": null,
+                        "p95": null,
+                        "p99": null
+                    }
+                },
+                "pool_balance_statements": {
+                    "observed_episodes": 0,
+                    "total_lower_bound_ms": 0,
+                    "lower_bound_ms": {
+                        "p50": null,
+                        "p95": null,
+                        "p99": null
+                    }
+                }
+            },
+            "projection_row_counts": {
+                "trf_pool_balances": 8,
+                "trf_grants": 8,
+                "trf_binding_windows": 8,
+                "trf_consent_windows": 8
+            },
+            "unexplained_projection_differences": 0,
+            "negative_free": false,
+            "usage_revisions_reconciled": 616,
+            "pool_balance_lock_plan": {
+                "Node Type": "LockRows",
+                "Parallel Aware": false,
+                "Async Capable": false,
+                "Startup Cost": 0.14,
+                "Total Cost": 8.16,
+                "Plan Rows": 1,
+                "Plan Width": 92,
+                "Plans": [
+                    {
+                        "Node Type": "Index Scan",
+                        "Parent Relationship": "Outer",
+                        "Parallel Aware": false,
+                        "Async Capable": false,
+                        "Scan Direction": "Forward",
+                        "Index Name": "e35_trf_pool_balances_pkey",
+                        "Relation Name": "e35_trf_pool_balances",
+                        "Alias": "e35_trf_pool_balances",
+                        "Startup Cost": 0.14,
+                        "Total Cost": 8.15,
+                        "Plan Rows": 1,
+                        "Plan Width": 92,
+                        "Index Cond": "((space_id = '5e5c5179-c291-4971-bee3-137c6b19cc62'::uuid) AND (pool_id = '5b39ec92-8fdc-47d7-8527-03c222474c9c'::uuid))"
+                    }
+                ]
+            },
+            "pilot_sla": null
+        }
+    ],
+    "pilot_decision": {
+        "sla": null,
+        "assessment": "pilot_sla_required",
+        "passing_lock_timeouts_ms": null,
+        "criteria": [
+            "Keep the shared pool if a measured lock_timeout meets the pilot SLA under the pilot workload.",
+            "Measure dedicated tranches if only independent pools meet the SLA and shared pool locks explain the difference.",
+            "If both miss, inspect the observed lock targets and query plans. Evaluate partitioning separately when relation or index contention is evidenced."
+        ]
+    }
+}
