@@ -171,8 +171,12 @@ final readonly class StorageGauge
             throw new CatalogRejection('gauge_correction_conflict');
         }
         $origins = array_values(array_unique(array_map(static fn (GaugeSample $sample): string => $sample->position->windowId, $samples)));
-        $affected = $this->affectedWindows($db, $space, $series, $samples);
-        $windows = $this->streams->lockWindows($db, $space, array_values(array_unique([...$origins, ...$affected])));
+        $candidates = $this->candidateWindows($db, $space, $series, $writes);
+        $windows = $this->streams->lockWindows($db, $space, array_values(array_unique([...$origins, ...$candidates])));
+        $previousDigests = [];
+        foreach ($candidates as $id) {
+            $previousDigests[$id] = self::timelineDigest($this->timeline($db, $space, $series, $windows[$id]));
+        }
         foreach ($writes as [$sample, $row]) {
             $window = $windows[$sample->position->windowId];
             if ($sample->eventAt >= new DateTimeImmutable($window->ends_at)) {
@@ -181,7 +185,13 @@ final readonly class StorageGauge
             $db->table('trf_gauge_samples')->insert($row);
             $this->streams->recordInput($db, $space, $window, $source, $sample->position, 'gauge', sample: $row['id']);
         }
-        foreach ($affected as $id) {
+        $affected = $origins;
+        foreach ($candidates as $id) {
+            $digest = self::timelineDigest($this->timeline($db, $space, $series, $windows[$id]));
+            if ($digest === $previousDigests[$id]) {
+                continue;
+            }
+            $affected[] = $id;
             $binding = $this->binding($db, $space, $id, $series) ?? throw new LogicException('A locked gauge window lost its series.');
             /** @var list<string> $pending */
             $pending = json_decode($binding->pending_input_windows, flags: JSON_THROW_ON_ERROR);
@@ -189,30 +199,31 @@ final readonly class StorageGauge
             sort($pending, SORT_STRING);
             $this->links($db, $space, $id, $series)->update([
                 'dirty' => true, 'pending_input_windows' => CanonicalJson::encode($pending),
-                'revision_digest' => self::timelineDigest($this->timeline($db, $space, $series, $windows[$id])),
+                'revision_digest' => $digest,
             ]);
             $this->streams->refreshWindowSeries($db, $space, $id);
         }
-        $this->usage->reopenWindows($db, $space, array_values($windows));
+        $this->usage->reopenWindows($db, $space, array_values(array_intersect_key($windows, array_flip($affected))));
 
         return true;
     }
 
     /**
-     * @param  non-empty-list<GaugeSample>  $samples
+     * @param  non-empty-list<array{GaugeSample, array{observation_seq: numeric-string}}>  $writes
      * @return list<string>
      */
-    private function affectedWindows(PostgresConnection $db, string $space, string $series, array $samples): array
+    private function candidateWindows(PostgresConnection $db, string $space, string $series, array $writes): array
     {
         $bound = $this->streams->table($db, 'trf_window_series', $space)->where('series_ref', $series)->select('window_id');
-        $changedKeys = array_map(static fn (GaugeSample $sample): string => $sample->sampleKey, $samples);
+        $changedKeys = array_map(static fn (array $write): string => $write[0]->sampleKey, $writes);
         $ids = [];
-        foreach ($samples as $sample) {
+        foreach ($writes as [$sample, $row]) {
             $at = CatalogStore::timestamp($sample->eventAt);
             /** @var string|null $next */
             $next = $this->heads($db, $space, $series)->where('state', GaugeSampleState::Active->value)->whereNotIn('sample_key', $changedKeys)
-                ->where('event_at', '>', $at)->orderBy('event_at')->value('event_at');
-            foreach ($samples as $other) {
+                ->whereRowValues(['event_at', 'observation_seq', 'input_partition'], '>', [$at, $row['observation_seq'], $sample->position->partition])
+                ->orderBy('event_at')->value('event_at');
+            foreach ($writes as [$other]) {
                 if ($other->state === GaugeSampleState::Active && $other->eventAt > $sample->eventAt
                     && ($next === null || $other->eventAt < new DateTimeImmutable($next))) {
                     $next = CatalogStore::timestamp($other->eventAt);
@@ -220,7 +231,8 @@ final readonly class StorageGauge
             }
             $windows = $this->streams->table($db, 'trf_stream_windows', $space)->whereIn('id', $bound)->where('ends_at', '>', $at);
             if ($next !== null) {
-                $windows->where('starts_at', '<', $next);
+                // A shadowed observation can still appear in the timeline of the window containing it.
+                $windows->where('starts_at', new DateTimeImmutable($next) == $sample->eventAt ? '<=' : '<', $next);
             }
             /** @var list<string> $overlapping */
             $overlapping = $windows->pluck('id')->all();
@@ -244,7 +256,17 @@ final readonly class StorageGauge
         /** @var list<string> $observed */
         $observed = $this->streams->table($db, 'trf_window_sources', $space)
             ->whereIn('input_partition', array_unique(array_column($timeline, 'input_partition')))->pluck('window_id')->all();
-        $windows = $this->streams->lockWindows($db, $space, array_values(array_unique([$bounds->id, ...$pending, ...$observed])));
+        // A missing input between the opening sample and this window can change the carried level.
+        $seriesWindows = $this->streams->table($db, 'trf_window_series', $space)->where('series_ref', $key)->select('window_id');
+        $carry = $this->streams->table($db, 'trf_stream_windows', $space)->whereIn('id', $seriesWindows)->where('starts_at', '<', $bounds->ends_at);
+        $opening = $timeline[0] ?? null;
+        if ($opening !== null && $opening->state === GaugeSampleState::Active->value
+            && new DateTimeImmutable($opening->event_at) <= new DateTimeImmutable($bounds->starts_at)) {
+            $carry->where('ends_at', '>', $opening->event_at);
+        }
+        /** @var list<string> $carryWindows */
+        $carryWindows = $carry->pluck('id')->all();
+        $windows = $this->streams->lockWindows($db, $space, array_values(array_unique([$bounds->id, ...$pending, ...$observed, ...$carryWindows])));
         foreach ($windows as $window) {
             $generation = $window->sealed_out_through === null ? 1 : $window->generation + (int) ($window->status !== 'sealed');
             $confirmed = $this->streams->confirmedInputs($db, $space, $window, $generation);
@@ -288,7 +310,8 @@ final readonly class StorageGauge
             return $this->settle->recordLocked($db, $space, $query, $basis, $fact, $epoch, $capability, $window, Ref::fromKey($binding->basis_ref));
         }
         $snapshot = $this->usage->snapshotById($db, $space, $head->snapshot_id);
-        if (! UsageStore::sameSubject($query, $snapshot) || $snapshot->original_basis_ref !== $binding->basis_ref) {
+        if (! UsageStore::sameSubject($query, $snapshot) || $snapshot->original_basis_ref !== $binding->basis_ref
+            || ! $this->revisions->isGaugeRevision($db, $space, $source, $head)) {
             return UsageStore::reject('fact_unavailable');
         }
         /** @var string $previous */
@@ -343,7 +366,9 @@ final readonly class StorageGauge
                 if ($opening !== null) {
                     // Confirm retractions that could have supplied the opening level if still active.
                     $inside->orWhere(static fn (Builder $retracted) => $retracted
-                        ->where('state', GaugeSampleState::Retracted->value)->where('event_at', '>=', $opening->event_at));
+                        ->where('state', GaugeSampleState::Retracted->value)
+                        ->whereRowValues(['event_at', 'observation_seq', 'input_partition'], '>',
+                            [$opening->event_at, $opening->observation_seq, $opening->input_partition]));
                 }
             })
             ->orderBy('event_at')->orderBy('observation_seq')->orderBy('input_partition')->get()->all();

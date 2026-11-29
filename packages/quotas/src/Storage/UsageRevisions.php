@@ -12,11 +12,14 @@ use stdClass;
 use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\CommandEffect;
 use Tariffler\Core\Data\Ref;
+use Tariffler\Core\Enums\CommandResultCode;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Core\Storage\CommandJournal;
+use Tariffler\Core\Storage\RefKey;
 use Tariffler\Quotas\Data\UsageFact;
 use Tariffler\Quotas\Enums\AllocationKind;
 use Tariffler\Quotas\Funding\MinorUnits;
+use Tariffler\Quotas\Meters\StorageGauge;
 use Tariffler\Quotas\Usage\AllocateUsage;
 
 /**
@@ -55,6 +58,18 @@ final readonly class UsageRevisions
 
         /** @var Revision|null */
         return $chain->orderByDesc('revision')->first();
+    }
+
+    /** @param Revision $revision */
+    public function isGaugeRevision(PostgresConnection $db, string $space, Ref $source, stdClass $revision): bool
+    {
+        // The command receipt is committed with the derived revision and identifies its producer.
+        return str_starts_with($revision->fact_id, UsageFact::GAUGE_PREFIX)
+            && RefKey::where($this->store->table($db, 'trf_commands', $space), 'source_key', $source, legacy: false)
+                ->where([
+                    'command_kind' => StorageGauge::AGGREGATE, 'result_code' => CommandResultCode::Succeeded->value,
+                    'result_ref' => $revision->id,
+                ])->exists();
     }
 
     /** @return Revision|null */

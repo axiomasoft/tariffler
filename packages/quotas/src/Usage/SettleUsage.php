@@ -99,7 +99,14 @@ final readonly class SettleUsage
         $digest = UsageRevisions::digest($fact, $snapshot);
         $previous = $this->revisions->revision($db, $space, $fact->source, $fact->factId, 1);
         if ($previous !== null) {
+            if ($this->revisions->isGaugeRevision($db, $space, $fact->source, $previous)) {
+                return UsageStore::reject('conflict');
+            }
+
             return UsageRevisions::replay($previous, $digest);
+        }
+        if (self::isReservedGaugeId($fact->factId)) {
+            return UsageStore::reject('conflict');
         }
         if (! in_array($row->state, [ReservationState::Dispatching->value, ReservationState::PendingReconciliation->value], true)) {
             return UsageStore::reject('stale');
@@ -135,7 +142,7 @@ final readonly class SettleUsage
         $space = $identity->space->externalId;
         $direct = $this->store->outsideTransaction();
         $capability = null;
-        if ($basis->allowsPostpaidWithoutReservation && ! $basis->requiresHardLimit && $fact->final
+        if ($basis->allowsPostpaidWithoutReservation && ! $basis->requiresHardLimit && $fact->final && ! self::isReservedGaugeId($fact->factId)
             && $this->revisions->revision($direct, $space, $fact->source, $fact->factId, 1) === null) {
             $capability = $this->qualifyRecord($direct, $space, $basis, $fact);
         }
@@ -158,11 +165,15 @@ final readonly class SettleUsage
         $previous = $this->revisions->revision($db, $space, $fact->source, $fact->factId, 1);
         if ($previous !== null) {
             $snapshot = $this->store->snapshotById($db, $space, $previous->snapshot_id);
-            if (! UsageStore::sameSubject($query, $snapshot) || $previous->reservation_id !== null || ! UsageRevisions::matchesSnapshot($fact, $snapshot)) {
+            if (! UsageStore::sameSubject($query, $snapshot) || $previous->reservation_id !== null || ! UsageRevisions::matchesSnapshot($fact, $snapshot)
+                || $this->revisions->isGaugeRevision($db, $space, $fact->source, $previous)) {
                 return UsageStore::reject('conflict');
             }
 
             return UsageRevisions::replay($previous, UsageRevisions::digest($fact, $snapshot, approval: (array) $basis));
+        }
+        if ($gaugeWindow === null && self::isReservedGaugeId($fact->factId)) {
+            return UsageStore::reject('conflict');
         }
         if (! $basis->allowsPostpaidWithoutReservation || $basis->requiresHardLimit) {
             return UsageStore::reject('reservation_required');
@@ -251,8 +262,14 @@ final readonly class SettleUsage
 
     private static function validateFact(CommandIdentity $identity, UsageFact $fact): void
     {
-        if ($fact->revision !== 1 || $fact->source->key() !== $identity->source->key() || str_starts_with($fact->factId, UsageFact::GAUGE_PREFIX)) {
+        if ($fact->revision !== 1 || $fact->source->key() !== $identity->source->key()) {
             throw new InvalidArgumentException('Initial usage requires revision one from the command source.');
         }
+    }
+
+    private static function isReservedGaugeId(string $factId): bool
+    {
+        return str_starts_with($factId, UsageFact::GAUGE_PREFIX)
+            && preg_match('/^[0-9a-f]{64}$/D', substr($factId, strlen(UsageFact::GAUGE_PREFIX))) === 1;
     }
 }

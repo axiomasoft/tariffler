@@ -18,6 +18,7 @@ use Tariffler\Quotas\Data\BillingRouteProof;
 use Tariffler\Quotas\Data\GaugeSample;
 use Tariffler\Quotas\Data\GaugeSeries;
 use Tariffler\Quotas\Data\PreapprovedBasis;
+use Tariffler\Quotas\Data\UsageFact;
 use Tariffler\Quotas\Data\WindowManifest;
 use Tariffler\Quotas\Delivery\DeliveryDigest;
 use Tariffler\Quotas\Delivery\RecordSourceInput;
@@ -32,6 +33,7 @@ use Tariffler\Quotas\Meters\StorageGauge;
 use Tariffler\Quotas\Storage\VerifyProjections;
 use Tariffler\Quotas\Tests\Concurrency\ReservationHarness as Fixture;
 use Tariffler\Quotas\Tests\Delivery\FixtureAcknowledgements;
+use Tariffler\Quotas\Usage\SettleUsage;
 
 require_once __DIR__.'/Barrier.php';
 
@@ -159,6 +161,82 @@ trait MeterCases
         self::assertSame($maximum, $result->command->resultBody['peak']);
         self::assertSame($lower, $result->command->resultBody['latest']);
         self::assertSame($lower, $result->billable);
+    }
+
+    public function test_meters_gauge_requires_complete_inputs_between_the_opening_sample_and_the_target_window(): void
+    {
+        $this->prepareGauge([10, 10, 10]);
+        $opening = $this->sample(0, 'opening', '1', 0, '10');
+        $missing = $this->sample(1, 'missing', '1', 15, '30');
+        $this->recordSample($opening);
+        $this->attestGauge(0, 1, $opening);
+        $this->attestGauge(1, 1, $missing);
+        $this->attestGauge(2, 1);
+
+        self::assertSame('source_input_gap', $this->aggregateGauge(2, 'carry-gap')->reason);
+        self::assertSame('window_dirty', $this->app->make(SealWindow::class)->seal(Fixture::SPACE, self::GAUGE_THIRD)->reason);
+        self::assertSame(0, $this->db->table('trf_usage_revisions')->count());
+
+        $this->recordSample($missing);
+        self::assertSame('30', $this->aggregateGauge(2, 'carry-gap')->billable);
+        self::assertSame(1, $this->sealGauge(2)->generation);
+    }
+
+    public function test_meters_gauge_preserves_a_sealed_window_when_a_same_time_sample_still_wins(): void
+    {
+        $this->prepareGauge([10, 10]);
+        $earlier = $this->sample(0, 'earlier', '1', 0, '10');
+        $winner = $this->sample(0, 'winner', '2', 0, '30');
+        $this->recordSample($earlier);
+        $this->recordSample($winner);
+        $this->attestGauge(0, 1, $earlier, $winner);
+        $this->attestGauge(1, 1);
+        self::assertSame('30', $this->aggregateGauge(0, 'first-A')->billable);
+        self::assertSame('30', $this->aggregateGauge(1, 'first-B')->billable);
+        $first = $this->sealGauge(0);
+        $second = $this->sealGauge(1);
+
+        $revision = $this->sample(0, 'earlier', '3', 0, '15', $earlier);
+        $this->recordSample($revision);
+        $window = $this->db->table('trf_stream_windows')->where('id', self::GAUGE_SECOND)->sole();
+        self::assertSame('sealed', $window->status);
+        self::assertFalse($window->dirty);
+        self::assertSame($second->digest, $this->sealGauge(1)->digest);
+
+        $this->attestGauge(0, 2, $earlier, $winner, $revision);
+        self::assertSame($first->digest, $this->sealGauge(0)->priorDigest);
+        self::assertSame(2, $this->db->table('trf_usage_revisions')->count());
+    }
+
+    public function test_meters_gauge_revisions_can_only_be_written_by_aggregation(): void
+    {
+        $this->prepareGauge([10]);
+        $sample = $this->sample(0, 'opening', '1', 0, '10');
+        $this->recordSample($sample);
+        $this->attestGauge(0, 1, $sample);
+        $original = $this->aggregateGauge(0, 'first');
+        self::assertSame('10', $original->billable);
+
+        $query = Fixture::query('A');
+        $args = [
+            Fixture::ref('source', 'worker'), $original->factId, null,
+            $this->db->table('trf_window_series')->value('meter_id'), 'byte', '10',
+            $this->gaugeStart, $this->gaugeStart->modify('+10 seconds'), $sample->series,
+            ['byte_seconds' => '100.000000', 'time_weighted_avg' => '10', 'peak' => '10', 'latest' => '10'],
+        ];
+        $fact = new UsageFact(...$args);
+        $identity = $this->fixture->identity($query, SettleUsage::RECORD, 'direct-record', SettleUsage::recordInput($query, $this->gaugeApproval, $fact));
+        $service = $this->app->make(SettleUsage::class);
+        self::assertSame('conflict', $service->record($identity, $query, $this->gaugeApproval, $fact)->reason);
+
+        $replacement = new UsageFact(...$args, revision: 2, predecessorDigest: $original->digest, snapshotId: $original->snapshotId);
+        self::assertSame('conflict', $this->revisionCorrect('A', $replacement, 'direct-correct')->reason);
+
+        $args[1] = UsageFact::GAUGE_PREFIX.str_repeat('a', 64);
+        $unclaimed = new UsageFact(...$args);
+        $identity = $this->fixture->identity($query, SettleUsage::RECORD, 'direct-create', SettleUsage::recordInput($query, $this->gaugeApproval, $unclaimed));
+        self::assertSame('conflict', $service->record($identity, $query, $this->gaugeApproval, $unclaimed)->reason);
+        self::assertSame(1, $this->db->table('trf_usage_revisions')->count());
     }
 
     public function test_meters_gauge_revises_only_affected_facts_and_reseals_with_original_attribution(): void

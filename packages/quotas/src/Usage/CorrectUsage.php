@@ -44,8 +44,7 @@ final readonly class CorrectUsage
 
     public function correct(CommandIdentity $identity, AccessQuery $query, UsageFact $replacement, Ref $reason): AllocationResult
     {
-        if ($replacement->revision < 2 || $replacement->source->key() !== $identity->source->key()
-            || str_starts_with($replacement->factId, UsageFact::GAUGE_PREFIX)) {
+        if ($replacement->revision < 2 || $replacement->source->key() !== $identity->source->key()) {
             throw new InvalidArgumentException('A correction requires a later revision from the original command source.');
         }
         $proof = $this->store->authorizeRevision($this->verifier, $identity, $query, self::ACTION, self::input($query, $replacement, $reason));
@@ -77,6 +76,9 @@ final readonly class CorrectUsage
         $snapshot = $this->store->snapshotById($db, $space, $head->snapshot_id);
         if (! UsageStore::sameSubject($query, $snapshot)) {
             return UsageStore::reject('fact_unavailable');
+        }
+        if ($gaugeWindow === null && $this->revisions->isGaugeRevision($db, $space, $fact->source, $head)) {
+            return UsageStore::reject('conflict');
         }
         if (! UsageRevisions::matchesSnapshot($fact, $snapshot) || $fact->workRef !== $head->work_ref || $fact->attempt !== $head->attempt_ref) {
             return UsageStore::reject('conflict');

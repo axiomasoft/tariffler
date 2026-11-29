@@ -181,11 +181,13 @@ trait UsageRevisionCases
         self::assertSame('conflict', $this->revisionCorrect('A', $badDigest, 'different-replacement')->reason);
     }
 
-    public function test_usage_records_explicit_postpaid_and_rejects_hard_limit_bypass(): void
+    #[TestWith(['postpaid'])]
+    #[TestWith(['storage-gauge/import-17'])]
+    public function test_usage_records_explicit_postpaid_and_rejects_hard_limit_bypass(string $factId): void
     {
         $this->seedFunding('300', '1000');
         $at = CommandJournal::now($this->db);
-        $fact = $this->revisionFact($at, 'postpaid', '350');
+        $fact = $this->revisionFact($at, $factId, '350');
         $consent = $this->db->table('trf_consents')->sole()->id;
         $query = Fixture::query('A');
         $service = $this->app->make(SettleUsage::class);
@@ -201,8 +203,9 @@ trait UsageRevisionCases
         $result = $record($basis, 'record');
         $this->assertSplit(['0', '300', '50'], $result);
         self::assertSame('M1', $result->payer?->externalId);
+        self::assertSame($result->revisionId, $record($basis, 'record')->revisionId);
         self::assertTrue($record($basis, 'record-replayed')->replayed);
-        $replacement = $this->revisionFact($at, 'postpaid', '100', revision: 2, predecessor: $result->digest);
+        $replacement = $this->revisionFact($at, $factId, '100', revision: 2, predecessor: $result->digest);
         $this->assertSplit(['0', '100', '0'], $this->revisionCorrect('A', $replacement, 'correct-record'));
         self::assertSame(0, $this->db->table('trf_reservations')->count());
         self::assertSame('0', $this->db->table('trf_pool_balances')->sole()->used);
