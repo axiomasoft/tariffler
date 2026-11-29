@@ -78,11 +78,12 @@ final class QuotaFixture implements BillingRouteSupport
 
     private readonly string $feature;
 
+    /** @param string|array{space: string, meter: string, version: string, feature: string}|null $existing */
     public function __construct(
         public readonly Container $app,
         public readonly QuotaSandbox $sandbox,
         ?DateTimeImmutable $at = null,
-        ?string $existingSpace = null,
+        string|array|null $existing = null,
     ) {
         $this->clock = new ConsumerClock($at ?? new DateTimeImmutable('2026-11-30T23:45:00Z'));
         $this->start = $this->clock->now()->modify('first day of this month')->setTime(0, 0);
@@ -95,8 +96,8 @@ final class QuotaFixture implements BillingRouteSupport
         $this->evidence = Fixture::ref('evidence', 'e35-agreement');
         $this->calendar = new FundingCalendar(Fixture::ref('calendar', 'utc'), 'v1', 'UTC');
 
-        $this->space = $existingSpace ?? (string) Str::uuid();
-        if ($existingSpace !== null) {
+        if (is_string($existing)) {
+            $this->space = $existing;
             $this->feature = $this->db->table('trf_features')->where('space_id', $this->space)->where('feature_key', 'tokens')->sole()->id;
             $this->version = $this->db->table('trf_plan_versions')->where('space_id', $this->space)->sole()->id;
             $this->meter = $this->db->table('trf_meters')->where('space_id', $this->space)->where('meter_key', 'token')->sole()->id;
@@ -104,6 +105,17 @@ final class QuotaFixture implements BillingRouteSupport
 
             return;
         }
+
+        if (is_array($existing)) {
+            $this->space = $existing['space'];
+            $this->feature = $existing['feature'];
+            $this->version = $existing['version'];
+            $this->meter = $existing['meter'];
+
+            return;
+        }
+
+        $this->space = (string) Str::uuid();
         $this->db->table('trf_spaces')->insert(Fixture::space($this->space));
         $plan = (string) Str::uuid();
         $this->feature = (string) Str::uuid();
@@ -141,12 +153,25 @@ final class QuotaFixture implements BillingRouteSupport
             $this->head($authority, $stream);
         }
         foreach (['A', 'B'] as $school) {
-            $query = $this->query($school);
-            if ($import) {
-                $this->head($authority, $stream, $query->actor);
-            }
-            $this->authority->grant($query, $authority, $stream, $query->actor);
+            $this->allowSchool($school, recordHead: $import);
         }
+    }
+
+    /** @return array{space: string, meter: string, version: string, feature: string} */
+    public function references(): array
+    {
+        return ['space' => $this->space, 'meter' => $this->meter, 'version' => $this->version, 'feature' => $this->feature];
+    }
+
+    public function allowSchool(string $school, bool $recordHead = false): void
+    {
+        $authority = Fixture::ref('authority', 'identity');
+        $stream = Fixture::ref('stream', 'schools');
+        $query = $this->query($school);
+        if ($recordHead) {
+            $this->head($authority, $stream, $query->actor);
+        }
+        $this->authority->grant($query, $authority, $stream, $query->actor);
     }
 
     public function query(string $school): AccessQuery
@@ -250,7 +275,7 @@ final class QuotaFixture implements BillingRouteSupport
     {
         $priceRef = Fixture::ref('price', $price);
         $meter ??= $this->meter;
-        $this->routes[$basis->key()] = ['payer' => $payer, 'price' => $priceRef, 'meter' => $meter, 'unit' => $unit];
+        $this->allowRoute($basis, $payer, $price, $meter, $unit);
         $args = ['cap-'.$payer->externalId, $basis, $payer, $payer, Fixture::ref('agreement', $basis->externalId),
             'v1', Fixture::ref('component', $component), $meter, $unit, $cap, $this->calendar,
             'postpaid', $this->evidence, hash('sha256', $this->evidence->key()), $this->start, null, $priceRef, 'v1'];
@@ -259,6 +284,16 @@ final class QuotaFixture implements BillingRouteSupport
         return self::result($this->app->make(ConfigureFunding::class)->setConsent(
             $this->proof(ConfigureFunding::SET_CONSENT, $key, $key, ConfigureFunding::consentInput(...$args)), 0, ...$args,
         ));
+    }
+
+    public function allowRoute(Ref $basis, Ref $payer, string $price = 'token-v1', ?string $meter = null, string $unit = 'token'): void
+    {
+        $this->routes[$basis->key()] = [
+            'payer' => $payer,
+            'price' => Fixture::ref('price', $price),
+            'meter' => $meter ?? $this->meter,
+            'unit' => $unit,
+        ];
     }
 
     public function qualify(Ref $basis, string $meter, string $unit, Ref $priceRef): ?BillingRouteProof

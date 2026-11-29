@@ -8,6 +8,7 @@ use Illuminate\Database\PostgresConnection;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
 use Psr\Clock\ClockInterface;
 use RuntimeException;
 use Tariffler\Core\Database\CentralConnection;
@@ -26,7 +27,7 @@ final class QuotaSandbox
     {
         $this->schema = $schema ?? 'quota_consumer_'.bin2hex(random_bytes(8));
         if (preg_match('/\Aquota_consumer_[0-9a-f]{16}\z/', $this->schema) !== 1) {
-            throw new RuntimeException('Invalid consumer schema.');
+            throw new InvalidArgumentException('Expected a disposable quota schema.');
         }
         $this->postgres = Config::array('database.connections.pgsql');
         $this->central = Config::get('tariffler.connection');
@@ -55,7 +56,18 @@ final class QuotaSandbox
         }
     }
 
+    public function schema(): string
+    {
+        return $this->schema;
+    }
+
     public function resume(): void
+    {
+        $this->attach();
+        $this->opened = true;
+    }
+
+    public function attach(): void
     {
         DB::purge('pgsql::direct');
         DB::purge('pgsql');
@@ -66,7 +78,6 @@ final class QuotaSandbox
             'direct' => ['host' => $this->postgres['host']],
         ]));
         Config::set('tariffler.connection', null);
-        $this->opened = true;
     }
 
     public function tables(): array
