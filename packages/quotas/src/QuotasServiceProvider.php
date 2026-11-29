@@ -7,6 +7,7 @@ namespace Tariffler\Quotas;
 use Illuminate\Support\ServiceProvider;
 use Packman\Plugins\Laravel\ExtensionRegistrar;
 use Tariffler\Quotas\Storage\QuotaStore;
+use Tariffler\Quotas\Storage\UsageStore;
 
 final class QuotasServiceProvider extends ServiceProvider
 {
@@ -14,6 +15,7 @@ final class QuotasServiceProvider extends ServiceProvider
     {
         ExtensionRegistrar::builtInFor($this->app, QuotasPlugin::class);
         $this->app->singleton(QuotaStore::class);
+        $this->app->singleton(UsageStore::class);
     }
 
     public function boot(): void

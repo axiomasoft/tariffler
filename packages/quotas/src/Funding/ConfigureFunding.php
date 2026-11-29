@@ -141,10 +141,10 @@ final readonly class ConfigureFunding
         AdminProof $proof, int $expectedRevision, string $bucketKey, Ref $overageBasis, Ref $payer, Ref $signer,
         Ref $agreement, string $agreementRevision, Ref $component, string $meterId, string $unit, string $cap,
         FundingCalendar $calendar, string $mode, Ref $evidence, string $evidenceDigest, DateTimeImmutable $from,
-        ?DateTimeImmutable $until = null,
+        ?DateTimeImmutable $until = null, ?Ref $priceRef = null, ?string $billingRouteVersion = null,
     ): CommandReceipt {
         $input = self::consentInput($bucketKey, $overageBasis, $payer, $signer, $agreement, $agreementRevision, $component,
-            $meterId, $unit, $cap, $calendar, $mode, $evidence, $evidenceDigest, $from, $until);
+            $meterId, $unit, $cap, $calendar, $mode, $evidence, $evidenceDigest, $from, $until, $priceRef, $billingRouteVersion);
 
         return $this->command($proof, self::SET_CONSENT, $expectedRevision, $input, function (PostgresConnection $db, int $epoch, string $at) use (
             $proof, $expectedRevision, $input, $from, $until,
@@ -153,7 +153,8 @@ final readonly class ConfigureFunding
             if (! $this->store->query($db, 'trf_meters', $space)->where('id', $input['meter_id'])->where('unit', $input['unit'])->exists()) {
                 throw new CatalogRejection('meter_incompatible');
             }
-            $id = $this->replacePolicy($db, 'trf_consents', 'consent_key', $proof, $expectedRevision, $input, $epoch, $at);
+            $id = $this->replacePolicy($db, 'trf_consents', 'consent_key', $proof, $expectedRevision,
+                $input + ['price_ref' => null, 'billing_route_version' => null], $epoch, $at);
             $now = new DateTimeImmutable($at);
             if ($from <= $now && ($until === null || $now < $until)) {
                 $this->materializeConsentWindows($db, $space, $epoch, $id, [$now], requireUnambiguous: false);
@@ -167,40 +168,58 @@ final readonly class ConfigureFunding
     public function resolveBinding(
         string $space, CoverageDecision $decision, string $meterId, DateTimeImmutable $at, ?Ref $allowedCommonScope = null,
     ): array {
-        return $this->store->snapshot(function (PostgresConnection $db) use ($space, $decision, $meterId, $at, $allowedCommonScope): array {
-            if ($decision->outcome !== DecisionOutcome::Allow || $decision->assignmentId === null || $decision->includedFunding === null
-                || $decision->coverageSelector === null || $decision->scopeRef === null) {
-                return ['binding' => null, 'reason' => DecisionReason::MissingPoolBinding];
-            }
-            $epoch = $decision->policyEpoch ?? $this->store->policyEpoch($db, $space);
-            $query = $this->store->policyAt($this->store->query($db, 'trf_pool_bindings', $space), $at, $epoch)
-                ->where('assignment_id', Ref::normalizeId($decision->assignmentId))
-                ->where('included_basis_ref', $decision->includedFunding->key())
-                ->where('coverage_selector', Ref::normalizeId($decision->coverageSelector))
-                ->where('meter_id', Ref::normalizeId($meterId));
-            /** @var Binding|null $binding */
-            $binding = (clone $query)->where('scope_ref', $decision->scopeRef->key())->first();
-            if ($binding === null && $allowedCommonScope !== null) {
-                /** @var Binding|null $binding */
-                $binding = $query->where('scope_ref', $allowedCommonScope->key())->first();
-            }
+        return $this->store->snapshot(fn (PostgresConnection $db): array => $this->bindingAt($db, $space, $decision, $meterId, $at, $allowedCommonScope));
+    }
 
-            return ['binding' => $binding, 'reason' => $binding === null ? DecisionReason::MissingPoolBinding : null];
-        });
+    /**
+     * @internal
+     *
+     * @return array{binding: ?Binding, reason: ?DecisionReason}
+     */
+    public function bindingAt(
+        PostgresConnection $db, string $space, CoverageDecision $decision, string $meterId, DateTimeImmutable $at, ?Ref $allowedCommonScope = null,
+    ): array {
+        if ($decision->outcome !== DecisionOutcome::Allow || $decision->assignmentId === null || $decision->includedFunding === null
+            || $decision->coverageSelector === null || $decision->scopeRef === null) {
+            return ['binding' => null, 'reason' => DecisionReason::MissingPoolBinding];
+        }
+        $epoch = $decision->policyEpoch ?? $this->store->policyEpoch($db, $space);
+        $query = $this->store->policyAt($this->store->query($db, 'trf_pool_bindings', $space), $at, $epoch)
+            ->where('assignment_id', Ref::normalizeId($decision->assignmentId))
+            ->where('included_basis_ref', $decision->includedFunding->key())
+            ->where('coverage_selector', Ref::normalizeId($decision->coverageSelector))
+            ->where('meter_id', Ref::normalizeId($meterId));
+        /** @var Binding|null $binding */
+        $binding = (clone $query)->where('scope_ref', $decision->scopeRef->key())->first();
+        if ($binding === null && $allowedCommonScope !== null) {
+            /** @var Binding|null $binding */
+            $binding = $query->where('scope_ref', $allowedCommonScope->key())->first();
+        }
+
+        return ['binding' => $binding, 'reason' => $binding === null ? DecisionReason::MissingPoolBinding : null];
     }
 
     /** @return Consent|null A missing or ambiguous consent closes paid admission. */
     public function resolveConsent(
         string $space, Ref $overageBasis, string $meterId, DateTimeImmutable $at, ?int $knownEpoch = null, ?Ref $payer = null,
     ): ?stdClass {
-        return $this->store->snapshot(function (PostgresConnection $db) use ($space, $overageBasis, $meterId, $at, $knownEpoch, $payer): ?stdClass {
-            $query = $this->store->policyAt($this->store->query($db, 'trf_consents', $space), $at, $knownEpoch ?? $this->store->policyEpoch($db, $space))
-                ->where('overage_basis_ref', $overageBasis->key())->where('meter_id', Ref::normalizeId($meterId));
-            /** @var list<Consent> $rows */
-            $rows = $query->limit(2)->get()->all();
+        return $this->store->snapshot(fn (PostgresConnection $db): ?stdClass => $this->consentAt($db, $space, $overageBasis, $meterId, $at, $knownEpoch, $payer));
+    }
 
-            return count($rows) === 1 && ($payer === null || $payer->key() === $rows[0]->payer_ref) ? $rows[0] : null;
-        });
+    /**
+     * @internal
+     *
+     * @return Consent|null
+     */
+    public function consentAt(
+        PostgresConnection $db, string $space, Ref $overageBasis, string $meterId, DateTimeImmutable $at, ?int $knownEpoch, ?Ref $payer,
+    ): ?stdClass {
+        $query = $this->store->policyAt($this->store->query($db, 'trf_consents', $space), $at, $knownEpoch ?? $this->store->policyEpoch($db, $space))
+            ->where('overage_basis_ref', $overageBasis->key())->where('meter_id', Ref::normalizeId($meterId));
+        /** @var list<Consent> $rows */
+        $rows = $query->limit(2)->get()->all();
+
+        return count($rows) === 1 && ($payer === null || $payer->key() === $rows[0]->payer_ref) ? $rows[0] : null;
     }
 
     /**
@@ -211,24 +230,39 @@ final readonly class ConfigureFunding
     {
         return $this->open(function (PostgresConnection $db) use ($space, $bindingId, $dates): array {
             $epoch = $this->store->policyEpoch($db, $space, lock: true);
-            /** @var Binding|null $binding */
-            $binding = $this->store->query($db, 'trf_pool_bindings', $space)->where('id', Ref::normalizeId($bindingId))
-                ->whereRaw('known @> ?::bigint', [$epoch])->first();
-            if ($binding === null || $binding->sublimit_key === null || $binding->sublimit_minor === null) {
-                throw new CatalogRejection('binding_sublimit_unavailable');
-            }
-            $this->store->lockPools($db, $space, [$binding->pool_id]);
-            $calendar = QuotaStore::calendar($binding->sublimit_calendar_ref, $binding->sublimit_calendar_version, $binding->sublimit_calendar_rules);
-            $key = ['pool_id' => $binding->pool_id, 'sublimit_key' => $binding->sublimit_key];
-            $periods = [];
-            foreach ($dates as $date) {
-                $this->checkEffective($db, 'trf_pool_bindings', $space, $binding->id, $date, $epoch);
-                $period = $calendar->period($date);
-                $periods[$period['key']] = $period + ['limit' => $binding->sublimit_minor];
-            }
 
-            return $this->windows($db, 'trf_binding_windows', 'limit_minor', $space, $key, $calendar->version, $periods);
+            return $this->materializeBindingWindows($db, $space, $epoch, $bindingId, $dates, lockPool: true);
         });
+    }
+
+    /**
+     * @internal The caller holds the policy fence. Reserve already holds the pool balance lock.
+     *
+     * @param  list<DateTimeImmutable>  $dates
+     * @return array<string, OpenWindow>
+     */
+    public function materializeBindingWindows(
+        PostgresConnection $db, string $space, int $epoch, string $bindingId, array $dates, bool $lockPool = false,
+    ): array {
+        /** @var Binding|null $binding */
+        $binding = $this->store->query($db, 'trf_pool_bindings', $space)->where('id', Ref::normalizeId($bindingId))
+            ->whereRaw('known @> ?::bigint', [$epoch])->first();
+        if ($binding === null || $binding->sublimit_key === null || $binding->sublimit_minor === null) {
+            throw new CatalogRejection('binding_sublimit_unavailable');
+        }
+        if ($lockPool) {
+            $this->store->lockPools($db, $space, [$binding->pool_id]);
+        }
+        $calendar = QuotaStore::calendar($binding->sublimit_calendar_ref, $binding->sublimit_calendar_version, $binding->sublimit_calendar_rules);
+        $key = ['pool_id' => $binding->pool_id, 'sublimit_key' => $binding->sublimit_key];
+        $periods = [];
+        foreach ($dates as $date) {
+            $this->checkEffective($db, 'trf_pool_bindings', $space, $binding->id, $date, $epoch);
+            $period = $calendar->period($date);
+            $periods[$period['key']] = $period + ['limit' => $binding->sublimit_minor];
+        }
+
+        return $this->windows($db, 'trf_binding_windows', 'limit_minor', $space, $key, $calendar->version, $periods);
     }
 
     /**
@@ -248,7 +282,7 @@ final readonly class ConfigureFunding
      * @param  list<DateTimeImmutable>  $dates
      * @return array<string, OpenWindow>
      */
-    private function materializeConsentWindows(
+    public function materializeConsentWindows(
         PostgresConnection $db, string $space, int $epoch, string $consentId, array $dates, bool $requireUnambiguous = true,
     ): array {
         /** @var Consent|null $consent */
@@ -472,10 +506,14 @@ final readonly class ConfigureFunding
     public static function consentInput(
         string $bucketKey, Ref $overageBasis, Ref $payer, Ref $signer, Ref $agreement, string $agreementRevision,
         Ref $component, string $meterId, string $unit, string $cap, FundingCalendar $calendar, string $mode,
-        Ref $evidence, string $evidenceDigest, DateTimeImmutable $from, ?DateTimeImmutable $until = null,
+        Ref $evidence, string $evidenceDigest, DateTimeImmutable $from, ?DateTimeImmutable $until = null, ?Ref $priceRef = null, ?string $billingRouteVersion = null,
     ): array {
         if ($bucketKey === '' || $agreementRevision === '' || $unit === '' || $mode === '' || preg_match('/\A[0-9a-f]{64}\z/', $evidenceDigest) !== 1) {
             throw new InvalidArgumentException('A consent requires a bucket, unit and signed evidence.');
+        }
+
+        if (($priceRef === null) !== ($billingRouteVersion === null) || $billingRouteVersion === '') {
+            throw new InvalidArgumentException('A billing route requires both a price reference and a route version.');
         }
 
         return [
@@ -485,6 +523,8 @@ final readonly class ConfigureFunding
             'cap_minor' => MinorUnits::validate($cap), 'calendar_ref' => $calendar->ref->key(), 'calendar_version' => $calendar->version,
             'calendar_rules' => CanonicalJson::encode($calendar->rules()), 'mode' => $mode, 'evidence_ref' => $evidence->key(),
             'evidence_digest' => $evidenceDigest, 'valid' => CatalogStore::validRange($from, $until),
-        ];
+        ] + ($priceRef === null || $billingRouteVersion === null ? [] : [
+            'price_ref' => $priceRef->key(), 'billing_route_version' => $billingRouteVersion,
+        ]);
     }
 }
