@@ -119,6 +119,23 @@ final class CatalogTermsTest extends TestCase
         }
     }
 
+    public function test_term_parameters_are_isolated_from_constructor_arguments(): void
+    {
+        $max = 1;
+        $limits = (object) ['max' => &$max];
+        $term = new PlanTermView(
+            'term', 'journal', 'feature', 1, FeatureKind::Boolean, RuleState::Enabled, null, OverridePolicy::Forbidden,
+            'version', BuiltinFeatureEvaluator::ID, BuiltinFeatureEvaluator::VERSION, '1',
+            params: ['entries' => [$limits], 'max' => &$max],
+        );
+        $max = 2;
+        $limits->local = true;
+
+        self::assertSame(1, $term->params['max']);
+        self::assertSame(1, $term->params['entries'][0]->max);
+        self::assertFalse(isset($term->params['entries'][0]->local));
+    }
+
     public function test_evaluator_applies_exact_narrowing_and_local_block_without_widening(): void
     {
         $large = '99999999999999999999999999999999999998';

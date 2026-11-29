@@ -878,7 +878,7 @@ final class CatalogPostgresTest extends TestCase
         }
     }
 
-    public function test_evaluator_validation_cannot_change_published_parameters_or_digest(): void
+    public function test_published_parameters_and_digest_are_isolated_from_evaluators(): void
     {
         $evaluator = $this->createMock(FeatureEvaluator::class);
         $evaluator->method('id')->willReturn('test.mutating');
@@ -903,6 +903,10 @@ final class CatalogPostgresTest extends TestCase
         self::assertSame(1, $this->publish($draft, 'publish-source')->policyEpoch);
 
         $source = $this->store->terms(self::SPACE, $draft)['journal'];
+        $limits = $source->params['limits'];
+        $limits->max = 2;
+        $limits->options->ignored = true;
+
         self::assertSame('{"limits":{"max":1,"options":{}}}', CanonicalJson::encode((object) $source->params));
         $digest = CanonicalJson::digest(['digest_version' => 1, 'terms' => (object) ['journal' => [
             'definition_version' => 1,
