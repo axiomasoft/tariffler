@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tariffler\Core\Data;
 
 use DateTimeImmutable;
+use stdClass;
 
 /**
  * A grant established by the trusted host before calling the catalog.
@@ -56,7 +57,7 @@ final readonly class AdminProof
      */
     public static function legacyDigest(
         Ref $actor,
-        Ref $source,
+        string $recordedSourceKey,
         string $spaceId,
         string $action,
         string $resource,
@@ -64,6 +65,9 @@ final readonly class AdminProof
         int $expectedRevision,
         array $input,
     ): string {
+        /** @var stdClass $source */
+        $source = json_decode($recordedSourceKey, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
+
         return CanonicalJson::digest(self::digestInput($actor, $source, $spaceId, $action, $resource, $operationKey, $expectedRevision, $input));
     }
 
@@ -73,7 +77,7 @@ final readonly class AdminProof
      */
     private static function digestInput(
         Ref $actor,
-        Ref $source,
+        Ref|stdClass $source,
         string $spaceId,
         string $action,
         string $resource,

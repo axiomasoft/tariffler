@@ -26,7 +26,7 @@ final readonly class PublishPlanVersion
     ): CatalogResult {
         return $this->store->mutate(
             $spaceId, $adminProof, self::ACTION, $versionId, $operationKey, $expectedRevision,
-            fn (PostgresConnection $database, bool $lock): array => $this->proofInput($database, $spaceId, $versionId, $lock),
+            fn (PostgresConnection $database, bool $lock): ?array => $this->proofInput($database, $spaceId, $versionId, $lock),
             function (PostgresConnection $database, int $epoch, string $recordedAt) use (
                 $spaceId, $versionId, $expectedRevision, $adminProof,
             ): string {
@@ -78,17 +78,15 @@ final readonly class PublishPlanVersion
      */
     public function input(string $spaceId, string $versionId): array
     {
-        return $this->proofInput($this->store->connection(), $spaceId, $versionId, lock: false);
+        return $this->proofInput($this->store->connection(), $spaceId, $versionId, lock: false)
+            ?? throw new CatalogRejection('stale_revision');
     }
 
-    /** @return array{draft_token: string} */
-    private function proofInput(PostgresConnection $database, string $spaceId, string $versionId, bool $lock): array
+    /** @return array{draft_token: string}|null */
+    private function proofInput(PostgresConnection $database, string $spaceId, string $versionId, bool $lock): ?array
     {
         $version = $this->store->version($database, $spaceId, $versionId, $lock);
-        if ($version === null) {
-            throw new CatalogRejection('stale_revision');
-        }
 
-        return ['draft_token' => $version->draft_token];
+        return $version === null ? null : ['draft_token' => $version->draft_token];
     }
 }

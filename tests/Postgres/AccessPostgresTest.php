@@ -24,11 +24,14 @@ use Tariffler\Core\Access\ExplainAccess;
 use Tariffler\Core\Catalog\AssignPlan;
 use Tariffler\Core\Catalog\BuiltinFeatureEvaluator;
 use Tariffler\Core\Catalog\PublishPlanVersion;
+use Tariffler\Core\Catalog\RetirePlanVersion;
 use Tariffler\Core\Catalog\SetOverride;
 use Tariffler\Core\Contracts\AuthorityVerifier;
 use Tariffler\Core\Contracts\CoverageContributor;
 use Tariffler\Core\Data\AccessQuery;
 use Tariffler\Core\Data\AdminProof;
+use Tariffler\Core\Data\AuthorityEvidence;
+use Tariffler\Core\Data\AuthorityProof;
 use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\CatalogResult;
 use Tariffler\Core\Data\CommandEffect;
@@ -41,6 +44,7 @@ use Tariffler\Core\Enums\AuthorityHeadKind;
 use Tariffler\Core\Enums\CommandResultCode;
 use Tariffler\Core\Enums\DecisionOutcome;
 use Tariffler\Core\Enums\DecisionReason;
+use Tariffler\Core\Enums\EvidenceOutcome;
 use Tariffler\Core\Enums\FundingMode;
 use Tariffler\Core\Enums\OverrideAction;
 use Tariffler\Core\Enums\OverridePolicy;
@@ -254,12 +258,12 @@ final class AccessPostgresTest extends TestCase
         $authority = TestAuthorityVerifier::authority();
         $evidence = new Ref('test', 'evidence', 'protected-block');
         $override = $this->app->make(SetOverride::class);
-        $block = function (string $context) use ($override, $feature, $start, $authority, $evidence): CatalogResult {
+        $block = function (string $context, string $key = 'block') use ($override, $feature, $start, $authority, $evidence): CatalogResult {
             $input = SetOverride::input($this->subject, $feature, OverrideAction::LocalBlock, $start, null, $authority, $evidence, $context);
 
             return $override->override(
-                self::SPACE, 'block', $this->subject, $feature, OverrideAction::LocalBlock, $start, null, 0, 'block',
-                $this->proof(SetOverride::ACTION, 'block', 'block', 0, $input), $authority, $evidence, $context,
+                self::SPACE, $key, $this->subject, $feature, OverrideAction::LocalBlock, $start, null, 0, $key,
+                $this->proof(SetOverride::ACTION, $key, $key, 0, $input), $authority, $evidence, $context,
             );
         };
         $first = $block($upper);
@@ -269,7 +273,41 @@ final class AccessPostgresTest extends TestCase
         self::assertSame($context, $overrides->value('service_context'));
         self::assertSame(DecisionReason::LocalBlock, $decide->decide($this->accessQuery($context))->reason);
         $overrides->update(['service_context' => $upper]);
+        self::assertSame('overlapping_segments', $block($context, 'new-block')->rejection);
         self::assertSame(DecisionReason::LocalBlock, $decide->decide($this->accessQuery($context))->reason);
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function test_assignment_rejects_overlap_with_legacy_uuid_spelling(bool $legacyContext): void
+    {
+        $this->grantAccess();
+        [$plan, $feature] = $this->catalogFixture(requiresContext: true);
+        $v1 = $this->publish($plan, $feature, 1, RuleState::Enabled);
+        $v2 = $this->publish($plan, $feature, 2, RuleState::Enabled);
+        $context = $legacyContext ? self::MOVEMENT : 'school';
+        $this->subject = new Ref('test', 'school', self::MOVEMENT);
+        $old = $this->assign('school', $v1, $context);
+        $segments = $this->database->table('trf_assignment_revisions');
+        (clone $segments)->where('assignment_id', $old->resultRef)->update($legacyContext
+            ? ['service_context' => strtoupper($context)]
+            : ['subject_ref' => CanonicalJson::encode((object) [
+                'namespace' => $this->subject->namespace, 'type' => $this->subject->type, 'external_id' => strtoupper($this->subject->externalId),
+            ])]);
+
+        $start = new DateTimeImmutable('2026-10-01T00:00:00Z');
+        $evidence = new Ref('test', 'evidence', 'assignment');
+        $input = AssignPlan::input($v2, $this->subject, $start, null, $evidence, $context, 'school');
+        $epoch = $this->database->table('trf_spaces')->value('policy_epoch');
+        $result = $this->app->make(AssignPlan::class)->assign(
+            self::SPACE, 'new', $v2, $this->subject, $start, null, 0, 'overlap',
+            $this->proof(AssignPlan::ACTION, 'new', 'overlap', 0, $input), $evidence, $context, 'school',
+        );
+        self::assertSame('overlapping_segments', $result->rejection);
+        self::assertSame($epoch, $this->database->table('trf_spaces')->value('policy_epoch'));
+        self::assertSame(1, $segments->count());
+        self::assertSame($v1, $this->app->make(DecideAccess::class)->decide($this->accessQuery($context))->planVersionId);
+        self::assertNull($this->assign('school', $v2, $context, revision: 1)->rejection);
     }
 
     public function test_self_pay_skips_contributors_and_local_block_precedes_coverage(): void
@@ -330,7 +368,7 @@ final class AccessPostgresTest extends TestCase
         $assignment = $this->assign('sponsor', $v1, 'sponsor');
         $route = $this->database->table('trf_assignment_revisions')->where('assignment_id', $assignment->resultRef)->sole();
         $basis = new Ref('test', 'basis', 'sponsor');
-        $proof = $this->verifier->verify($this->accessQuery('school', actor: $this->viewer), 'delegation');
+        $proof = $this->verifier->verify($this->accessQuery('school', actor: $this->viewer), DecideAccess::ACTION);
         $contributor = $this->createMock(CoverageContributor::class);
         $contributor->expects(self::exactly(2))->method('candidates')->willReturnCallback(
             static function ($query, $proofArgument, $policy) use ($route, $basis, $proof): array {
@@ -449,19 +487,23 @@ final class AccessPostgresTest extends TestCase
 
     public function test_publication_replays_a_committed_e12_digest_with_a_fresh_proof(): void
     {
+        $this->source = new Ref('test', 'source', self::MOVEMENT);
         [$plan, $feature] = $this->catalogFixture();
         $publisher = $this->app->make(PublishPlanVersion::class);
         $draft = $this->publish($plan, $feature, 1, RuleState::Enabled);
         $input = $publisher->input(self::SPACE, $draft);
         $legacyKey = strtoupper(self::MOVEMENT);
+        $legacySource = (object) ['namespace' => 'test', 'type' => 'source', 'external_id' => strtoupper(self::MOVEMENT)];
         // The E1.2 envelope used canonical JSON without UUID case folding.
         $legacyDigest = CanonicalJson::digest([
-            'digest_version' => 1, 'space_id' => self::SPACE, 'actor' => $this->actor, 'source' => $this->source,
+            'digest_version' => 1, 'space_id' => self::SPACE, 'actor' => $this->actor, 'source' => $legacySource,
             'kind' => PublishPlanVersion::ACTION, 'resource' => $draft, 'operation_key' => $legacyKey,
             'expected_revision' => 2, 'input' => (object) $input,
         ]);
         $journal = $this->database->table('trf_commands')->where('operation_key', 'publish-1');
-        self::assertSame(1, $journal->update(['operation_key' => $legacyKey, 'input_digest' => $legacyDigest]));
+        self::assertSame(1, $journal->update([
+            'operation_key' => $legacyKey, 'input_digest' => $legacyDigest, 'source_ref' => CanonicalJson::encode($legacySource),
+        ]));
         $identity = new CommandIdentity($this->space, $this->source, PublishPlanVersion::ACTION, $legacyKey, $legacyDigest);
         $original = $this->app->make(CommandJournal::class)->lookup($identity);
         self::assertSame(CommandResultCode::Succeeded, $original?->resultCode);
@@ -482,6 +524,45 @@ final class AccessPostgresTest extends TestCase
         self::assertSame(1, $this->database->table('trf_commands')->count());
         self::assertEquals($original, $this->app->make(CommandJournal::class)->lookup($identity));
         self::assertSame($original->policyEpoch, (int) $this->database->table('trf_spaces')->value('policy_epoch'));
+    }
+
+    public function test_rejected_publication_replays_after_its_draft_is_deleted(): void
+    {
+        [$plan, $feature] = $this->catalogFixture();
+        $base = $this->publish($plan, $feature, 1, RuleState::Enabled);
+        $draft = $this->catalog->createDraft(self::SPACE, $plan, 2, $base);
+        $retirer = $this->app->make(RetirePlanVersion::class);
+        self::assertNull($retirer->retire(self::SPACE, $base, 2, 'retire', $this->proof(
+            RetirePlanVersion::ACTION, $base, 'retire', 2, [],
+        ))->rejection);
+
+        $publisher = $this->app->make(PublishPlanVersion::class);
+        $key = 'reject-publication';
+        $input = $publisher->input(self::SPACE, $draft);
+        $proof = $this->proof(PublishPlanVersion::ACTION, $draft, $key, 1, $input);
+        $result = $publisher->publish(self::SPACE, $draft, 1, $key, $proof);
+        self::assertSame('base_version_unavailable', $result->rejection);
+        self::assertSame(1, $this->database->table('trf_plan_versions')->where('id', $draft)->delete());
+
+        $journal = $this->app->make(CommandJournal::class);
+        $identity = new CommandIdentity($this->space, $this->source, PublishPlanVersion::ACTION, $key, $proof->inputDigest);
+        $receipt = $journal->lookup($identity);
+        self::assertSame(CommandResultCode::Rejected, $receipt?->resultCode);
+        self::assertSame($result->rejection, $receipt->resultBody['reason']);
+        self::assertEquals($result, $publisher->publish(self::SPACE, $draft, 1, $key, $proof));
+        $fresh = $this->proof(PublishPlanVersion::ACTION, $draft, $key, 1, $input);
+        self::assertEquals($result, $publisher->publish(self::SPACE, $draft, 1, $key, $fresh));
+        $expired = new AdminProof(
+            $proof->actor, $proof->source, $proof->spaceId, $proof->action, $proof->resource, $proof->operationKey,
+            $proof->inputDigest, new DateTimeImmutable('-1 second'),
+        );
+        self::assertSame('invalid_admin_proof', $publisher->publish(self::SPACE, $draft, 1, $key, $expired)->rejection);
+        self::assertSame('invalid_admin_proof', $publisher->publish(self::SPACE, $draft, 2, $key, $proof)->rejection);
+        $different = $this->proof(PublishPlanVersion::ACTION, $draft, $key, 2, $input);
+        self::assertSame('idempotency_conflict', $publisher->publish(self::SPACE, $draft, 2, $key, $different)->rejection);
+        self::assertEquals($receipt, $journal->lookup($identity));
+        self::assertSame(3, $this->database->table('trf_commands')->count());
+        self::assertSame(2, (int) $this->database->table('trf_spaces')->value('policy_epoch'));
     }
 
     public function test_checkpoint_requires_a_proof_for_the_exact_payload(): void
@@ -562,6 +643,63 @@ final class AccessPostgresTest extends TestCase
                 self::assertSame($proofQuery === $query ? DecisionReason::Allowed : DecisionReason::AuthorityUnavailable, $decision->reason);
             }
         });
+    }
+
+    public function test_fenced_decision_rejects_evidence_scoped_to_a_read(): void
+    {
+        $this->grantAccess();
+        [$plan, $feature] = $this->catalogFixture();
+        $this->assign('school', $this->publish($plan, $feature, 1, RuleState::Enabled));
+        $query = $this->accessQuery();
+        $read = $this->verifier->verify($query, DecideAccess::ACTION);
+        $proof = new AuthorityProof('reserve', $query->actor, $query->beneficiary, $query->serviceContext, 'reserve-1', $read->evidences);
+
+        $decide = $this->app->make(DecideAccess::class);
+        self::assertSame(DecisionOutcome::Allow, $decide->decide($query)->outcome);
+        $decision = $this->primary->transaction(fn () => $decide->decideInTransaction($this->primary, $query, $proof, 'reserve', 'reserve-1'));
+        self::assertSame(DecisionOutcome::Unresolved, $decision->outcome);
+        self::assertSame(DecisionReason::AuthorityUnavailable, $decision->reason);
+    }
+
+    public function test_fenced_decision_rechecks_expiration_after_waiting_for_a_head(): void
+    {
+        $this->grantAccess();
+        [$plan, $feature] = $this->catalogFixture();
+        $this->assign('school', $this->publish($plan, $feature, 1, RuleState::Enabled));
+        $query = $this->accessQuery();
+        $decide = $this->app->make(DecideAccess::class);
+        $pid = (string) $this->primary->scalar('SELECT pg_backend_pid()', [], false);
+        $pipe = new InputStream;
+        $worker = new Process([
+            PHP_BINARY, dirname(__DIR__, 2).'/packages/core/tests/Access/Fixtures/authority-lock-worker.php',
+            $this->schema, self::PREFIX, self::SPACE, $pid,
+        ], input: $pipe, timeout: 10);
+        $worker->start();
+
+        try {
+            self::assertTrue($worker->waitUntil(static fn (string $type, string $output): bool => str_contains($output, "locked\n")), $worker->getErrorOutput());
+            $now = CommandJournal::now($this->primary);
+            $expires = $now->modify('+1 second');
+            $evidence = new AuthorityEvidence(
+                TestAuthorityVerifier::authority(), TestAuthorityVerifier::stream(), TestAuthorityVerifier::subject($this->actor),
+                1, 1, $now, $expires, 'reserve', EvidenceOutcome::Allow,
+            );
+            $proof = new AuthorityProof('reserve', $query->actor, $query->beneficiary, $query->serviceContext, 'reserve-1', [$evidence]);
+            $pipe->write(CatalogStore::timestamp($expires)."\n");
+            $pipe->close();
+            self::assertTrue($worker->isRunning(), $worker->getErrorOutput());
+
+            $decision = $this->primary->transaction(function () use ($decide, $query, $proof) {
+                $this->primary->statement("SET LOCAL lock_timeout = '5s'");
+
+                return $decide->decideInTransaction($this->primary, $query, $proof, 'reserve', 'reserve-1');
+            });
+            self::assertSame(0, $worker->wait(), $worker->getErrorOutput());
+            self::assertSame(DecisionOutcome::Unresolved, $decision->outcome);
+            self::assertSame(DecisionReason::AuthorityUnavailable, $decision->reason);
+        } finally {
+            $worker->stop(0);
+        }
     }
 
     #[TestWith(['{"value": 12345678901234567890123456789012345678}', 'succeeded', true])]

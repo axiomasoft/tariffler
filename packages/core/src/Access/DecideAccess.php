@@ -82,7 +82,7 @@ final readonly class DecideAccess
 
         $now = CommandJournal::now($database);
         if (! $historical) {
-            $failure = $this->authority->check($database, $query->space->externalId, $proof->evidences, $now, $required);
+            $failure = $this->authority->check($database, $query->space->externalId, $proof->evidences, $action, $now, $required);
             if ($failure !== null) {
                 return self::failure($failure);
             }
@@ -96,7 +96,7 @@ final readonly class DecideAccess
         $historyEpoch = $historical ? $policy->knownEpoch : null;
         if ($historical) {
             $failure = $this->authority->check(
-                $database, $policy->spaceId, $proof->evidences, $authorityAt, $required, historicalEpoch: $historyEpoch,
+                $database, $policy->spaceId, $proof->evidences, $action, $authorityAt, $required, historicalEpoch: $historyEpoch,
             );
             if ($failure !== null) {
                 $reason = $failure === DecisionReason::AuthorityUnavailable && $proof->evidences === []
@@ -120,7 +120,7 @@ final readonly class DecideAccess
         $evidences = [...$proof->evidences, ...$candidate->evidences];
         if ($lock || $candidate->evidences !== []) {
             $failure = $this->authority->check(
-                $database, $policy->spaceId, $evidences, $lock ? CommandJournal::now($database) : $authorityAt,
+                $database, $policy->spaceId, $evidences, $action, $authorityAt,
                 $required, $lock, $historyEpoch,
             );
             if ($failure !== null) {

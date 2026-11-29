@@ -126,7 +126,7 @@ final class CatalogStore
     /**
      * @internal
      *
-     * @param  array<string, mixed>|Closure(PostgresConnection, bool): array<string, mixed>  $input
+     * @param  array<string, mixed>|Closure(PostgresConnection, bool): (array<string, mixed>|null)  $input
      * @param  callable(PostgresConnection, int, string): (string|array{ref: string, body: array<string, mixed>})  $write
      */
     public function mutate(
@@ -157,7 +157,7 @@ final class CatalogStore
     /**
      * @internal A validated policy command takes the same fence and epoch as catalog mutations.
      *
-     * @param  array<string, mixed>|Closure(PostgresConnection, bool): array<string, mixed>  $input
+     * @param  array<string, mixed>|Closure(PostgresConnection, bool): (array<string, mixed>|null)  $input
      * @param  callable(PostgresConnection, int, string): (string|array{ref: string, body: array<string, mixed>})  $write
      */
     public function command(
@@ -188,22 +188,37 @@ final class CatalogStore
             throw new CatalogRejection('invalid_admin_proof');
         }
 
-        // Check the caller and the actual input even when the key already has an outcome.
-        $readInput = $input instanceof Closure ? $input : static fn (): array => $input;
-        $payload = $readInput($database, false);
-        $digest = $this->authorize($database, $adminProof, $expectedRevision, $payload);
-        $identity = new CommandIdentity(new Ref('tariffler', 'space', $spaceId), $adminProof->source, $action, $operationKey, $digest);
-        $legacyDigest = static fn (string $recordedKey): string => AdminProof::legacyDigest(
-            $adminProof->actor, $adminProof->source, $suppliedSpace, $action, $suppliedResource, $recordedKey, $expectedRevision, $payload,
+        $deferred = $input instanceof Closure;
+        $readInput = $deferred ? $input : static fn (): array => $input;
+        if ($deferred) {
+            // The journal can replay a final outcome after its draft has been deleted.
+            $this->checkProofExpiry($database, $adminProof);
+        } else {
+            $this->authorize($database, $adminProof, $expectedRevision, $input);
+        }
+        $identity = new CommandIdentity(
+            new Ref('tariffler', 'space', $spaceId), $adminProof->source, $action, $operationKey, $adminProof->inputDigest,
         );
+        $legacyDigest = static function (string $recordedKey, string $recordedSourceKey) use (
+            $readInput, $database, $adminProof, $suppliedSpace, $action, $suppliedResource, $expectedRevision,
+        ): ?string {
+            $payload = $readInput($database, false);
+
+            return $payload === null ? null : AdminProof::legacyDigest(
+                $adminProof->actor, $recordedSourceKey, $suppliedSpace, $action, $suppliedResource, $recordedKey, $expectedRevision, $payload,
+            );
+        };
 
         $receipt = $this->journal->runCatalog($identity, function (PostgresConnection $connection) use (
-            $spaceId, $adminProof, $expectedRevision, $readInput, $write,
+            $spaceId, $adminProof, $expectedRevision, $readInput, $write, $deferred,
         ): CommandEffect {
             // NO KEY UPDATE serializes policy writers without upgrading the FK's key-share lock.
             $connection->table('trf_spaces')->where('id', $spaceId)->lock('for no key update')->first(['id']);
-            $this->authorize($connection, $adminProof, $expectedRevision, $readInput($connection, true));
+            $payload = $readInput($connection, true) ?? throw new CatalogRejection('stale_revision');
+            $this->authorize($connection, $adminProof, $expectedRevision, $payload);
 
+            // The draft token remains available on success. A rejected draft can be deleted independently.
+            $replayInput = $deferred ? ['authorized_input' => $payload] : [];
             try {
                 return $connection->transaction(function () use ($connection, $spaceId, $write): CommandEffect {
                     $spaces = $connection->getQueryGrammar()->wrapTable('trf_spaces');
@@ -225,34 +240,49 @@ final class CatalogStore
                     );
                 });
             } catch (CatalogRejection $rejection) {
-                return new CommandEffect(CommandResultCode::Rejected, body: ['reason' => $rejection->getMessage()]);
+                return new CommandEffect(CommandResultCode::Rejected, body: ['reason' => $rejection->getMessage(), ...$replayInput]);
             } catch (QueryException $exception) {
                 if (! CommandJournal::hasSqlState($exception, '23P01')) {
                     throw $exception;
                 }
 
-                return new CommandEffect(CommandResultCode::Rejected, body: ['reason' => 'overlapping_segments']);
+                return new CommandEffect(CommandResultCode::Rejected, body: ['reason' => 'overlapping_segments', ...$replayInput]);
             }
         }, $legacyDigest);
         if ($receipt->replayed || $receipt->resultCode === CommandResultCode::IdempotencyConflict) {
-            $this->authorize($database, $adminProof, $expectedRevision, $readInput($database, false));
+            /** @var array<string, mixed>|null $payload */
+            $payload = $receipt->resultBody['authorized_input'] ?? $readInput($database, false);
+            if ($payload !== null) {
+                $this->authorize($database, $adminProof, $expectedRevision, $payload);
+            } else {
+                $this->checkProofExpiry($database, $adminProof);
+                if ($receipt->replayed) {
+                    throw new CatalogRejection('stale_revision');
+                }
+            }
         }
 
         return $receipt;
     }
 
     /** @param array<string, mixed> $payload */
-    private function authorize(PostgresConnection $database, AdminProof $proof, int $expectedRevision, array $payload): string
+    private function authorize(PostgresConnection $database, AdminProof $proof, int $expectedRevision, array $payload): void
     {
         $digest = AdminProof::digest(
             $proof->actor, $proof->source, $proof->spaceId, $proof->action, $proof->resource, $proof->operationKey,
             $expectedRevision, $payload,
         );
-        if (! hash_equals($digest, $proof->inputDigest) || $proof->validUntil <= CommandJournal::now($database)) {
+        if (! hash_equals($digest, $proof->inputDigest)) {
             throw new CatalogRejection('invalid_admin_proof');
         }
+        $this->checkProofExpiry($database, $proof);
+    }
 
-        return $digest;
+    private function checkProofExpiry(PostgresConnection $database, AdminProof $proof): void
+    {
+        if ($proof->validUntil <= CommandJournal::now($database)) {
+            throw new CatalogRejection('invalid_admin_proof');
+        }
     }
 
     /**
@@ -406,6 +436,7 @@ final class CatalogStore
             $key = $this->overrideKey($database, $spaceId, $key);
         }
         $revision = $this->reviseSegments($database, $table, $spaceId, $keyColumn, $key, $expectedRevision, $valid, $epoch, $recordedAt);
+        $this->checkLegacySegmentOverlap($database, $table, $spaceId, $fields, $valid, $epoch);
 
         $id = (string) Str::uuid();
         $database->table($table)->insert([
@@ -421,6 +452,43 @@ final class CatalogStore
         ]);
 
         return $id;
+    }
+
+    /**
+     * Called under the space write fence after the previous segments for this key have been closed.
+     *
+     * @param  'trf_assignment_revisions'|'trf_overrides'  $table
+     * @param  array<string, int|string|null>  $fields
+     */
+    private function checkLegacySegmentOverlap(
+        PostgresConnection $database,
+        string $table,
+        string $spaceId,
+        array $fields,
+        string $valid,
+        int $epoch,
+    ): void {
+        $assignment = $table === 'trf_assignment_revisions';
+        $refKey = $fields[$assignment ? 'subject_ref' : 'target_ref'];
+        $ref = Ref::fromKey(is_string($refKey) ? $refKey : null);
+        $context = is_string($fields['service_context']) ? $fields['service_context'] : null;
+        if ($ref === null || (! Ref::isUuid($ref->externalId) && ($context === null || ! Ref::isUuid($context)))) {
+            return;
+        }
+
+        // The existing exclusion compares stored text, including pre-normalization UUID spelling.
+        $query = $database->table($table)->useWritePdo()->where('space_id', $spaceId)
+            ->whereRaw('valid && ?::tstzrange AND known @> ?::bigint', [$valid, $epoch]);
+        RefKey::where(RefKey::whereContext($query, $context), $assignment ? 'subject_key' : 'target_key', $ref);
+        if ($assignment) {
+            $query->where('slot', $fields['slot']);
+        } else {
+            $slot = $fields['action'] === 'local_block' ? 'local_block' : $fields['action'].':'.$fields['assignment_id'];
+            $query->where('slot', $slot)->where('feature_id', $fields['feature_id'])->where('priority', $fields['priority']);
+        }
+        if ($query->exists()) {
+            throw new CatalogRejection('overlapping_segments');
+        }
     }
 
     /**

@@ -18,6 +18,7 @@ use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Enums\AuthorityHeadKind;
 use Tariffler\Core\Enums\DecisionReason;
 use Tariffler\Core\Enums\EvidenceOutcome;
+use Tariffler\Core\Storage\CommandJournal;
 
 /**
  * @internal
@@ -92,6 +93,7 @@ final class AuthorityHeads
         PostgresConnection $database,
         string $spaceId,
         array $evidences,
+        string $action,
         DateTimeImmutable $at,
         bool $required = true,
         bool $lock = false,
@@ -104,10 +106,12 @@ final class AuthorityHeads
         if ($staleness < 0) {
             throw new InvalidArgumentException('Tariffler authority staleness must be nonnegative.');
         }
-        $oldest = $at->modify("-$staleness seconds");
         $keys = [];
         $checks = [];
         foreach ($evidences as $evidence) {
+            if ($evidence->scope !== $action) {
+                return $historicalEpoch === null ? DecisionReason::AuthorityUnavailable : DecisionReason::HistoryUnavailable;
+            }
             $streamKey = self::key($evidence->authorityRef, $evidence->streamScopeRef, AuthorityHeadKind::Stream, self::STREAM_SCOPE_KEY);
             $subjectScopeKey = $evidence->subjectScopeRef->key();
             $subjectKey = self::key($evidence->authorityRef, $evidence->streamScopeRef, AuthorityHeadKind::Subject, $subjectScopeKey);
@@ -133,6 +137,10 @@ final class AuthorityHeads
             $heads[$key] = self::current($query, $lock ? 'for share' : null);
         }
 
+        if ($lock) {
+            $at = CommandJournal::now($database);
+        }
+        $oldest = $at->modify("-$staleness seconds");
         $reason = null;
         foreach ($checks as [$evidence, $streamKey, $subjectKey]) {
             $stream = $heads[$streamKey];

@@ -24,7 +24,8 @@ use Throwable;
 
 /**
  * @phpstan-type JournalRow object{
- *     operation_key: string, input_digest: string, digest_version: int|string, result_code: string, result_ref: ?string,
+ *     operation_key: string, source_key: string, input_digest: string, digest_version: int|string,
+ *     result_code: string, result_ref: ?string,
  *     result_body: string, recorded_utc: string, policy_epoch: int|string|null
  * }&stdClass
  */
@@ -43,7 +44,7 @@ final class CommandJournal
      * @internal Compatibility for verified E1.2 catalog commands.
      *
      * @param  callable(PostgresConnection): CommandEffect  $callback
-     * @param  callable(string): string  $legacyDigest  E1.2 catalog digest using the recorded operation key.
+     * @param  callable(string, string): ?string  $legacyDigest  E1.2 digest using the recorded operation and source keys.
      */
     public function runCatalog(CommandIdentity $identity, callable $callback, callable $legacyDigest): CommandReceipt
     {
@@ -52,7 +53,7 @@ final class CommandJournal
 
     /**
      * @param  callable(PostgresConnection): CommandEffect  $callback
-     * @param  (callable(string): string)|null  $legacyDigest
+     * @param  (callable(string, string): ?string)|null  $legacyDigest
      */
     private function execute(CommandIdentity $identity, callable $callback, ?callable $legacyDigest = null): CommandReceipt
     {
@@ -99,7 +100,7 @@ final class CommandJournal
 
     /**
      * @param  callable(PostgresConnection): CommandEffect  $callback
-     * @param  (callable(string): string)|null  $legacyDigest
+     * @param  (callable(string, string): ?string)|null  $legacyDigest
      */
     private function participate(PostgresConnection $database, CommandIdentity $identity, callable $callback, ?callable $legacyDigest): CommandReceipt
     {
@@ -131,7 +132,7 @@ final class CommandJournal
 
     /**
      * @param  callable(PostgresConnection): CommandEffect  $callback
-     * @param  (callable(string): string)|null  $legacyDigest
+     * @param  (callable(string, string): ?string)|null  $legacyDigest
      */
     private function record(PostgresConnection $database, CommandIdentity $identity, callable $callback, ?callable $legacyDigest): CommandReceipt
     {
@@ -192,7 +193,7 @@ final class CommandJournal
         return $row;
     }
 
-    /** @param (callable(string): string)|null $legacyDigest */
+    /** @param (callable(string, string): ?string)|null $legacyDigest */
     private function previous(PostgresConnection $database, CommandIdentity $identity, ?callable $legacyDigest = null): ?CommandReceipt
     {
         /** @var list<JournalRow> $matches */
@@ -212,7 +213,7 @@ final class CommandJournal
 
     /**
      * @param  JournalRow  $row
-     * @param  (callable(string): string)|null  $legacyDigest
+     * @param  (callable(string, string): ?string)|null  $legacyDigest
      */
     private function replay(CommandIdentity $identity, stdClass $row, ?callable $legacyDigest = null, bool $replayed = true): CommandReceipt
     {
@@ -220,7 +221,7 @@ final class CommandJournal
         if ((int) $row->digest_version !== $identity->digestVersion
             || (! hash_equals($row->input_digest, $identity->inputDigest)
                 && ($code !== CommandResultCode::Succeeded || $legacyDigest === null
-                    || ! hash_equals($row->input_digest, $legacyDigest($row->operation_key))))) {
+                    || ! hash_equals($row->input_digest, $legacyDigest($row->operation_key, $row->source_key) ?? '')))) {
             return $this->transient($identity, CommandResultCode::IdempotencyConflict);
         }
         if ($code === CommandResultCode::Busy) {

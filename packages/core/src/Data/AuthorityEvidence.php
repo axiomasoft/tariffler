@@ -10,6 +10,7 @@ use Tariffler\Core\Enums\EvidenceOutcome;
 
 final readonly class AuthorityEvidence
 {
+    /** @param string $scope The action this evidence authorizes. */
     public function __construct(
         public Ref $authorityRef,
         public Ref $streamScopeRef,

@@ -42,7 +42,7 @@ final readonly class ExplainAccess
             $grant = $this->verifier->verify($viewer, self::ACTION);
             $spaceId = $query->space->externalId;
             $reason = AuthorityHeads::binds($grant, $viewer, self::ACTION)
-                ? $this->authority->check($database, $spaceId, $grant->evidences, CommandJournal::now($database))
+                ? $this->authority->check($database, $spaceId, $grant->evidences, self::ACTION, CommandJournal::now($database))
                 : DecisionReason::AuthorityUnavailable;
             if ($reason !== null) {
                 return DecideAccess::failure($reason);
@@ -52,7 +52,7 @@ final readonly class ExplainAccess
             foreach ([self::DETAILS, self::FUNDING, self::EVIDENCE] as $action) {
                 $grant = $this->verifier->verify($viewer, $action);
                 $reasons[$action] = AuthorityHeads::binds($grant, $viewer, $action)
-                    ? $this->authority->check($database, $spaceId, $grant->evidences, CommandJournal::now($database))
+                    ? $this->authority->check($database, $spaceId, $grant->evidences, $action, CommandJournal::now($database))
                     : DecisionReason::AuthorityUnavailable;
             }
 
