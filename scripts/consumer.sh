@@ -44,9 +44,15 @@ prove_profile() (
     shift
     workspace="$candidate/$profile"
     mkdir -p "$workspace/bootstrap/cache"
-    if [[ $profile == quotas ]]; then
+    if [[ $profile == quotas || $profile == sponsored-quotas ]]; then
         cp "$root/resources/distribution/core/composer.json" "$workspace/"
         cp "$root/resources/distribution/quotas/prove.php" "$workspace/"
+        cp "$root/tests/Consumer/"{QuotaFixture,QuotaSandbox,QuotaScenarios}.php "$workspace/"
+        cp -R "$root/packages/testkit/src" "$workspace/fixture-testkit"
+        cp "$root/packages/quotas/tests/Delivery/s12-evidence.json" "$workspace/e34-receipt.json"
+        if [[ $profile == sponsored-quotas ]]; then
+            cp "$root/packages/sponsorship/tests/Coverage/expected-decisions.json" "$workspace/e23-receipt.json"
+        fi
     else
         cp "$root/resources/distribution/$profile/"{composer.json,prove.php} "$workspace/"
     fi
@@ -55,7 +61,7 @@ prove_profile() (
     fi
     cd "$workspace"
 
-    export COMPOSER=composer.json COMPOSER_HOME="$candidate/composer" COMPOSER_CACHE_DIR="$candidate/cache"
+    export COMPOSER=composer.json COMPOSER_HOME="$candidate/composer" COMPOSER_CACHE_DIR="${COMPOSER_CACHE_DIR:-$candidate/cache}"
     composer config repositories.tariffler-dist composer "$index"
     require=(composer require "$@" --update-no-dev --no-interaction --prefer-dist --no-progress)
     for ((attempt = 1; ; attempt++)); do
@@ -73,17 +79,19 @@ prove_profile() (
         sleep "$attempt"
         php "$root/scripts/verify-dist.php" "$candidate/received" >/dev/null
     done
-    php prove.php
+    php prove.php "$profile"
 )
 
 case ${1:-all} in
     core) prove_profile core axiomasoft/tariffler:0.1.0 ;;
     quotas) prove_profile quotas axiomasoft/tariffler:0.1.0 axiomasoft/tariffler-quotas:0.1.0 ;;
+    sponsored-quotas) prove_profile sponsored-quotas axiomasoft/tariffler:0.1.0 axiomasoft/tariffler-sponsorship:0.1.0 axiomasoft/tariffler-quotas:0.1.0 ;;
     sponsorship) prove_profile sponsorship axiomasoft/tariffler-sponsorship:0.1.0 ;;
     all)
         prove_profile core axiomasoft/tariffler:0.1.0
         prove_profile quotas axiomasoft/tariffler:0.1.0 axiomasoft/tariffler-quotas:0.1.0
         prove_profile sponsorship axiomasoft/tariffler-sponsorship:0.1.0
+        prove_profile sponsored-quotas axiomasoft/tariffler:0.1.0 axiomasoft/tariffler-sponsorship:0.1.0 axiomasoft/tariffler-quotas:0.1.0
         ;;
     *) printf 'Unknown consumer profile: %s\n' "$1" >&2; exit 2 ;;
 esac

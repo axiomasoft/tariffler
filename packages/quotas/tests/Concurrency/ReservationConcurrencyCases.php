@@ -45,6 +45,7 @@ use Tariffler\Quotas\Tests\Revisions\UsageRevisionCases;
 use Tariffler\Quotas\Usage\DispatchReservation;
 use Tariffler\Quotas\Usage\ReadUsage;
 use Tariffler\Quotas\Usage\ReserveUsage;
+use Tariffler\Testkit\Barrier;
 
 require_once __DIR__.'/ReservationHarness.php';
 require_once __DIR__.'/../Revisions/UsageRevisionCases.php';
@@ -124,7 +125,7 @@ abstract class ReservationConcurrencyCases extends TestCase
     {
         $this->seedFunding($cap, '1000');
         [$a, $aInput] = $this->worker('A', 'reserve-a', ReserveUsage::ACTION, $this->meter, '800', 'pause');
-        self::assertTrue($a->waitUntil(static fn (string $type, string $output): bool => str_contains($output, 'holding')), $a->getErrorOutput());
+        (new Barrier($a))->awaitLine('/^holding$/');
         [$b, , $bPid] = $this->worker('B', 'reserve-b', ReserveUsage::ACTION, $this->meter, '500');
         $this->awaitLock($b, $bPid, 'trf_pool_balances');
         $aInput->write("commit\n");
@@ -165,7 +166,7 @@ abstract class ReservationConcurrencyCases extends TestCase
     {
         $this->seedFunding('300', '0', separatePools: true);
         [$a, $aInput] = $this->worker('A', 'paid-a', ReserveUsage::ACTION, $this->meter, '200', 'pause');
-        self::assertTrue($a->waitUntil(static fn (string $type, string $output): bool => str_contains($output, 'holding')), $a->getErrorOutput());
+        (new Barrier($a))->awaitLine('/^holding$/');
         [$b, , $bPid] = $this->worker('B', 'paid-b', ReserveUsage::ACTION, $this->meter, '200');
         $this->awaitLock($b, $bPid, 'trf_consent_windows');
         self::assertNotSame($this->poolA, $this->poolB);
@@ -184,7 +185,7 @@ abstract class ReservationConcurrencyCases extends TestCase
         $hold = $this->hold('200');
         $id = $hold->reservationId;
         [$worker] = $this->worker('A', 'send', DispatchReservation::AUTHORIZE, $id, '1', 'crash');
-        self::assertTrue($worker->waitUntil(static fn (string $type, string $output): bool => str_contains($output, 'committed')), $worker->getErrorOutput());
+        (new Barrier($worker))->awaitLine('/^committed$/');
         $worker->stop(0);
         $query = Fixture::query('A');
         $input = DispatchReservation::input($query, $id, 1, 1, 'attempt-1');
@@ -458,8 +459,7 @@ abstract class ReservationConcurrencyCases extends TestCase
         ], input: $pipe, timeout: 15);
         $this->workers[] = $worker;
         $worker->start();
-        self::assertTrue($worker->waitUntil(static fn (string $type, string $output): bool => str_contains($output, "\n")), $worker->getErrorOutput());
-        $pid = (int) trim($worker->getOutput());
+        $pid = (int) (new Barrier($worker))->awaitLine('/^\d+$/');
         self::assertGreaterThan(0, $pid);
         self::assertNotSame($this->db->scalar('SELECT pg_backend_pid()'), $pid);
         $pipe->write("run\n");

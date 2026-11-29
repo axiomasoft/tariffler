@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "9296598e21d8fe3f1c9b01706587baaa",
+    "content-hash": "2b1c3aa2e3c25c16f024f11c01f165b0",
     "packages": [
         {
             "name": "axiomasoft/packman",
@@ -6172,6 +6172,34 @@
     ],
     "packages-dev": [
         {
+            "name": "axiomasoft/tariffler-testkit",
+            "version": "dev-main",
+            "dist": {
+                "type": "path",
+                "url": "packages/testkit",
+                "reference": "fe96bf46327911e3441594745f69fa55c4c103e3"
+            },
+            "require": {
+                "axiomasoft/tariffler": "^0.1.0 || dev-main",
+                "php": ">=8.4 <8.6",
+                "psr/clock": "^1.0",
+                "symfony/process": "^7.4 || ^8.0"
+            },
+            "type": "library",
+            "autoload": {
+                "psr-4": {
+                    "Tariffler\\Testkit\\": "src/"
+                }
+            },
+            "license": [
+                "proprietary"
+            ],
+            "description": "Deterministic fixtures for Tariffler integrations.",
+            "transport-options": {
+                "relative": true
+            }
+        },
+        {
             "name": "composer/semver",
             "version": "3.6.0",
             "source": {
@@ -9272,7 +9300,8 @@
     "stability-flags": {
         "axiomasoft/tariffler": 20,
         "axiomasoft/tariffler-quotas": 20,
-        "axiomasoft/tariffler-sponsorship": 20
+        "axiomasoft/tariffler-sponsorship": 20,
+        "axiomasoft/tariffler-testkit": 20
     },
     "prefer-stable": false,
     "prefer-lowest": false,

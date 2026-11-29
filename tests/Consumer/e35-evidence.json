@@ -1,0 +1,287 @@
+{
+  "fixture": "tariffler.e3.5.v1",
+  "profiles": {
+    "core+quotas": {
+      "packages": {
+        "axiomasoft/tariffler": {
+          "classes": {
+            "Tariffler\\Core\\Access\\DecideAccess": "vendor/axiomasoft/tariffler/packages/core/src/Access/DecideAccess.php"
+          },
+          "vendor": "vendor/axiomasoft/tariffler",
+          "version": "0.1.0"
+        },
+        "axiomasoft/tariffler-quotas": {
+          "classes": {
+            "Tariffler\\Quotas\\Usage\\ReserveUsage": "vendor/axiomasoft/tariffler-quotas/packages/quotas/src/Usage/ReserveUsage.php",
+            "Tariffler\\Quotas\\Usage\\SettleUsage": "vendor/axiomasoft/tariffler-quotas/packages/quotas/src/Usage/SettleUsage.php"
+          },
+          "vendor": "vendor/axiomasoft/tariffler-quotas",
+          "version": "0.1.0"
+        }
+      },
+      "self_pay": {
+        "reason": "self_pay",
+        "scope": "B",
+        "split": ["10", "0", "0"],
+        "tie": "ambiguous_coverage"
+      },
+      "shared": {
+        "coverage": {
+          "outcome": "allow",
+          "reason": "self_pay",
+          "selector": "direct",
+          "included": "school-contract",
+          "overage": "school-contract",
+          "payer": "self-pay"
+        },
+        "movements_at_snapshot": 8,
+        "movements_final": 11,
+        "B_initial_export": {
+          "usage_fact": "fact-B",
+          "revision": "1",
+          "quantity": "300",
+          "count": 1
+        },
+        "B_replacement": {
+          "revision": "2",
+          "quantity": "250"
+        },
+        "reseal": [
+          1,
+          2
+        ]
+      },
+      "replacements": {
+        "150": ["150", "0", "0"],
+        "540": ["200", "300", "40", "platform_absorbed"],
+        "original_lot_spent": ["100", "0", "50"]
+      },
+      "annual": {
+        "occurrences": 12,
+        "boundary_available": ["100", "120"],
+        "basis_before_after": ["annual-v1", "annual-v2"]
+      },
+      "upstream": {
+        "E3.4": "d6758bb8c79e36a209dcdfba0aea370a6f6b48f2eabb048cd1d180395e4eaf54"
+      }
+    },
+    "core+sponsorship+quotas": {
+      "packages": {
+        "axiomasoft/tariffler": {
+          "classes": {
+            "Tariffler\\Core\\Access\\DecideAccess": "vendor/axiomasoft/tariffler/packages/core/src/Access/DecideAccess.php"
+          },
+          "vendor": "vendor/axiomasoft/tariffler",
+          "version": "0.1.0"
+        },
+        "axiomasoft/tariffler-quotas": {
+          "classes": {
+            "Tariffler\\Quotas\\Usage\\ReserveUsage": "vendor/axiomasoft/tariffler-quotas/packages/quotas/src/Usage/ReserveUsage.php",
+            "Tariffler\\Quotas\\Usage\\SettleUsage": "vendor/axiomasoft/tariffler-quotas/packages/quotas/src/Usage/SettleUsage.php"
+          },
+          "vendor": "vendor/axiomasoft/tariffler-quotas",
+          "version": "0.1.0"
+        },
+        "axiomasoft/tariffler-sponsorship": {
+          "classes": {
+            "Tariffler\\Sponsorship\\Coverage\\DelegatedCoverage": "vendor/axiomasoft/tariffler-sponsorship/packages/sponsorship/src/Coverage/DelegatedCoverage.php"
+          },
+          "vendor": "vendor/axiomasoft/tariffler-sponsorship",
+          "version": "0.1.0"
+        }
+      },
+      "self_pay": {
+        "reason": "self_pay",
+        "scope": "B",
+        "split": ["10", "0", "0"],
+        "tie": "ambiguous_coverage"
+      },
+      "shared": {
+        "coverage": {
+          "outcome": "allow",
+          "reason": "delegated",
+          "selector": "mixed",
+          "included": "ministry-budget",
+          "overage": "school-contract",
+          "payer": "B"
+        },
+        "movements_at_snapshot": 8,
+        "movements_final": 11,
+        "B_initial_export": {
+          "usage_fact": "fact-B",
+          "revision": "1",
+          "quantity": "300",
+          "count": 1
+        },
+        "B_replacement": {
+          "revision": "2",
+          "quantity": "250"
+        },
+        "reseal": [
+          1,
+          2
+        ]
+      },
+      "replacements": {
+        "150": ["150", "0", "0"],
+        "540": ["200", "300", "40", "platform_absorbed"],
+        "original_lot_spent": ["100", "0", "50"]
+      },
+      "annual": {
+        "occurrences": 12,
+        "boundary_available": ["100", "120"],
+        "basis_before_after": ["annual-v1", "annual-v2"]
+      },
+      "upstream": {
+        "E3.4": "d6758bb8c79e36a209dcdfba0aea370a6f6b48f2eabb048cd1d180395e4eaf54",
+        "E2.3": "16174dc1bfd8827137dacdfd17c2fb5235f8cfeb289db3f5e1ebf03c32ba2493"
+      },
+      "tranche": {
+        "transfer": ["-500", "500"],
+        "used": {
+          "ministry": "0",
+          "B": "200"
+        },
+        "movements": 5
+      }
+    }
+  },
+  "repeatable_read": {
+    "projection_snapshot": {
+      "columns": {
+        "pool": ["granted", "held", "used", "expired"],
+        "grant": ["granted", "held", "used", "expired"],
+        "sublimit": ["school", "limit_minor", "held", "used"],
+        "consent": ["cap_minor", "held", "used"]
+      },
+      "expected": {
+        "pool": [
+          ["1120", "810", "200", "0"]
+        ],
+        "grant": [
+          ["1000", "800", "200", "0"],
+          ["120", "10", "0", "0"]
+        ],
+        "sublimit": [
+          ["A", "800", "800", "0"],
+          ["B", "500", "0", "200"],
+          ["B", "500", "10", "0"]
+        ],
+        "consent": [
+          ["300", "0", "300"],
+          ["300", "0", "0"]
+        ]
+      },
+      "actual": {
+        "core+quotas": {
+          "pool": [
+            ["1120", "810", "200", "0"]
+          ],
+          "grant": [
+            ["1000", "800", "200", "0"],
+            ["120", "10", "0", "0"]
+          ],
+          "sublimit": [
+            ["A", "800", "800", "0"],
+            ["B", "500", "0", "200"],
+            ["B", "500", "10", "0"]
+          ],
+          "consent": [
+            ["300", "0", "300"],
+            ["300", "0", "0"]
+          ]
+        },
+        "core+sponsorship+quotas": {
+          "pool": [
+            ["1120", "810", "200", "0"]
+          ],
+          "grant": [
+            ["1000", "800", "200", "0"],
+            ["120", "10", "0", "0"]
+          ],
+          "sublimit": [
+            ["A", "800", "800", "0"],
+            ["B", "500", "0", "200"],
+            ["B", "500", "10", "0"]
+          ],
+          "consent": [
+            ["300", "0", "300"],
+            ["300", "0", "0"]
+          ]
+        }
+      },
+      "differences": {
+        "core+quotas": [],
+        "core+sponsorship+quotas": []
+      }
+    },
+    "november_settled": {
+      "columns": {
+        "pool": ["granted", "held", "used", "expired"],
+        "grant": ["granted", "held", "used", "expired"],
+        "sublimit": ["school", "limit_minor", "held", "used"],
+        "consent": ["cap_minor", "held", "used"]
+      },
+      "expected": {
+        "pool": [
+          ["1120", "10", "1000", "0"]
+        ],
+        "grant": [
+          ["1000", "0", "1000", "0"],
+          ["120", "10", "0", "0"]
+        ],
+        "sublimit": [
+          ["A", "800", "0", "800"],
+          ["B", "500", "0", "200"],
+          ["B", "500", "10", "0"]
+        ],
+        "consent": [
+          ["300", "0", "300"],
+          ["300", "0", "0"]
+        ]
+      },
+      "actual": {
+        "core+quotas": {
+          "pool": [
+            ["1120", "10", "1000", "0"]
+          ],
+          "grant": [
+            ["1000", "0", "1000", "0"],
+            ["120", "10", "0", "0"]
+          ],
+          "sublimit": [
+            ["A", "800", "0", "800"],
+            ["B", "500", "0", "200"],
+            ["B", "500", "10", "0"]
+          ],
+          "consent": [
+            ["300", "0", "300"],
+            ["300", "0", "0"]
+          ]
+        },
+        "core+sponsorship+quotas": {
+          "pool": [
+            ["1120", "10", "1000", "0"]
+          ],
+          "grant": [
+            ["1000", "0", "1000", "0"],
+            ["120", "10", "0", "0"]
+          ],
+          "sublimit": [
+            ["A", "800", "0", "800"],
+            ["B", "500", "0", "200"],
+            ["B", "500", "10", "0"]
+          ],
+          "consent": [
+            ["300", "0", "300"],
+            ["300", "0", "0"]
+          ]
+        }
+      },
+      "differences": {
+        "core+quotas": [],
+        "core+sponsorship+quotas": []
+      }
+    }
+  }
+}

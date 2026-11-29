@@ -12,6 +12,7 @@ use Tariffler\Quotas\QuotasServiceProvider;
 use Tariffler\Quotas\Tests\Concurrency\ReservationHarness;
 use Tariffler\Quotas\Usage\DispatchReservation;
 use Tariffler\Quotas\Usage\ReserveUsage;
+use Tariffler\Testkit\Barrier;
 
 require dirname(__DIR__, 4).'/vendor/autoload.php';
 require __DIR__.'/ReservationHarness.php';
@@ -32,17 +33,13 @@ DB::listen(static function (QueryExecuted $event) use ($database, $pause, $pause
     if (str_contains($event->sql, 'for share') || str_contains($event->sql, 'for no key update')) {
         $locks[] = $event->sql;
     }
-    if ($pause === 'pause' && str_starts_with($event->sql, 'update "e32_trf_'.$pauseTable.'" set "held"')) {
+    if ($pause === 'pause' && str_starts_with($event->sql, 'update "'.$database->getTablePrefix().'trf_'.$pauseTable.'" set "held"')) {
         echo "holding\n";
-        if (trim((string) fgets(STDIN)) !== 'commit') {
-            throw new RuntimeException('Commit barrier was not released.');
-        }
+        Barrier::awaitSignal(STDIN, 'commit');
     }
 });
 echo $database->scalar('SELECT pg_backend_pid()', [], false).PHP_EOL;
-if (trim((string) fgets(STDIN)) !== 'run') {
-    throw new RuntimeException('Start barrier was not released.');
-}
+Barrier::awaitSignal(STDIN, 'run');
 
 if ($action === ReserveUsage::ACTION) {
     $identity = $fixture->identity($query, $action, $key, ReserveUsage::input($query, $target, $value));
@@ -64,7 +61,7 @@ if ($action === ReserveUsage::ACTION) {
 if ($pause === 'crash') {
     // The parent kills this sender after the commit and before it returns a response.
     echo "committed\n";
-    fgets(STDIN);
+    Barrier::awaitSignal(STDIN, 'continue');
     exit(1);
 }
 echo json_encode([
