@@ -218,7 +218,8 @@ final readonly class UsageRevisions
                 continue;
             }
             $held = bcsub('0', $slice['held'], 0);
-            $expired = UsageStore::closed($resources['grants'][$part->grant_id] ?? null, $at)
+            $grant = $part->grant_id !== null ? ($resources['grants'][$part->grant_id] ?? null) : null;
+            $expired = UsageStore::closed($grant, $at)
                 ? MinorUnits::max('0', bcsub(bcsub('0', $held, 0), $used, 0)) : '0';
             $this->store->move($db, $space, $part, $fact->source, $at, $previous !== null ? 'correct' : ($settling ? 'settle' : 'record'),
                 $isIncluded ? $held : '0', $isIncluded ? '0' : $held, $expired, $isIncluded ? $used : '0', $isIncluded ? '0' : $used, $id);
