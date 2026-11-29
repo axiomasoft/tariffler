@@ -22,30 +22,27 @@ final class QuotaSandbox
 
     private bool $opened = false;
 
-    public function __construct()
+    public function __construct(?string $schema = null)
     {
-        $this->schema = 'quota_consumer_'.bin2hex(random_bytes(8));
+        $this->schema = $schema ?? 'quota_consumer_'.bin2hex(random_bytes(8));
+        if (preg_match('/\Aquota_consumer_[0-9a-f]{16}\z/', $this->schema) !== 1) {
+            throw new RuntimeException('Invalid consumer schema.');
+        }
         $this->postgres = Config::array('database.connections.pgsql');
         $this->central = Config::get('tariffler.connection');
     }
 
-    public function open(): void
+    public function open(bool $freezeClock = true): void
     {
         $connection = DB::connection('pgsql');
         $connection->statement('CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA public');
         $connection->statement("CREATE SCHEMA $this->schema");
-        DB::purge('pgsql::direct');
-        DB::purge('pgsql');
-        Config::set('database.connections.pgsql', array_replace($this->postgres, [
-            'search_path' => [$this->schema, 'pg_catalog', 'public'],
-            'prefix' => 'e35_',
-            'timezone' => 'UTC',
-            'direct' => ['host' => $this->postgres['host']],
-        ]));
-        Config::set('tariffler.connection', null);
-        $this->opened = true;
+        $this->resume();
         self::migrate('migrate');
 
+        if (! $freezeClock) {
+            return;
+        }
         // The journal obtains its time from PostgreSQL. Only this fixture's search path
         // resolves the clock below, and each of its two connections carries the same time.
         foreach (['clock_timestamp', 'statement_timestamp'] as $function) {
@@ -56,6 +53,25 @@ final class QuotaSandbox
                 \$\$
                 SQL);
         }
+    }
+
+    public function resume(): void
+    {
+        DB::purge('pgsql::direct');
+        DB::purge('pgsql');
+        Config::set('database.connections.pgsql', array_replace($this->postgres, [
+            'search_path' => [$this->schema, 'pg_catalog', 'public'],
+            'prefix' => 'e35_',
+            'timezone' => 'UTC',
+            'direct' => ['host' => $this->postgres['host']],
+        ]));
+        Config::set('tariffler.connection', null);
+        $this->opened = true;
+    }
+
+    public function tables(): array
+    {
+        return $this->connection()->getSchemaBuilder()->getTableListing($this->schema, schemaQualified: false);
     }
 
     public function sync(ClockInterface $clock): void

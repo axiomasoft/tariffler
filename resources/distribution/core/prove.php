@@ -2,83 +2,81 @@
 
 declare(strict_types=1);
 
-use Composer\InstalledVersions;
-use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Foundation\Application;
-use Illuminate\Support\Facades\Artisan;
-use Illuminate\Support\Facades\Schema;
-use Packman\Plugins\Contracts\Registry\PluginInspector;
-use Tariffler\Core\Database\CentralConnection;
-use Tariffler\Core\TarifflerServiceProvider;
+use Illuminate\Support\Facades\Config;
+use Illuminate\Support\Str;
+use Tariffler\Core\Access\DecideAccess;
+use Tariffler\Core\Catalog\AssignPlan;
+use Tariffler\Core\Catalog\BuiltinFeatureEvaluator;
+use Tariffler\Core\Catalog\PublishPlanVersion;
+use Tariffler\Core\Data\AccessQuery;
+use Tariffler\Core\Data\AdminProof;
+use Tariffler\Core\Data\Ref;
+use Tariffler\Core\Enums\DecisionOutcome;
+use Tariffler\Core\Enums\RuleState;
+use Tariffler\Core\Storage\CatalogStore;
+use Tariffler\Testkit\FakeAuthority;
+use Tariffler\Testkit\FrozenClock;
+use Tariffler\Tests\Consumer\QuotaSandbox;
 
-require __DIR__.'/vendor/autoload.php';
+return static function (Application $app, QuotaSandbox $sandbox, string $profile): array {
+    Config::set('tariffler.authority.require_proof_for_read', false);
+    $db = $sandbox->connection();
+    $space = (string) Str::uuid();
+    $plan = (string) Str::uuid();
+    $feature = (string) Str::uuid();
+    $db->table('trf_spaces')->insert(['id' => $space, 'seller_namespace' => 'test', 'seller_type' => 'seller',
+        'seller_external_id' => $space, 'environment' => 'test', 'namespace' => 'test', 'space_key' => $space]);
+    $db->table('trf_plans')->insert(['space_id' => $space, 'id' => $plan, 'plan_key' => 'journal', 'family_key' => 'test', 'title' => 'Journal']);
+    $db->table('trf_features')->insert(['space_id' => $space, 'id' => $feature, 'feature_key' => 'journal', 'definition_version' => 1,
+        'kind' => 'boolean', 'requires_context' => false, 'handler_id' => BuiltinFeatureEvaluator::ID,
+        'handler_version' => '1', 'config_schema_ref' => (new Ref('test', 'schema', 'boolean'))->key(), 'config_schema_version' => '1']);
+    $school = new Ref('test', 'school', 'reader');
+    $source = new Ref('test', 'source', 'consumer');
+    $evidence = new Ref('test', 'evidence', 'assignment');
+    $proof = static fn (string $action, string $resource, string $op, int $revision, array $input): AdminProof => new AdminProof(
+        $school, $source, $space, $action, $resource, $op,
+        AdminProof::digest($school, $source, $space, $action, $resource, $op, $revision, $input), new DateTimeImmutable('+5 minutes'),
+    );
+    $publish = static function (int $number, RuleState $state) use ($app, $space, $plan, $feature, $proof): string {
+        $draft = $app->make(CatalogStore::class)->createDraft($space, $plan, $number, terms: [
+            'journal' => ['featureId' => $feature, 'ruleState' => $state],
+        ]);
+        $publisher = $app->make(PublishPlanVersion::class);
+        $key = "publish-$number";
+        $result = $publisher->publish($space, $draft, 2, $key,
+            $proof(PublishPlanVersion::ACTION, $draft, $key, 2, $publisher->input($space, $draft)));
 
-foreach ([
-    'axiomasoft/tariffler-quotas' => 'Tariffler\\Quotas\\QuotasServiceProvider',
-    'axiomasoft/tariffler-sponsorship' => 'Tariffler\\Sponsorship\\SponsorshipServiceProvider',
-    'axiomasoft/billium' => 'Billium\\BilliumServiceProvider',
-    'filament/filament' => 'Filament\\FilamentServiceProvider',
-] as $package => $provider) {
-    if (InstalledVersions::isInstalled($package) || class_exists($provider)) {
-        throw new RuntimeException("Unexpected optional package in the core-only installation: $package");
+        return $result->resultRef ?? throw new RuntimeException('Publish failed: '.$result->rejection);
+    };
+    $v1 = $publish(1, RuleState::Enabled);
+    $from = new DateTimeImmutable('-1 day');
+    $assignment = $app->make(AssignPlan::class)->assign(
+        $space, 'school', $v1, $school, $from, null, 0, 'assign',
+        $proof(AssignPlan::ACTION, 'school', 'assign', 0, AssignPlan::input($v1, $school, $from, null, $evidence)), $evidence,
+    );
+    ArchiveApplication::check($assignment->resultRef !== null, 'Assignment failed: '.$assignment->rejection);
+    $query = new AccessQuery(new Ref('test', 'space', $space), $school, $school, 'journal');
+    $decide = $app->make(DecideAccess::class);
+    $before = $decide->decide($query);
+    $v2 = $publish(2, RuleState::Denied);
+    $commandCount = $db->table('trf_commands')->count();
+    $after = $decide->decide($query);
+    ArchiveApplication::check($v1 !== $v2 && $before->outcome === DecisionOutcome::Allow && $after->outcome === DecisionOutcome::Allow
+        && $before->planVersionId === $v1 && $after->planVersionId === $v1 && $before->termId === $after->termId
+        && $db->table('trf_commands')->count() === $commandCount, 'S1 must retain the v1 term and avoid write effects on read.');
+
+    $result = ['call' => DecideAccess::class.'::decide', 'outcome' => $after->outcome->value, 'pinned_plan' => $v1, 'published_plan' => $v2];
+    if ($profile === 'dev-testkit') {
+        $clock = new FrozenClock(new DateTimeImmutable('2026-12-01T00:59:59+01:00'));
+        $authority = new FakeAuthority($clock);
+        $authority->grant($query, new Ref('test', 'authority', 'identity'), new Ref('test', 'stream', 'schools'), $school);
+        $clock->advance('+1 second');
+        $checkedAt = $authority->verify($query, DecideAccess::ACTION)->evidences[0]->checkedAt->format('c');
+        ArchiveApplication::check($checkedAt === '2026-12-01T00:00:00+00:00', 'Dev testkit must produce time-bound fixture evidence.');
+        $result['call'] = FakeAuthority::class.'::verify';
+        $result['testkit_checked_at'] = $checkedAt;
     }
-}
 
-$app = Application::configure(__DIR__)->withExceptions()->create();
-$app->make(Kernel::class)->bootstrap();
-
-$expectedPath = __DIR__.'/vendor/axiomasoft/tariffler';
-if (realpath(InstalledVersions::getInstallPath('axiomasoft/tariffler')) !== $expectedPath
-    || $app->getProvider(TarifflerServiceProvider::class) === null
-    || ! in_array('tariffler.core', array_column($app->make(PluginInspector::class)->describe(), 'id'), true)
-) {
-    throw new RuntimeException('The archived core package and its discovered provider must be installed.');
-}
-if (InstalledVersions::isInstalled('axiomasoft/tariffler-sponsorship')
-    || class_exists('Tariffler\\Sponsorship\\SponsorshipServiceProvider')
-    || InstalledVersions::isInstalled('axiomasoft/tariffler-quotas')
-    || class_exists('Tariffler\\Quotas\\QuotasServiceProvider')
-) {
-    throw new RuntimeException('The core dependency graph must exclude the satellites.');
-}
-
-$database = CentralConnection::name();
-$schema = Schema::connection($database);
-$connection = $schema->getConnection();
-$ledger = $connection->table('migrations')->where('migration', '2026_11_28_000000_create_trf_spaces_table');
-if ($schema->hasTable('trf_spaces') || ($schema->hasTable('migrations') && $ledger->exists())) {
-    throw new RuntimeException('The consumer requires a test database without the Tariffler migration.');
-}
-
-if (Artisan::call('migrate', ['--database' => $database, '--force' => true]) !== 0) {
-    throw new RuntimeException(Artisan::output());
-}
-
-try {
-    $appliedRows = $ledger->count();
-    if (! $schema->hasTable('trf_spaces')
-        || $appliedRows !== 1
-        || $connection->scalar("SELECT count(*) FROM pg_extension WHERE extname = 'btree_gist'") !== 1
-    ) {
-        throw new RuntimeException('The installed core migration must create trf_spaces, enable btree_gist and record one migration row.');
-    }
-} finally {
-    if (Artisan::call('migrate:rollback', ['--database' => $database, '--force' => true]) !== 0) {
-        throw new RuntimeException(Artisan::output());
-    }
-}
-
-$remainingRows = $ledger->count();
-if ($schema->hasTable('trf_spaces') || $remainingRows !== 0) {
-    throw new RuntimeException('Rollback must remove trf_spaces and its migration row.');
-}
-
-printf(
-    "PHP %s, Laravel %s, PostgreSQL %s, connection %s, database %s\n",
-    PHP_VERSION,
-    $app->version(),
-    $connection->scalar('SHOW server_version'),
-    $database,
-    $connection->scalar('SELECT current_database()'),
-);
-printf("Core provider and plugin discovered. Migration ledger rows after up: %d; after rollback: %d.\n", $appliedRows, $remainingRows);
+    return $result;
+};

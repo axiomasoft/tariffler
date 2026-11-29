@@ -57,7 +57,7 @@ use Tariffler\Sponsorship\Coverage\CoverageEdge;
 use Tariffler\Sponsorship\Coverage\CoveragePeriod;
 use Tariffler\Sponsorship\Coverage\CoverageRelationship;
 use Tariffler\Sponsorship\Coverage\SetCoverage;
-use Tariffler\Testkit\ScenarioFixtures as Fixture;
+use Tariffler\Tests\Consumer\ConsumerData as Fixture;
 use Tariffler\Tests\Consumer\QuotaFixture as Check;
 
 final readonly class QuotaScenarios

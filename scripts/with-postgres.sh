@@ -13,6 +13,11 @@ fi
 
 export DB_CONNECTION=pgsql DB_HOST=127.0.0.1
 export DB_DATABASE=tariffler_test DB_USERNAME=tariffler DB_PASSWORD=tariffler_ci
+if [[ ! -v DOCKER_HOST && ! -v DOCKER_CONTEXT && ! -S /var/run/docker.sock &&
+    -n ${XDG_RUNTIME_DIR:-} && -S $XDG_RUNTIME_DIR/docker.sock &&
+    $(docker context show) == default ]]; then
+    export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/docker.sock"
+fi
 container=$(docker run --detach --rm --publish "$DB_HOST::5432" \
     --env POSTGRES_DB="$DB_DATABASE" --env POSTGRES_USER="$DB_USERNAME" \
     --env POSTGRES_PASSWORD="$DB_PASSWORD" postgres:16-alpine)

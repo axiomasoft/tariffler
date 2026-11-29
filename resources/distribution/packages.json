@@ -1,0 +1,36 @@
+{
+    "packages": {
+        "axiomasoft/tariffler": {
+            "versions": {"0.1.0": "packages/core"},
+            "migrations": [
+                "2026_11_28_000000_create_trf_spaces_table.php",
+                "2026_11_28_000001_create_trf_catalog_tables.php"
+            ]
+        },
+        "axiomasoft/tariffler-sponsorship": {
+            "versions": {"0.1.0": "packages/sponsorship"},
+            "migrations": ["2026_11_29_000000_create_trf_coverages_table.php"]
+        },
+        "axiomasoft/tariffler-quotas": {
+            "versions": {"0.1.0": "packages/quotas"},
+            "migrations": [
+                "2026_11_29_000000_create_trf_quota_funding.php",
+                "2026_11_29_000001_create_trf_usage_reservations.php",
+                "2026_11_29_000002_create_trf_usage_revisions.php",
+                "2026_11_29_000003_create_trf_delivery.php",
+                "2026_11_29_000004_create_trf_occupancy_and_gauges.php"
+            ]
+        },
+        "axiomasoft/tariffler-testkit": {
+            "versions": {"0.1.0": "packages/testkit"},
+            "migrations": []
+        },
+        "tariffler-example/tariffler-external-meter": {
+            "versions": {
+                "1.0.0": "examples/external-meter/v1",
+                "2.0.0": "examples/external-meter/v2"
+            },
+            "migrations": []
+        }
+    }
+}

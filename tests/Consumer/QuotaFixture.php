@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace Tariffler\Tests\Consumer;
 
 use DateTimeImmutable;
+use DateTimeZone;
 use Illuminate\Contracts\Container\Container;
 use Illuminate\Database\PostgresConnection;
 use Illuminate\Support\Str;
+use Psr\Clock\ClockInterface;
 use RuntimeException;
 use Tariffler\Core\Access\ApplyAuthorityChange;
 use Tariffler\Core\Catalog\AssignPlan;
@@ -17,16 +19,21 @@ use Tariffler\Core\Catalog\SetOverride;
 use Tariffler\Core\Contracts\AuthorityVerifier;
 use Tariffler\Core\Data\AccessQuery;
 use Tariffler\Core\Data\AdminProof;
+use Tariffler\Core\Data\AuthorityEvidence;
+use Tariffler\Core\Data\AuthorityProof;
+use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\CommandIdentity;
 use Tariffler\Core\Data\CommandReceipt;
 use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Enums\AuthorityHeadKind;
 use Tariffler\Core\Enums\CommandResultCode;
+use Tariffler\Core\Enums\EvidenceOutcome;
 use Tariffler\Core\Enums\FundingMode;
 use Tariffler\Core\Enums\OverrideAction;
 use Tariffler\Core\Enums\RuleState;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Quotas\Contracts\BillingRouteSupport;
+use Tariffler\Quotas\Contracts\MeterDefinition;
 use Tariffler\Quotas\Data\AllocationResult;
 use Tariffler\Quotas\Data\BillingRouteProof;
 use Tariffler\Quotas\Data\ReservationReceipt;
@@ -42,9 +49,7 @@ use Tariffler\Quotas\Usage\CorrectUsage;
 use Tariffler\Quotas\Usage\DispatchReservation;
 use Tariffler\Quotas\Usage\ReserveUsage;
 use Tariffler\Quotas\Usage\SettleUsage;
-use Tariffler\Testkit\FakeAuthority;
-use Tariffler\Testkit\FrozenClock;
-use Tariffler\Testkit\ScenarioFixtures as Fixture;
+use Tariffler\Tests\Consumer\ConsumerData as Fixture;
 
 final class QuotaFixture implements BillingRouteSupport
 {
@@ -54,9 +59,9 @@ final class QuotaFixture implements BillingRouteSupport
 
     public readonly string $version;
 
-    public readonly FakeAuthority $authority;
+    public readonly ConsumerAuthority $authority;
 
-    public readonly FrozenClock $clock;
+    public readonly ConsumerClock $clock;
 
     public readonly FundingCalendar $calendar;
 
@@ -73,20 +78,32 @@ final class QuotaFixture implements BillingRouteSupport
 
     private readonly string $feature;
 
-    public function __construct(public readonly Container $app, public readonly QuotaSandbox $sandbox, ?DateTimeImmutable $at = null)
-    {
-        $this->clock = new FrozenClock($at ?? new DateTimeImmutable('2026-11-30T23:45:00Z'));
+    public function __construct(
+        public readonly Container $app,
+        public readonly QuotaSandbox $sandbox,
+        ?DateTimeImmutable $at = null,
+        ?string $existingSpace = null,
+    ) {
+        $this->clock = new ConsumerClock($at ?? new DateTimeImmutable('2026-11-30T23:45:00Z'));
         $this->start = $this->clock->now()->modify('first day of this month')->setTime(0, 0);
         $sandbox->sync($this->clock);
         $this->db = $sandbox->connection();
-        $this->authority = new FakeAuthority($this->clock);
+        $this->authority = new ConsumerAuthority($this->clock);
         $app->instance(AuthorityVerifier::class, $this->authority);
         $app->instance(BillingRouteSupport::class, $this);
         $this->source = Fixture::ref('source', 'quota-worker');
         $this->evidence = Fixture::ref('evidence', 'e35-agreement');
         $this->calendar = new FundingCalendar(Fixture::ref('calendar', 'utc'), 'v1', 'UTC');
 
-        $this->space = (string) Str::uuid();
+        $this->space = $existingSpace ?? (string) Str::uuid();
+        if ($existingSpace !== null) {
+            $this->feature = $this->db->table('trf_features')->where('space_id', $this->space)->where('feature_key', 'tokens')->sole()->id;
+            $this->version = $this->db->table('trf_plan_versions')->where('space_id', $this->space)->sole()->id;
+            $this->meter = $this->db->table('trf_meters')->where('space_id', $this->space)->where('meter_key', 'token')->sole()->id;
+            $this->grantAccess();
+
+            return;
+        }
         $this->db->table('trf_spaces')->insert(Fixture::space($this->space));
         $plan = (string) Str::uuid();
         $this->feature = (string) Str::uuid();
@@ -113,12 +130,21 @@ final class QuotaFixture implements BillingRouteSupport
             'handler_version' => 'v1', 'digest' => hash('sha256', Fixture::E35),
         ]);
 
+        $this->grantAccess(import: true);
+    }
+
+    private function grantAccess(bool $import = false): void
+    {
         $authority = Fixture::ref('authority', 'identity');
         $stream = Fixture::ref('stream', 'schools');
-        $this->head($authority, $stream);
+        if ($import) {
+            $this->head($authority, $stream);
+        }
         foreach (['A', 'B'] as $school) {
             $query = $this->query($school);
-            $this->head($authority, $stream, $query->actor);
+            if ($import) {
+                $this->head($authority, $stream, $query->actor);
+            }
             $this->authority->grant($query, $authority, $stream, $query->actor);
         }
     }
@@ -186,13 +212,24 @@ final class QuotaFixture implements BillingRouteSupport
         );
     }
 
-    public function bind(string $school, string $assignment, Ref $basis, string $selector, string $pool, string $limit): void
+    public function bind(string $school, string $assignment, Ref $basis, string $selector, string $pool, string $limit, ?string $meter = null): void
     {
-        $args = [$assignment, $basis, $selector, $this->query($school)->beneficiary, $this->meter, $pool,
+        $args = [$assignment, $basis, $selector, $this->query($school)->beneficiary, $meter ?? $this->meter, $pool,
             $this->start, null, $school, $limit, $this->calendar];
-        $key = "binding-$school";
+        $key = 'binding-'.$school.($meter === null ? '' : "-$meter");
         self::result($this->app->make(ConfigureFunding::class)->bindPool(
             $this->proof(ConfigureFunding::BIND_POOL, $key, $key, ConfigureFunding::bindingInput(...$args)), 0, ...$args,
+        ));
+    }
+
+    public function registerMeter(MeterDefinition $meter): string
+    {
+        $version = $meter->version();
+
+        return self::result($this->app->make(ConfigureFunding::class)->registerMeter(
+            $this->proof(ConfigureFunding::REGISTER_METER, $meter->id(), 'register-meter-'.$version,
+                ConfigureFunding::meterInput($version, $meter)),
+            $version, $meter,
         ));
     }
 
@@ -252,12 +289,22 @@ final class QuotaFixture implements BillingRouteSupport
         return $id;
     }
 
-    public function reserve(string $school, string $work, string $maximum): ReservationReceipt
+    public function reserve(string $school, string $work, string $maximum, ?string $meter = null): ReservationReceipt
+    {
+        $meter ??= $this->meter;
+        $query = $this->query($school);
+        $identity = $this->identity($query, ReserveUsage::ACTION, $work, ReserveUsage::input($query, $meter, $maximum));
+
+        return $this->app->make(ReserveUsage::class)->reserve($identity, $query, $meter, $maximum);
+    }
+
+    public function release(string $school, string $work, ReservationReceipt $hold): ReservationReceipt
     {
         $query = $this->query($school);
-        $identity = $this->identity($query, ReserveUsage::ACTION, $work, ReserveUsage::input($query, $this->meter, $maximum));
+        $args = [$hold->reservationId, $hold->stateVersion, $hold->fence];
+        $identity = $this->identity($query, DispatchReservation::RELEASE, "release-$work", DispatchReservation::input($query, ...$args));
 
-        return $this->app->make(ReserveUsage::class)->reserve($identity, $query, $this->meter, $maximum);
+        return $this->app->make(DispatchReservation::class)->release($identity, $query, ...$args);
     }
 
     public function dispatch(string $school, string $work, ReservationReceipt $hold): ReservationReceipt
@@ -331,5 +378,101 @@ final class QuotaFixture implements BillingRouteSupport
         if ($expected !== $actual) {
             throw new RuntimeException($step.' expected '.var_export($expected, true).' but got '.var_export($actual, true));
         }
+    }
+}
+
+final class ConsumerData
+{
+    public const string E35 = 'tariffler.e3.5.v1';
+
+    public static function ref(string $type, string $id): Ref
+    {
+        return new Ref('fixture', $type, $id);
+    }
+
+    public static function space(string $id): array
+    {
+        return [
+            'id' => $id, 'seller_namespace' => 'fixture', 'seller_type' => 'seller',
+            'seller_external_id' => $id, 'environment' => 'test', 'namespace' => 'fixture', 'space_key' => $id,
+        ];
+    }
+
+    public static function school(string $space, string $school): AccessQuery
+    {
+        $subject = self::ref('school', $school);
+
+        return new AccessQuery(self::ref('space', $space), $subject, $subject, 'tokens', 'school');
+    }
+}
+
+final class ConsumerClock implements ClockInterface
+{
+    private DateTimeImmutable $instant;
+
+    public function __construct(DateTimeImmutable $instant)
+    {
+        $this->set($instant);
+    }
+
+    public function now(): DateTimeImmutable
+    {
+        return $this->instant;
+    }
+
+    public function set(DateTimeImmutable $instant): void
+    {
+        $this->instant = $instant->setTimezone(new DateTimeZone('UTC'));
+    }
+
+    public function advance(string $interval): void
+    {
+        $this->set($this->instant->modify($interval));
+    }
+}
+
+final class ConsumerAuthority implements AuthorityVerifier
+{
+    private array $relationships = [];
+
+    private array $denied = [];
+
+    private array $digests = [];
+
+    public function __construct(private readonly ClockInterface $clock) {}
+
+    public function grant(AccessQuery $query, Ref $authority, Ref $stream, Ref $subject): void
+    {
+        $this->relationships[self::pair($query)][] = [$authority, $stream, $subject];
+    }
+
+    public function revoke(AccessQuery $query): void
+    {
+        $this->denied[self::pair($query)] = true;
+    }
+
+    public function bind(CommandIdentity $command, AccessQuery $query): void
+    {
+        $this->digests[self::pair($query)][$command->kind][$command->operationKey] = $command->inputDigest;
+    }
+
+    public function verify(AccessQuery $query, string $action, ?string $operationKey = null): AuthorityProof
+    {
+        $pair = self::pair($query);
+        $now = $query->knownAt ?? $this->clock->now();
+        $outcome = isset($this->denied[$pair]) ? EvidenceOutcome::Deny : EvidenceOutcome::Allow;
+        $digests = $this->digests[$pair][$action] ?? [];
+        $digest = $operationKey === null ? null : ($digests[$operationKey] ?? null);
+        $evidences = [];
+        foreach ($this->relationships[$pair] ?? [] as [$authority, $stream, $subject]) {
+            $evidences[] = new AuthorityEvidence($authority, $stream, $subject, 1, 1, $now, $now->modify('+5 minutes'), $action, $outcome, $digest);
+        }
+
+        return new AuthorityProof($action, $query->actor, $query->beneficiary, $query->serviceContext, $operationKey, $evidences);
+    }
+
+    private static function pair(AccessQuery $query): string
+    {
+        return CanonicalJson::encode([$query->space, $query->actor, $query->beneficiary]);
     }
 }

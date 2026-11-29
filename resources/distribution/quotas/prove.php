@@ -2,76 +2,22 @@
 
 declare(strict_types=1);
 
-use Composer\InstalledVersions;
-use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Foundation\Application;
-use Packman\Plugins\Contracts\Registry\PluginInspector;
-use Tariffler\Core\Access\DecideAccess;
-use Tariffler\Quotas\Usage\ReserveUsage;
 use Tariffler\Quotas\Usage\SettleUsage;
-use Tariffler\Sponsorship\Coverage\DelegatedCoverage;
-use Tariffler\Testkit\ScenarioFixtures;
+use Tariffler\Tests\Consumer\ConsumerData;
 use Tariffler\Tests\Consumer\QuotaFixture as Check;
 use Tariffler\Tests\Consumer\QuotaSandbox;
 use Tariffler\Tests\Consumer\QuotaScenarios;
 
-$loader = require __DIR__.'/vendor/autoload.php';
-$loader->addPsr4('Tariffler\\Testkit\\', __DIR__.'/fixture-testkit');
 require __DIR__.'/QuotaFixture.php';
-require __DIR__.'/QuotaSandbox.php';
 require __DIR__.'/QuotaScenarios.php';
 
-$profile = $argv[1] ?? 'quotas';
-$sponsored = $profile === 'sponsored-quotas';
-$app = Application::configure(__DIR__)->withExceptions()->create();
-$app->make(Kernel::class)->bootstrap();
-set_exception_handler(static function (Throwable $error): never {
-    fwrite(STDERR, (string) $error.PHP_EOL);
-    exit(1);
-});
-
-$packages = [
-    'tariffler' => [DecideAccess::class],
-    'tariffler-quotas' => [ReserveUsage::class, SettleUsage::class],
-];
-if ($sponsored) {
-    $packages['tariffler-sponsorship'] = [DelegatedCoverage::class];
-}
-$installed = array_values(array_filter(InstalledVersions::getInstalledPackages(),
-    static fn (string $package): bool => $package === 'axiomasoft/tariffler' || str_starts_with($package, 'axiomasoft/tariffler-')));
-$expected = array_map(static fn (string $package): string => 'axiomasoft/'.$package, array_keys($packages));
-sort($installed);
-sort($expected);
-Check::same($expected, $installed, 'Installed package matrix');
-Check::same($sponsored, class_exists(DelegatedCoverage::class), 'Sponsorship autoload availability');
-
-$origins = [];
-foreach ($packages as $name => $classes) {
-    $package = 'axiomasoft/'.$name;
-    $vendor = realpath(InstalledVersions::getInstallPath($package));
-    Check::same(realpath(__DIR__).'/vendor/'.$package, $vendor, 'Composer installation path');
-    Check::same(false, is_link(__DIR__.'/vendor/'.$package), 'Archive installation');
-    Check::same('0.1.0', InstalledVersions::getPrettyVersion($package), 'Package version');
-    foreach ($classes as $class) {
-        $path = realpath((new ReflectionClass($class))->getFileName());
-        Check::same(true, str_starts_with($path, $vendor.'/'), 'Reflection origin for '.$class);
-        $origins[$package]['classes'][$class] = substr($path, strlen(__DIR__) + 1);
-    }
-    $origins[$package]['vendor'] = substr($vendor, strlen(__DIR__) + 1);
-    $origins[$package]['version'] = InstalledVersions::getPrettyVersion($package);
-}
-$plugins = array_column($app->make(PluginInspector::class)->describe(), 'id');
-Check::same(true, in_array('tariffler.quotas', $plugins, true), 'Quotas discovered through Packman');
-Check::same($sponsored, in_array('tariffler.sponsorship', $plugins, true), 'Sponsorship profile discovery');
-
-$sandbox = new QuotaSandbox;
-try {
-    $sandbox->open();
+return static function (Application $app, QuotaSandbox $sandbox, string $profile): array {
+    $sponsored = $profile === 'runtime-all';
     $scenarios = new QuotaScenarios($app, $sandbox, $sponsored);
     $proof = [
-        'fixture' => ScenarioFixtures::E35,
-        'profile' => $sponsored ? 'core+sponsorship+quotas' : 'core+quotas',
-        'packages' => $origins,
+        'call' => SettleUsage::class.'::settle',
+        'fixture' => ConsumerData::E35,
         'self_pay' => $scenarios->direct(),
         'shared' => $scenarios->shared(),
         'replacements' => $scenarios->replacements(),
@@ -92,7 +38,5 @@ try {
         $proof['tranche'] = $scenarios->tranche();
     }
 
-    echo json_encode($proof, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR).PHP_EOL;
-} finally {
-    $sandbox->close();
-}
+    return $proof;
+};

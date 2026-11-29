@@ -2,96 +2,114 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+dist=${TARIFFLER_DIST:-$root/build/dist}
 candidate=$(mktemp -d /tmp/tariffler-consumer.XXXXXXXX)
-server=
-trap 'if [[ -n $server ]]; then kill "$server" 2>/dev/null || true; fi; rm -rf "$candidate"' EXIT
+trap 'rm -rf "$candidate"' EXIT
+mkdir "$candidate/feed"
+cp -- "$dist/packages.json" "$dist/"*.zip "$candidate/feed/"
+cmp -- "$dist/packages.json" "$candidate/feed/packages.json"
+feed="$candidate/feed"
+index="$candidate/composer-packages.json"
+php "$root/scripts/verify-dist.php" "$feed" "$index" >/dev/null
 
-if [[ ! -v TARIFFLER_DIST ]]; then
-    TARIFFLER_DIST="$candidate/dist" php "$root/scripts/build-dist.php"
-fi
+export COMPOSER=composer.json COMPOSER_HOME="$candidate/composer"
+export COMPOSER_CACHE_DIR="${COMPOSER_CACHE_DIR:-$candidate/cache}"
+unset COMPOSER_VENDOR_DIR COMPOSER_NO_DEV
 
-dist=${TARIFFLER_DIST-$candidate/dist}
-mkdir "$candidate/feed" "$candidate/received"
-cp -- "$dist/packages.json" "$dist"/tariffler-*.zip "$candidate/feed/"
-
-python3 -u -m http.server 0 --bind 127.0.0.1 --directory "$candidate/feed" >"$candidate/http.log" 2>&1 &
-server=$!
-port=
-for ((attempt = 0; attempt < 50; attempt++)); do
-    if [[ -s $candidate/http.log ]] && read -r line <"$candidate/http.log" &&
-        [[ $line =~ Serving\ HTTP\ on\ 127\.0\.0\.1\ port\ ([0-9]+) ]]; then
-        port=${BASH_REMATCH[1]}
-        break
-    fi
-    sleep 0.1
-done
-if [[ -z $port ]]; then
-    cat "$candidate/http.log" >&2
-    exit 1
-fi
-
-feed="http://127.0.0.1:$port"
-for file in "$candidate/feed/"*; do
-    name=${file##*/}
-    curl --noproxy 127.0.0.1 --fail --silent --show-error "$feed/$name" --output "$candidate/received/$name"
-done
-cmp -- "$dist/packages.json" "$candidate/received/packages.json"
-index=$(php "$root/scripts/verify-dist.php" "$candidate/received")
-sha256sum "$candidate/received"/tariffler-*.zip
-
-prove_profile() (
-    profile=$1
-    shift
-    workspace="$candidate/$profile"
-    mkdir -p "$workspace/bootstrap/cache"
-    if [[ $profile == quotas || $profile == sponsored-quotas ]]; then
-        cp "$root/resources/distribution/core/composer.json" "$workspace/"
-        cp "$root/resources/distribution/quotas/prove.php" "$workspace/"
-        cp "$root/tests/Consumer/"{QuotaFixture,QuotaSandbox,QuotaScenarios}.php "$workspace/"
-        cp -R "$root/packages/testkit/src" "$workspace/fixture-testkit"
-        cp "$root/packages/quotas/tests/Delivery/s12-evidence.json" "$workspace/e34-receipt.json"
-        if [[ $profile == sponsored-quotas ]]; then
-            cp "$root/packages/sponsorship/tests/Coverage/expected-decisions.json" "$workspace/e23-receipt.json"
-        fi
-    else
-        cp "$root/resources/distribution/$profile/"{composer.json,prove.php} "$workspace/"
-    fi
-    if [[ $profile == sponsorship ]]; then
-        cp "$root/tests/Consumer/SponsorshipApplication.php" "$workspace/"
-    fi
-    cd "$workspace"
-
-    export COMPOSER=composer.json COMPOSER_HOME="$candidate/composer" COMPOSER_CACHE_DIR="${COMPOSER_CACHE_DIR:-$candidate/cache}"
-    composer config repositories.tariffler-dist composer "$index"
-    require=(composer require "$@" --update-no-dev --no-interaction --prefer-dist --no-progress)
+install() {
+    php "$root/scripts/verify-dist.php" "$feed" >/dev/null
+    local attempt status
     for ((attempt = 1; ; attempt++)); do
         status=0
-        "${require[@]}" || status=$?
-        printf '%s -> exit %d\n' "${require[*]}" "$status"
+        composer require "$@" --no-interaction --prefer-dist --no-progress || status=$?
+        printf 'composer require %s -> exit %d\n' "$*" "$status" >&2
         if (( status == 0 )); then
             break
         fi
-        # Composer reports transport failures with exit 100.
         if (( status != 100 || attempt == 4 )); then
-            exit "$status"
+            return "$status"
         fi
         printf 'Retrying Composer after a transport failure in %d second(s).\n' "$attempt" >&2
         sleep "$attempt"
-        php "$root/scripts/verify-dist.php" "$candidate/received" >/dev/null
+        php "$root/scripts/verify-dist.php" "$feed" >/dev/null
     done
-    php prove.php "$profile"
+}
+
+prove_profile() (
+    profile=$1
+    workspace="$candidate/$profile"
+    mkdir -p "$workspace/bootstrap/cache"
+    cp "$root/resources/distribution/core/composer.json" "$workspace/"
+    cp "$root/tests/Consumer/"{ArchiveApplication,QuotaSandbox,prove-installation}.php "$workspace/"
+    cd "$workspace"
+    composer config repositories.tariffler-dist composer "$index"
+    core=axiomasoft/tariffler:0.1.0
+    quotas=axiomasoft/tariffler-quotas:0.1.0
+    sponsorship=axiomasoft/tariffler-sponsorship:0.1.0
+    meter=tariffler-example/tariffler-external-meter
+    case $profile in
+        core|dev-testkit)
+            cp "$root/resources/distribution/core/prove.php" .
+            if [[ $profile == dev-testkit ]]; then
+                composer require "$core" --no-update --no-interaction
+                install --dev axiomasoft/tariffler-testkit:0.1.0
+            else
+                install --update-no-dev "$core"
+            fi
+            ;;
+        core+sponsorship)
+            cp "$root/resources/distribution/sponsorship/prove.php" "$root/tests/Consumer/SponsorshipApplication.php" .
+            install --update-no-dev "$core" "$sponsorship"
+            ;;
+        core+quotas|runtime-all)
+            cp "$root/resources/distribution/quotas/prove.php" "$root/tests/Consumer/"{QuotaFixture,QuotaScenarios}.php .
+            cp "$root/packages/quotas/tests/Delivery/s12-evidence.json" e34-receipt.json
+            requirements=("$core" "$quotas")
+            if [[ $profile == runtime-all ]]; then
+                requirements+=("$sponsorship")
+                cp "$root/packages/sponsorship/tests/Coverage/expected-decisions.json" e23-receipt.json
+            fi
+            install --update-no-dev "${requirements[@]}"
+            ;;
+        external-meter)
+            cp "$root/tests/Consumer/"{QuotaFixture,ExternalMeterUpgrade}.php .
+            install --update-no-dev "$core" "$quotas" "$meter:1.0.0"
+            ;;
+    esac
+
+    TARIFFLER_COMPOSER_VERSION=$(composer --version --no-ansi | awk '/^Composer version / {print $3}')
+    export TARIFFLER_COMPOSER_VERSION
+    test -n "$TARIFFLER_COMPOSER_VERSION"
+    if [[ $profile == external-meter ]]; then
+        schema="quota_consumer_$(php -r 'echo bin2hex(random_bytes(8));')"
+        php prove-installation.php "$profile" "$feed" before "$schema"
+        trap 'php prove-installation.php "$profile" "$feed" cleanup "$schema"' EXIT
+        install --update-no-dev "$meter:2.0.0"
+        if php prove-installation.php "$profile" "$feed" retire "$schema" >retirement.log 2>&1 ||
+            ! grep -Fq 'Cannot retire meter@1 while its snapshots are retained.' retirement.log; then
+            cat retirement.log >&2
+            return 1
+        fi
+        php prove-installation.php "$profile" "$feed" after "$schema"
+        trap - EXIT
+    else
+        php prove-installation.php "$profile" "$feed"
+    fi
+    cat row.json
 )
 
 case ${1:-all} in
-    core) prove_profile core axiomasoft/tariffler:0.1.0 ;;
-    quotas) prove_profile quotas axiomasoft/tariffler:0.1.0 axiomasoft/tariffler-quotas:0.1.0 ;;
-    sponsored-quotas) prove_profile sponsored-quotas axiomasoft/tariffler:0.1.0 axiomasoft/tariffler-sponsorship:0.1.0 axiomasoft/tariffler-quotas:0.1.0 ;;
-    sponsorship) prove_profile sponsorship axiomasoft/tariffler-sponsorship:0.1.0 ;;
-    all)
-        prove_profile core axiomasoft/tariffler:0.1.0
-        prove_profile quotas axiomasoft/tariffler:0.1.0 axiomasoft/tariffler-quotas:0.1.0
-        prove_profile sponsorship axiomasoft/tariffler-sponsorship:0.1.0
-        prove_profile sponsored-quotas axiomasoft/tariffler:0.1.0 axiomasoft/tariffler-sponsorship:0.1.0 axiomasoft/tariffler-quotas:0.1.0
-        ;;
+    all) profiles=(core core+sponsorship core+quotas runtime-all external-meter dev-testkit) ;;
+    core|core+sponsorship|core+quotas|runtime-all|external-meter|dev-testkit) profiles=("$1") ;;
+    sponsorship) profiles=(core+sponsorship) ;;
+    quotas) profiles=(core+quotas) ;;
+    sponsored-quotas) profiles=(runtime-all) ;;
     *) printf 'Unknown consumer profile: %s\n' "$1" >&2; exit 2 ;;
 esac
+for profile in "${profiles[@]}"; do
+    prove_profile "$profile"
+done
+if [[ -n ${TARIFFLER_CONSUMER_REPORT:-} ]]; then
+    python3 -c 'import json, sys; print(json.dumps([json.load(open(path)) for path in sys.argv[1:]], indent=2))' \
+        "$candidate/"*/row.json >"$TARIFFLER_CONSUMER_REPORT"
+fi
