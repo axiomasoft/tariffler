@@ -6,6 +6,7 @@ namespace Tariffler\Sponsorship\Tests\Coverage;
 
 use DateTimeImmutable;
 use Illuminate\Database\PostgresConnection;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Str;
@@ -26,9 +27,11 @@ use Tariffler\Sponsorship\Coverage\CoverageEdge;
 use Tariffler\Sponsorship\Coverage\CoveragePeriod;
 use Tariffler\Sponsorship\Coverage\SetCoverage;
 use Tariffler\Sponsorship\SponsorshipServiceProvider;
+use Tariffler\Tests\Access\AccessReadProbe;
 use Tariffler\Tests\Consumer\SponsorshipApplication;
 
 require_once dirname(__DIR__, 4).'/tests/Consumer/SponsorshipApplication.php';
+require_once dirname(__DIR__, 3).'/core/tests/Access/Fixtures/AccessReadProbe.php';
 
 final class CoveragePostgresTest extends TestCase
 {
@@ -39,6 +42,8 @@ final class CoveragePostgresTest extends TestCase
     private string $schema;
 
     private SponsorshipApplication $fixture;
+
+    private AccessReadProbe $reads;
 
     private Ref $ministry;
 
@@ -65,10 +70,130 @@ final class CoveragePostgresTest extends TestCase
             $connection->selectOne("SELECT set_config('search_path', ?, false)", [$this->schema], false);
         }
         self::assertSame(0, Artisan::call('migrate', ['--database' => 'pgsql::direct', '--force' => true]), Artisan::output());
+        foreach (['trf_pools', 'trf_consents', 'trf_reservations', 'trf_outbox'] as $table) {
+            self::assertFalse($this->database->getSchemaBuilder()->hasTable($table));
+        }
+        $this->reads = new AccessReadProbe($this->database->getTablePrefix());
         $this->fixture = new SponsorshipApplication($this->app);
         $this->ministry = new Ref('test', 'ministry', 'M1');
         $this->school = new Ref('test', 'school', 'B');
         $this->student = new Ref('test', 'student', 'studying');
+    }
+
+    public function test_s2_a_subject_revocation_preserves_the_other_adult_and_authorized_history(): void
+    {
+        $adultA = new Ref('test', 'adult', 'A');
+        $adultB = new Ref('test', 'adult', 'B');
+        $familyA = new Ref('test', 'family', 'A');
+        $familyB = new Ref('test', 'family', 'B');
+        $childA1 = new Ref('test', 'student', 'A1');
+        $childA2 = new Ref('test', 'student', 'A2');
+        $childB = new Ref('test', 'student', 'B1');
+        $basisA = new Ref('test', 'basis', 'home-A');
+        $basisB = new Ref('test', 'basis', 'home-B');
+        $rootA = $this->fixture->assignment($familyA, context: 'home');
+        $rootB = $this->fixture->assignment($familyB, context: 'home');
+        foreach ([[$adultA, $childA1], [$adultA, $childA2], [$adultB, $childA1], [$adultB, $childB]] as [$adult, $child]) {
+            $this->fixture->grantAccess($adult, $child, DecideAccess::ACTION, ExplainAccess::ACTION,
+                ExplainAccess::DETAILS, ExplainAccess::FUNDING, ExplainAccess::EVIDENCE);
+        }
+        foreach ([[$childA1, $familyA, $rootA, $basisA], [$childA2, $familyA, $rootA, $basisA], [$childB, $familyB, $rootB, $basisB]] as [$child, $family, $root, $basis]) {
+            $key = 'home-'.$child->externalId;
+            $position = $this->fixture->set($key, new CoverageEdge(
+                $root, $family, $child, $this->fixture->grantRelationship($key),
+                'home', SponsorshipApplication::FEATURE, includedBasis: $basis,
+            ));
+            $this->fixture->requireResult($position);
+        }
+
+        $decide = $this->app->make(DecideAccess::class);
+        $explain = $this->app->make(ExplainAccess::class);
+        $query = $this->fixture->query($childA1, context: 'home', actor: $adultA, viewer: $adultB);
+        $before = $this->reads->decision(fn () => $explain->explain($query), searchesCoverage: true);
+        self::assertRoute($before, ['allow', 'delegated', 'home-A1', 'home-A', null, null]);
+        self::assertSame($rootA, $before->assignmentId);
+        self::assertSame(['terms_digest', 'coverage_candidates'], array_keys($before->metadata));
+        self::assertNotEmpty($before->verifiedEvidences);
+
+        $this->fixture->revokeAccess($adultA, $childA1, DecideAccess::ACTION);
+        $this->fixture->revokeAccess($adultA, $childA1, ExplainAccess::ACTION);
+        self::assertRoute($this->reads->decision(fn () => $decide->decide($query), searchesCoverage: false), ['deny', 'authority_revoked']);
+        self::assertRoute($this->reads->decision(fn () => $explain->explain($query), searchesCoverage: false), ['deny', 'authority_revoked']);
+        foreach ([
+            [$childA2, $adultA, 'home-A2', 'home-A', $rootA],
+            [$childA1, $adultB, 'home-A1', 'home-A', $rootA],
+            [$childB, $adultB, 'home-B1', 'home-B', $rootB],
+        ] as [$child, $adult, $selector, $basis, $root]) {
+            $allowed = $this->reads->decision(fn () => $decide->decide(
+                $this->fixture->query($child, context: 'home', actor: $adult),
+            ), searchesCoverage: true);
+            self::assertRoute($allowed, ['allow', 'delegated', $selector, $basis]);
+            self::assertSame($root, $allowed->assignmentId);
+        }
+        self::assertRoute($this->reads->decision(fn () => $decide->decide(
+            $this->fixture->query($childB, context: 'home', actor: $adultA),
+        ), searchesCoverage: false), ['unresolved', 'authority_unavailable']);
+
+        $this->fixture->historicalCheckedAt = $position->recordedAt;
+        $historical = $this->reads->decision(fn () => $explain->explain(
+            $this->fixture->query($childA1, knownEpoch: $position->policyEpoch, context: 'home', actor: $adultA, viewer: $adultB),
+        ), searchesCoverage: true);
+        self::assertRoute($historical, ['allow', 'delegated', 'home-A1', 'home-A']);
+        self::assertSame($before->termId, $historical->termId);
+        self::assertSame($before->assignmentRevisionId, $historical->assignmentRevisionId);
+        self::assertSame($before->metadata['terms_digest'], $historical->metadata['terms_digest']);
+        self::assertSame($before->termId, $historical->metadata['coverage_candidates'][0]['candidate']->ruleRef);
+        self::assertNotEmpty($historical->verifiedEvidences);
+        $revoked = $this->reads->decision(fn () => $explain->explain(
+            $this->fixture->query($childA1, knownEpoch: $position->policyEpoch, context: 'home', actor: $adultA, viewer: $adultA),
+        ), searchesCoverage: false);
+        self::assertRoute($revoked, ['deny', 'authority_revoked']);
+        self::assertEquals(new CoverageDecision(DecisionOutcome::Deny, DecisionReason::AuthorityRevoked), $revoked);
+    }
+
+    public function test_s5_missing_context_is_unresolved_at_every_assignment_cardinality(): void
+    {
+        $this->fixture = new SponsorshipApplication($this->app, requiresContext: true);
+        $adult = new Ref('test', 'adult', 'A');
+        $this->fixture->grantAccess($adult, $this->student, DecideAccess::ACTION);
+        $v1 = $this->database->table('trf_plan_versions')->where('space_id', $this->fixture->space->externalId)->value('id');
+        $v2 = $this->fixture->publishDefinition((string) Str::uuid(), 2, requiresContext: true);
+        $decide = $this->app->make(DecideAccess::class);
+        $explain = $this->app->make(ExplainAccess::class);
+        $missing = $this->fixture->query($this->student, context: null, actor: $adult);
+        $expected = [];
+
+        foreach ([0 => null, 1 => 'home', 2 => 'school'] as $count => $context) {
+            if ($context !== null) {
+                $version = $context === 'home' ? $v1 : $v2;
+                $assignment = $this->fixture->assignment($this->student, FundingMode::Direct,
+                    new Ref('test', 'basis', "direct-$context"), $this->student, context: $context, version: $version);
+                $expected[$context] = [$assignment, $version];
+            }
+            self::assertSame($count, $this->database->table('trf_assignments')->where('space_id', $this->fixture->space->externalId)->count());
+            $decision = $this->reads->decision(fn () => $decide->decide($missing), searchesCoverage: false);
+            self::assertRoute($decision, ['unresolved', 'context_required']);
+            self::assertEquals(new CoverageDecision(DecisionOutcome::Unresolved, DecisionReason::ContextRequired,
+                policyEpoch: $decision->policyEpoch), $decision);
+        }
+        foreach ($expected as $context => [$assignment, $version]) {
+            $query = $this->fixture->query($this->student, context: $context, actor: $adult);
+            $decided = $this->reads->decision(fn () => $decide->decide($query));
+            $explicit = $this->reads->decision(fn () => $explain->explain($query));
+            $basis = "direct-$context";
+            self::assertRoute($explicit, ['allow', 'allowed', 'direct', $basis, $basis, $this->student->externalId]);
+            self::assertRoute($decided, ['allow', 'allowed', 'direct', $basis, $basis, $this->student->externalId]);
+            self::assertSame($assignment, $explicit->assignmentId);
+            self::assertSame($version, $explicit->planVersionId);
+            self::assertSame($version, $explicit->originVersionId);
+            $term = $this->database->table('trf_plan_terms')->where('space_id', $this->fixture->space->externalId)
+                ->where('version_id', $version)->where('feature_key', SponsorshipApplication::FEATURE)->value('id');
+            self::assertSame($term, $explicit->termId);
+            self::assertSame($version, $decided->planVersionId);
+            self::assertSame($term, $decided->termId);
+            self::assertSame('selected', $explicit->metadata['coverage_candidates'][0]['disposition']);
+            self::assertSame($term, $explicit->metadata['coverage_candidates'][0]['candidate']->ruleRef);
+        }
     }
 
     protected function tearDown(): void
@@ -87,11 +212,14 @@ final class CoveragePostgresTest extends TestCase
         $root = $this->fixture->assignment($this->ministry);
         $budget = new Ref('test', 'basis', 'ministry-budget');
         $contract = new Ref('test', 'basis', 'school-contract');
+        $schoolA = new Ref('test', 'school', 'A');
+        $this->save('school-A', $this->edge($root, $this->ministry, $schoolA, 'school-A', included: $budget));
         $this->save('mixed', $this->edge($root, $this->ministry, $this->school, 'mixed', included: $budget, overage: $contract, payer: $this->school));
         $this->save('general', new CoverageEdge($root, $this->ministry, $this->school, $this->fixture->grantRelationship('general'), priority: -100));
 
         $query = $this->fixture->query($this->school);
-        $decide = $this->app->make(DecideAccess::class)->decide($query);
+        $decideAccess = $this->app->make(DecideAccess::class);
+        $decide = $this->reads->decision(fn () => $decideAccess->decide($query), searchesCoverage: true);
         self::assertSame(DecisionOutcome::Allow, $decide->outcome);
         self::assertSame(DecisionReason::Delegated, $decide->reason);
         self::assertSame($root, $decide->assignmentId);
@@ -101,15 +229,59 @@ final class CoveragePostgresTest extends TestCase
         self::assertArrayNotHasKey('coverage_candidates', $decide->metadata);
 
         $explain = $this->app->make(ExplainAccess::class);
-        $visible = $explain->explain($query);
+        $visible = $this->reads->decision(fn () => $explain->explain($query), searchesCoverage: true);
         $this->assertDecisionExample('mixed', $visible);
 
+        $family = new Ref('test', 'family', 'B');
+        $this->fixture->grantAccess($family, $this->school, ExplainAccess::ACTION);
+        $familyView = $this->reads->decision(fn () => $explain->explain(
+            $this->fixture->query($this->school, viewer: $family),
+        ), searchesCoverage: true);
+        self::assertEquals(new CoverageDecision(DecisionOutcome::Allow, DecisionReason::Delegated), $familyView);
+
+        $this->fixture->grantAccess($schoolA, $schoolA, ExplainAccess::ACTION);
+        $neighborView = $this->reads->decision(fn () => $explain->explain(
+            $this->fixture->query($this->school, viewer: $schoolA),
+        ), searchesCoverage: false);
+        self::assertEquals(new CoverageDecision(DecisionOutcome::Unresolved, DecisionReason::AuthorityUnavailable), $neighborView);
+
         $this->fixture->denyActions = [ExplainAccess::FUNDING, ExplainAccess::EVIDENCE];
-        $redacted = $explain->explain($query);
-        self::assertSame(DecisionReason::Delegated, $redacted->reason);
-        self::assertNull($redacted->payerRef);
+        $redacted = $this->reads->decision(fn () => $explain->explain($query), searchesCoverage: true);
+        self::assertRoute($redacted, ['allow', 'delegated']);
+        self::assertSame($visible->termId, $redacted->termId);
+        self::assertNull($redacted->fundingMode);
         self::assertSame([], $redacted->verifiedEvidences);
-        self::assertArrayNotHasKey('coverage_candidates', $redacted->metadata);
+        self::assertSame(['terms_digest'], array_keys($redacted->metadata));
+
+        $schoolAResult = $this->reads->decision(fn () => $decideAccess->decide($this->fixture->query($schoolA)), searchesCoverage: true);
+        self::assertRoute($schoolAResult, ['allow', 'delegated', 'school-A', 'ministry-budget']);
+        self::assertSame($decide->assignmentId, $schoolAResult->assignmentId);
+        self::assertEquals($decide->includedFunding, $schoolAResult->includedFunding);
+
+        $this->save('mixed', $this->edge($root, $this->ministry, $this->school, 'mixed', included: $budget), 1);
+        $withoutConsent = $this->reads->decision(fn () => $decideAccess->decide($query), searchesCoverage: true);
+        self::assertRoute($withoutConsent, ['allow', 'delegated', 'mixed', 'ministry-budget']);
+        self::assertSame($decide->termId, $withoutConsent->termId);
+    }
+
+    public function test_s4_school_self_pay_short_circuits_a_higher_priority_sponsor(): void
+    {
+        $root = $this->fixture->assignment($this->ministry);
+        $budget = new Ref('test', 'basis', 'ministry-budget');
+        $this->save('ministry', $this->edge($root, $this->ministry, $this->school, 'ministry', priority: -100, included: $budget));
+        $query = $this->fixture->query($this->school);
+        $decide = $this->app->make(DecideAccess::class);
+        self::assertRoute($this->reads->decision(fn () => $decide->decide($query), searchesCoverage: true),
+            ['allow', 'delegated', 'ministry', 'ministry-budget']);
+
+        $ownBasis = new Ref('test', 'basis', 'private-B-contract');
+        $ownPayer = new Ref('test', 'payer', 'private-B');
+        $assignment = $this->fixture->assignment($this->school, FundingMode::SelfPay, $ownBasis, $ownPayer,
+            context: SponsorshipApplication::CONTEXT, priority: 100);
+        $selfPay = $this->reads->decision(fn () => $decide->decide($query), searchesCoverage: false);
+        self::assertRoute($selfPay, ['allow', 'self_pay', 'direct', 'private-B-contract', 'private-B-contract', 'private-B']);
+        self::assertSame(FundingMode::SelfPay, $selfPay->fundingMode);
+        self::assertSame($assignment, $selfPay->assignmentId);
     }
 
     public function test_closest_path_wins_and_self_pay_and_local_block_take_precedence(): void
@@ -140,12 +312,70 @@ final class CoveragePostgresTest extends TestCase
         );
         self::assertNull($blocked->rejection);
         $schoolQuery = $this->fixture->query($this->school);
-        self::assertSame(DecisionReason::LocalBlock, $decide->decide($schoolQuery)->reason);
+        self::assertRoute($this->reads->decision(fn () => $decide->decide($schoolQuery), searchesCoverage: false), ['deny', 'local_block']);
 
         $other = new Ref('test', 'ministry', 'M2');
         $otherRoot = $this->fixture->assignment($other);
         $this->save('ministry', $this->edge($otherRoot, $other, $this->school, 'ministry-2'), 1);
-        self::assertSame(DecisionReason::LocalBlock, $decide->decide($schoolQuery)->reason);
+        self::assertRoute($this->reads->decision(fn () => $decide->decide($schoolQuery), searchesCoverage: false), ['deny', 'local_block']);
+
+        $schoolA = new Ref('test', 'school', 'A');
+        $edge = $this->edge($otherRoot, $other, $schoolA, 'second-school');
+        $position = $this->fixture->set('second-school', $edge);
+        $this->fixture->requireResult($position);
+        $schoolAQuery = $this->fixture->query($schoolA);
+        $before = $this->reads->decision(fn () => $decide->decide($schoolAQuery), searchesCoverage: true);
+        $correctedVersion = $this->fixture->publishDefinition((string) Str::uuid(), 2, requiresContext: false);
+        $corrected = $this->fixture->assignment(
+            $other, version: $correctedVersion, from: new DateTimeImmutable('2026-10-03T00:00:00Z'),
+            until: new DateTimeImmutable('2026-10-07T00:00:00Z'), revision: 1,
+        );
+        self::assertSame($otherRoot, $corrected);
+        $after = $this->reads->decision(fn () => $decide->decide($schoolAQuery), searchesCoverage: true);
+        self::assertRoute($after, ['allow', 'delegated', 'second-school']);
+        self::assertSame($otherRoot, $after->assignmentId);
+        self::assertSame($correctedVersion, $after->planVersionId);
+        self::assertNotSame($before->assignmentRevisionId, $after->assignmentRevisionId);
+        foreach (['2026-10-02T23:59:59Z', '2026-10-07T00:00:00Z'] as $at) {
+            $outside = $this->reads->decision(fn () => $decide->decide($this->fixture->query($schoolA, $at)), searchesCoverage: true);
+            self::assertSame($before->planVersionId, $outside->planVersionId);
+        }
+        $this->fixture->historicalCheckedAt = $position->recordedAt;
+        $historical = $this->reads->decision(fn () => $this->app->make(ExplainAccess::class)->explain(
+            $this->fixture->query($schoolA, knownEpoch: $position->policyEpoch),
+        ), searchesCoverage: true);
+        self::assertRoute($historical, ['allow', 'delegated', 'second-school']);
+        self::assertSame($before->planVersionId, $historical->planVersionId);
+        self::assertSame($before->assignmentRevisionId, $historical->assignmentRevisionId);
+        self::assertSame([$otherRoot, $otherRoot], $this->database->table('trf_coverages')
+            ->where('space_id', $this->fixture->space->externalId)->whereIn('coverage_key', ['ministry', 'second-school'])
+            ->whereRaw('upper_inf(known)')->pluck('sponsor_assignment_id')->all());
+        self::assertRoute($this->reads->decision(fn () => $decide->decide($schoolQuery), searchesCoverage: false), ['deny', 'local_block']);
+    }
+
+    public function test_coverage_fk_rejects_a_sponsor_assignment_from_another_space(): void
+    {
+        $root = $this->fixture->assignment($this->ministry);
+        $this->save('school-B', $this->edge($root, $this->ministry, $this->school, 'school-B'));
+        $edge = $this->database->table('trf_coverages')->where('space_id', $this->fixture->space->externalId)
+            ->where('coverage_key', 'school-B');
+        self::assertSame($root, $edge->value('sponsor_assignment_id'));
+        $local = $this->reads->decision(fn () => $this->app->make(DecideAccess::class)->decide($this->fixture->query($this->school)),
+            searchesCoverage: true);
+        self::assertSame($root, $local->assignmentId);
+
+        $foreign = new SponsorshipApplication($this->app);
+        $foreignRoot = $foreign->assignment($this->ministry);
+        self::assertNotSame($this->fixture->space->externalId, $foreign->space->externalId);
+        self::assertRoute($this->reads->decision(fn () => $this->app->make(DecideAccess::class)->decide($foreign->query($this->school)),
+            searchesCoverage: true), ['deny', 'no_rule']);
+        try {
+            (clone $edge)->update(['sponsor_assignment_id' => $foreignRoot]);
+            self::fail('The coverage FK accepted a sponsor assignment from another space.');
+        } catch (QueryException $exception) {
+            self::assertSame('23503', $exception->getCode());
+        }
+        self::assertSame($root, $edge->value('sponsor_assignment_id'));
     }
 
     public function test_equal_rank_coalesces_only_equivalent_funding_and_explains_a_tie(): void
@@ -172,8 +402,10 @@ final class CoveragePostgresTest extends TestCase
         $other = new Ref('test', 'ministry', 'M2');
         $otherRoot = $this->fixture->assignment($other);
         $this->save('b', $this->edge($otherRoot, $other, $this->school, 'b', included: $budget, overage: $overage, payer: $other), 2);
-        $tied = $explain->explain($query);
+        $tied = $this->reads->decision(fn () => $explain->explain($query), searchesCoverage: true);
         $this->assertDecisionExample('tie', $tied);
+        self::assertRoute($this->reads->decision(fn () => $this->app->make(DecideAccess::class)->decide($query), searchesCoverage: true),
+            ['unresolved', 'ambiguous_coverage']);
     }
 
     public function test_writes_reject_cycles_and_missing_delegation_and_reads_reject_broken_chains(): void
@@ -305,6 +537,19 @@ final class CoveragePostgresTest extends TestCase
             'overage' => $decision->overageFunding?->externalId,
             'payer' => $decision->payerRef?->externalId,
             'candidates' => $candidates,
+        ]);
+    }
+
+    /** @param list<string|null> $expected Outcome, reason, selector, included basis, overage basis, payer. */
+    private static function assertRoute(CoverageDecision $decision, array $expected): void
+    {
+        self::assertSame(array_pad($expected, 6, null), [
+            $decision->outcome->value,
+            $decision->reason->value,
+            $decision->coverageSelector,
+            $decision->includedFunding?->externalId,
+            $decision->overageFunding?->externalId,
+            $decision->payerRef?->externalId,
         ]);
     }
 }

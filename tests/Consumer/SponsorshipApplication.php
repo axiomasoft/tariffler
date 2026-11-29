@@ -18,6 +18,7 @@ use Tariffler\Core\Data\AccessQuery;
 use Tariffler\Core\Data\AdminProof;
 use Tariffler\Core\Data\AuthorityEvidence;
 use Tariffler\Core\Data\AuthorityProof;
+use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\CatalogResult;
 use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Enums\AuthorityHeadKind;
@@ -61,6 +62,11 @@ final class SponsorshipApplication implements AuthorityVerifier
 
     public ?DateTimeImmutable $historicalCheckedAt = null;
 
+    /** @var array<string, true> Identity grants keyed by actor, beneficiary and action. */
+    private array $accessGrants = [];
+
+    private int $identitySequence = 1;
+
     public function __construct(private readonly Container $app, bool $requiresContext = false)
     {
         $this->space = new Ref('test', 'space', (string) Str::uuid());
@@ -81,9 +87,10 @@ final class SponsorshipApplication implements AuthorityVerifier
         ]);
         $this->version = $this->publishDefinition($this->featureId, 1, $requiresContext);
 
-        $this->import(null);
-        $this->import($this->relationship($this->actor->externalId)->subject);
-        $this->import($this->relationship($this->viewer->externalId)->subject);
+        $this->import($this->relationship('coverage'), stream: true);
+        $this->import($this->relationship($this->actor->externalId));
+        $this->import($this->relationship($this->viewer->externalId));
+        $this->import($this->accessRelationship($this->actor, $this->viewer, DecideAccess::ACTION), stream: true);
         $app->instance(AuthorityVerifier::class, $this);
     }
 
@@ -120,25 +127,55 @@ final class SponsorshipApplication implements AuthorityVerifier
 
     public function grantRelationship(string $key): CoverageRelationship
     {
+        $relationship = $this->relationship($key);
         if (! in_array($key, $this->relations, true)) {
-            $this->import($this->relationship($key)->subject);
+            $this->import($relationship);
             $this->relations[] = $key;
         }
 
-        return $this->relationship($key);
+        return $relationship;
     }
 
-    public function assignment(Ref $owner, FundingMode $mode = FundingMode::None, ?Ref $basis = null, ?Ref $payer = null): string
+    public function grantAccess(Ref $actor, Ref $beneficiary, string ...$actions): void
     {
-        $start = new DateTimeImmutable(self::START);
+        foreach ($actions as $action) {
+            $relationship = $this->accessRelationship($actor, $beneficiary, $action);
+            $this->import($relationship);
+            $this->accessGrants[$relationship->subject->key()] = true;
+        }
+    }
+
+    public function revokeAccess(Ref $actor, Ref $beneficiary, string $action): void
+    {
+        $relationship = $this->accessRelationship($actor, $beneficiary, $action);
+        $sequence = ++$this->identitySequence;
+        $this->import($relationship, stream: true, sequence: $sequence);
+        $this->import($relationship, sequence: $sequence, epoch: 2, blocked: true);
+    }
+
+    public function assignment(
+        Ref $owner,
+        FundingMode $mode = FundingMode::None,
+        ?Ref $basis = null,
+        ?Ref $payer = null,
+        ?string $context = null,
+        ?string $version = null,
+        ?DateTimeImmutable $from = null,
+        ?DateTimeImmutable $until = null,
+        int $revision = 0,
+        int $priority = 0,
+    ): string {
+        $from ??= new DateTimeImmutable(self::START);
+        $version ??= $this->version;
         $evidence = new Ref('test', 'evidence', 'assignment');
-        $key = 'assign-'.$owner->externalId;
-        $input = AssignPlan::input($this->version, $owner, $start, null, $evidence, fundingMode: $mode,
+        $key = 'assign-'.$owner->externalId.($context === null ? '' : '-'.$context);
+        $operation = "$key-$revision";
+        $input = AssignPlan::input($version, $owner, $from, $until, $evidence, $context, priority: $priority, fundingMode: $mode,
             includedBasis: $basis, overageBasis: $basis, payer: $payer);
 
         return $this->requireResult($this->app->make(AssignPlan::class)->assign(
-            $this->space->externalId, $key, $this->version, $owner, $start, null, 0, $key,
-            $this->proof(AssignPlan::ACTION, $key, $key, 0, $input), $evidence, fundingMode: $mode,
+            $this->space->externalId, $key, $version, $owner, $from, $until, $revision, $operation,
+            $this->proof(AssignPlan::ACTION, $key, $operation, $revision, $input), $evidence, $context, priority: $priority, fundingMode: $mode,
             includedBasis: $basis, overageBasis: $basis, payer: $payer,
         ));
     }
@@ -158,9 +195,11 @@ final class SponsorshipApplication implements AuthorityVerifier
         ?int $knownEpoch = null,
         ?string $context = self::CONTEXT,
         ?DateTimeImmutable $knownAt = null,
+        ?Ref $actor = null,
+        ?Ref $viewer = null,
     ): AccessQuery {
-        return new AccessQuery($this->space, $this->actor, $beneficiary, self::FEATURE, $context,
-            new DateTimeImmutable($at), knownAt: $knownAt, knownEpoch: $knownEpoch, viewer: $this->viewer);
+        return new AccessQuery($this->space, $actor ?? $this->actor, $beneficiary, self::FEATURE, $context,
+            new DateTimeImmutable($at), knownAt: $knownAt, knownEpoch: $knownEpoch, viewer: $viewer ?? $this->viewer);
     }
 
     /** @param array<string, mixed> $input */
@@ -179,13 +218,18 @@ final class SponsorshipApplication implements AuthorityVerifier
     {
         $historical = $query->knownEpoch !== null || $query->knownAt !== null;
         $checked = ($historical ? $this->historicalCheckedAt : null) ?? new DateTimeImmutable('-1 second');
-        $subjects = [$query->actor->externalId];
-        if ($action === DecideAccess::ACTION) {
-            array_push($subjects, ...$this->relations);
+        $relationship = $this->accessRelationship($query->actor, $query->beneficiary, $action);
+        $relationships = [];
+        if (isset($this->accessGrants[$relationship->subject->key()])) {
+            $relationships[] = $relationship;
+        } elseif (in_array($query->actor->key(), [$this->actor->key(), $this->viewer->key()], true)) {
+            $relationships[] = $this->relationship($query->actor->externalId);
+        }
+        if ($relationships !== [] && $action === DecideAccess::ACTION) {
+            array_push($relationships, ...array_map($this->relationship(...), $this->relations));
         }
         $evidence = [];
-        foreach ($subjects as $subject) {
-            $relationship = $this->relationship($subject);
+        foreach ($relationships as $relationship) {
             $evidence[] = new AuthorityEvidence(
                 $relationship->authority, $relationship->stream, $relationship->subject, 1, 1,
                 $checked, $checked->modify('+5 minutes'), $action,
@@ -201,18 +245,27 @@ final class SponsorshipApplication implements AuthorityVerifier
         return $result->resultRef ?? throw new RuntimeException('Fixture command failed: '.$result->rejection);
     }
 
-    private function import(?Ref $subject): void
+    private function accessRelationship(Ref $actor, Ref $beneficiary, string $action): CoverageRelationship
     {
-        $relationship = $this->relationship('unused');
+        return new CoverageRelationship(
+            new Ref('test', 'authority', 'identity'),
+            new Ref('test', 'stream', 'family-access'),
+            new Ref('test', 'relationship', hash('sha256', CanonicalJson::encode([$actor, $beneficiary, $action]))),
+        );
+    }
+
+    private function import(CoverageRelationship $relationship, bool $stream = false, int $sequence = 1, int $epoch = 1, bool $blocked = false): void
+    {
         $authority = $relationship->authority;
-        $stream = $relationship->stream;
+        $streamRef = $relationship->stream;
+        $subject = $stream ? null : $relationship->subject;
         $kind = $subject === null ? AuthorityHeadKind::Stream : AuthorityHeadKind::Subject;
-        $resource = ApplyAuthorityChange::resource($authority, $stream, $subject);
-        $key = 'authority-'.($subject?->externalId ?? 'stream');
-        $input = ApplyAuthorityChange::input($authority, $stream, $kind, $subject, 1, 1, false, '1');
+        $resource = ApplyAuthorityChange::resource($authority, $streamRef, $subject);
+        $key = 'authority-'.hash('sha256', $resource)."-$sequence";
+        $input = ApplyAuthorityChange::input($authority, $streamRef, $kind, $subject, $sequence, $epoch, $blocked, '1');
         $receipt = $this->app->make(ApplyAuthorityChange::class)->apply(
-            $this->space->externalId, $authority, $stream, $kind, $subject, 1, 1, false, '1', $key,
-            $this->proof(ApplyAuthorityChange::ACTION, $resource, $key, 1, $input),
+            $this->space->externalId, $authority, $streamRef, $kind, $subject, $sequence, $epoch, $blocked, '1', $key,
+            $this->proof(ApplyAuthorityChange::ACTION, $resource, $key, $sequence, $input),
         );
         if ($receipt->resultCode !== CommandResultCode::Succeeded) {
             throw new RuntimeException('Fixture authority import failed: '.$receipt->resultCode->value);
