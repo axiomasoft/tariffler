@@ -13,6 +13,17 @@ use Tariffler\Core\TarifflerServiceProvider;
 
 require __DIR__.'/vendor/autoload.php';
 
+foreach ([
+    'axiomasoft/tariffler-quotas' => 'Tariffler\\Quotas\\QuotasServiceProvider',
+    'axiomasoft/tariffler-sponsorship' => 'Tariffler\\Sponsorship\\SponsorshipServiceProvider',
+    'axiomasoft/billium' => 'Billium\\BilliumServiceProvider',
+    'filament/filament' => 'Filament\\FilamentServiceProvider',
+] as $package => $provider) {
+    if (InstalledVersions::isInstalled($package) || class_exists($provider)) {
+        throw new RuntimeException("Unexpected optional package in the core-only installation: $package");
+    }
+}
+
 $app = Application::configure(__DIR__)->withExceptions()->create();
 $app->make(Kernel::class)->bootstrap();
 

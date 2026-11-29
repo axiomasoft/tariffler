@@ -10,6 +10,7 @@
             "options": {
                 "versions": {
                     "axiomasoft/tariffler": "dev-main",
+                    "axiomasoft/tariffler-quotas": "dev-main",
                     "axiomasoft/tariffler-sponsorship": "dev-main"
                 }
             }
@@ -23,6 +24,7 @@
     "require": {
         "php": ">=8.4 <8.6",
         "axiomasoft/tariffler": "dev-main as 0.1.0",
+        "axiomasoft/tariffler-quotas": "dev-main",
         "axiomasoft/tariffler-sponsorship": "dev-main"
     },
     "require-dev": {

@@ -1,0 +1,21 @@
+{
+    "name": "axiomasoft/tariffler-quotas",
+    "description": "Meter definitions, funding pools and quota accounting for Tariffler.",
+    "type": "library",
+    "license": "proprietary",
+    "require": {
+        "php": ">=8.4 <8.6",
+        "ext-bcmath": "*",
+        "axiomasoft/packman": "^0.1.2",
+        "axiomasoft/packman-plugins": "^0.1.2",
+        "axiomasoft/tariffler": "^0.1.0 || dev-main",
+        "illuminate/database": "^13.0",
+        "illuminate/support": "^13.0"
+    },
+    "autoload": {
+        "psr-4": {"Tariffler\\Quotas\\": "src/"}
+    },
+    "extra": {
+        "laravel": {"providers": ["Tariffler\\Quotas\\QuotasServiceProvider"]}
+    }
+}

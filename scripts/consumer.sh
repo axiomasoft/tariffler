@@ -44,7 +44,12 @@ prove_profile() (
     shift
     workspace="$candidate/$profile"
     mkdir -p "$workspace/bootstrap/cache"
-    cp "$root/resources/distribution/$profile/"{composer.json,prove.php} "$workspace/"
+    if [[ $profile == quotas ]]; then
+        cp "$root/resources/distribution/core/composer.json" "$workspace/"
+        cp "$root/resources/distribution/quotas/prove.php" "$workspace/"
+    else
+        cp "$root/resources/distribution/$profile/"{composer.json,prove.php} "$workspace/"
+    fi
     if [[ $profile == sponsorship ]]; then
         cp "$root/tests/Consumer/SponsorshipApplication.php" "$workspace/"
     fi
@@ -73,9 +78,11 @@ prove_profile() (
 
 case ${1:-all} in
     core) prove_profile core axiomasoft/tariffler:0.1.0 ;;
+    quotas) prove_profile quotas axiomasoft/tariffler:0.1.0 axiomasoft/tariffler-quotas:0.1.0 ;;
     sponsorship) prove_profile sponsorship axiomasoft/tariffler-sponsorship:0.1.0 ;;
     all)
         prove_profile core axiomasoft/tariffler:0.1.0
+        prove_profile quotas axiomasoft/tariffler:0.1.0 axiomasoft/tariffler-quotas:0.1.0
         prove_profile sponsorship axiomasoft/tariffler-sponsorship:0.1.0
         ;;
     *) printf 'Unknown consumer profile: %s\n' "$1" >&2; exit 2 ;;

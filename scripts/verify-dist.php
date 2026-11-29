@@ -16,7 +16,11 @@ if ($directory === false || ! is_file("$directory/packages.json")) {
 $index = "$directory/packages.json";
 $feed = json_decode(file_get_contents($index), true, flags: JSON_THROW_ON_ERROR);
 $packages = $feed['packages'] ?? [];
-$archiveNames = ['axiomasoft/tariffler' => 'tariffler', 'axiomasoft/tariffler-sponsorship' => 'tariffler-sponsorship'];
+$archiveNames = [
+    'axiomasoft/tariffler' => 'tariffler',
+    'axiomasoft/tariffler-quotas' => 'tariffler-quotas',
+    'axiomasoft/tariffler-sponsorship' => 'tariffler-sponsorship',
+];
 if (! is_array($packages) || ! isset($packages['axiomasoft/tariffler'])
     || array_diff_key($packages, $archiveNames) !== []
 ) {

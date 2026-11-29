@@ -131,7 +131,7 @@ final class AccessPostgresTest extends TestCase
     public function test_s1_core_only_keeps_v1_and_reads_without_writing(): void
     {
         $this->grantAccess();
-        CoreOnlyApplication::assertInstalled($this->app);
+        CoreOnlyApplication::assertConfigured($this->app);
         [$plan, $feature] = $this->catalogFixture(requiresContext: true);
         $v1 = $this->publish($plan, $feature, 1, RuleState::Enabled);
         $assignment = $this->assign('school', $v1, 'school');

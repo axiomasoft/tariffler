@@ -1,0 +1,40 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tariffler\Quotas\Console;
+
+use InvalidArgumentException;
+use stdClass;
+use Tariffler\Quotas\Data\ReservationReceipt;
+use Tariffler\Quotas\Enums\ReservationState;
+use Tariffler\Quotas\Storage\UsageStore;
+use Tariffler\Quotas\Usage\DispatchReservation;
+
+/** A bounded sweep for the host scheduler. Candidate scans run on the primary outside the command transactions. */
+final readonly class SweepReservations
+{
+    public function __construct(private UsageStore $store, private DispatchReservation $dispatch) {}
+
+    /** @return list<ReservationReceipt> */
+    public function __invoke(int $limit = 100): array
+    {
+        if ($limit < 1) {
+            throw new InvalidArgumentException('A sweep batch must have a positive size.');
+        }
+        $db = $this->store->outsideTransaction();
+        /** @var iterable<stdClass&object{space_id: string, id: string, state: string, state_version: int, fence: int}> $candidates */
+        $candidates = $db->table('trf_reservations')->useWritePdo()
+            ->whereIn('state', [ReservationState::Held->value, ReservationState::Dispatching->value])
+            ->whereRaw('lease_until <= statement_timestamp()')->orderBy('lease_until')->orderBy('id')
+            ->limit($limit)->get(['space_id', 'id', 'state', 'state_version', 'fence']);
+        $results = [];
+        foreach ($candidates as $row) {
+            $results[] = $this->dispatch->escalateExpiredDispatch(
+                $row->space_id, $row->id, $row->state_version, $row->fence, ReservationState::from($row->state),
+            );
+        }
+
+        return $results;
+    }
+}

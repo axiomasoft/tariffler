@@ -11,7 +11,11 @@ if (! is_dir($dist) && ! mkdir($dist, 0777, true)) {
 }
 
 $feed = ['packages' => []];
-foreach (['core' => 'tariffler', 'sponsorship' => 'tariffler-sponsorship'] as $package => $archiveName) {
+foreach ([
+    'core' => 'tariffler',
+    'quotas' => 'tariffler-quotas',
+    'sponsorship' => 'tariffler-sponsorship',
+] as $package => $archiveName) {
     $base = "packages/$package";
     $manifest = json_decode(file_get_contents("$root/$base/composer.json"), true, flags: JSON_THROW_ON_ERROR);
     $files = ["$base/composer.json"];
@@ -53,7 +57,7 @@ foreach (['core' => 'tariffler', 'sponsorship' => 'tariffler-sponsorship'] as $p
         $namespacePath = "$base/$namespacePath";
     }
     unset($namespacePath);
-    if (isset($manifest['require']['axiomasoft/tariffler'])) {
+    if ($package === 'sponsorship' && isset($manifest['require']['axiomasoft/tariffler'])) {
         $manifest['require']['axiomasoft/tariffler'] = $version;
     }
     $manifest['dist'] = [

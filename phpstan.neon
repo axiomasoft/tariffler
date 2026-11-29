@@ -4,6 +4,8 @@ parameters:
         - packages/core/src
         - packages/core/config
         - packages/core/database/migrations
+        - packages/quotas/src
+        - packages/quotas/database/migrations
         - packages/sponsorship/src
         - packages/sponsorship/database/migrations
     tmpDir: build/phpstan
