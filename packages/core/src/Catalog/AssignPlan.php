@@ -14,6 +14,7 @@ use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Enums\FundingMode;
 use Tariffler\Core\Enums\PlanVersionState;
 use Tariffler\Core\Storage\CatalogStore;
+use Tariffler\Core\Storage\RefKey;
 
 final readonly class AssignPlan
 {
@@ -45,6 +46,7 @@ final readonly class AssignPlan
         ?Ref $overageBasis = null,
         ?Ref $payer = null,
     ): CatalogResult {
+        $assignmentKey = Ref::normalizeId($assignmentKey);
         $input = self::input(
             $versionId, $subject, $validFrom, $validUntil, $evidenceRef, $serviceContext, $slot, $priority,
             $fundingMode, $agreement, $agreementRevision, $component, $includedBasis, $overageBasis, $payer,
@@ -89,6 +91,7 @@ final readonly class AssignPlan
         string $reason,
         Ref $evidenceRef,
     ): CatalogResult {
+        $assignmentKey = Ref::normalizeId($assignmentKey);
         $input = self::revocationInput($validFrom, $validUntil, $reason, $evidenceRef);
 
         return $this->store->mutate(
@@ -116,8 +119,14 @@ final readonly class AssignPlan
 
     private function assignmentId(PostgresConnection $database, string $spaceId, string $assignmentKey): ?string
     {
-        /** @var string|null */
-        return $database->table('trf_assignments')->where('space_id', $spaceId)->where('assignment_key', $assignmentKey)->value('id');
+        $query = $database->table('trf_assignments')->useWritePdo()->where('space_id', $spaceId);
+        /** @var list<string> $matches */
+        $matches = RefKey::whereId($query, 'assignment_key', $assignmentKey)->limit(2)->pluck('id')->values()->all();
+        if (count($matches) > 1) {
+            throw new CatalogRejection('ambiguous_assignment_key');
+        }
+
+        return $matches[0] ?? null;
     }
 
     /**
@@ -157,7 +166,7 @@ final readonly class AssignPlan
             'subject_ref' => $subject,
             'service_context' => $serviceContext,
             'slot' => $slot,
-            'plan_version_id' => $versionId,
+            'plan_version_id' => Ref::normalizeId($versionId),
             'priority' => $priority,
             'funding_mode' => $fundingMode->value,
             'agreement_ref' => $agreement,

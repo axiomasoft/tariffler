@@ -44,6 +44,7 @@ final readonly class SetOverride
         ?array $value = null,
         int $priority = 0,
     ): CatalogResult {
+        $overrideKey = Ref::normalizeId($overrideKey);
         $input = self::input(
             $target, $featureId, $action, $validFrom, $validUntil, $authorityRef, $evidenceRef,
             $serviceContext, $assignmentId, $value, $priority,
@@ -93,6 +94,7 @@ final readonly class SetOverride
         string $reason,
         Ref $evidenceRef,
     ): CatalogResult {
+        $overrideKey = Ref::normalizeId($overrideKey);
         $input = self::revocationInput($validFrom, $validUntil, $reason, $evidenceRef);
 
         return $this->store->mutate(
@@ -145,9 +147,9 @@ final readonly class SetOverride
             'value' => $rule === null ? null : ['rule_state' => $rule->ruleState->value, 'limit_minor' => $rule->limitMinor],
             'target_ref' => $target,
             'service_context' => $serviceContext,
-            'feature_id' => $featureId,
+            'feature_id' => Ref::normalizeId($featureId),
             'priority' => $priority,
-            'assignment_id' => $assignmentId,
+            'assignment_id' => Ref::normalizeId($assignmentId),
             'action' => $action->value,
             'authority_ref' => $authorityRef,
             'evidence_ref' => $evidenceRef,

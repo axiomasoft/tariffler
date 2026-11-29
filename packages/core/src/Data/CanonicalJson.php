@@ -16,6 +16,28 @@ final class CanonicalJson
         return hash('sha256', self::encode($value));
     }
 
+    public static function commandDigest(mixed $value): string
+    {
+        return self::digest(self::commandValue($value));
+    }
+
+    /** @param array<string, mixed> $body */
+    public static function encodeCommandResult(array $body): string
+    {
+        return self::encodeStoredObject((object) array_map(self::commandValue(...), $body));
+    }
+
+    private static function commandValue(mixed $value): mixed
+    {
+        return match (true) {
+            is_string($value) => Ref::normalizeId($value),
+            is_int($value) && self::number((float) $value) !== (string) $value => (string) $value,
+            is_array($value) => array_map(self::commandValue(...), $value),
+            $value instanceof stdClass => (object) array_map(self::commandValue(...), get_object_vars($value)),
+            default => $value,
+        };
+    }
+
     public static function decodeStoredObject(string $json): stdClass
     {
         $value = json_decode($json, flags: JSON_THROW_ON_ERROR);
@@ -186,7 +208,7 @@ final class CanonicalJson
             // At a power of two the wider upper rounding interval can contain the next decimal candidate.
             if ($rounded < $magnitude) {
                 [$coefficient, $exponent] = explode('e', $candidate, 2);
-                $nextDigits = str_increment(str_replace('.', '', $coefficient));
+                $nextDigits = str_increment($coefficient[0].str_replace('.', '', substr($coefficient, 1)));
                 $next = $nextDigits.'e'.((int) $exponent - $places);
                 if ((float) $next === $magnitude) {
                     return $sign.$next;

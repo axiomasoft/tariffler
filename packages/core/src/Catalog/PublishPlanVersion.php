@@ -8,6 +8,7 @@ use Illuminate\Database\PostgresConnection;
 use Illuminate\Support\Str;
 use Tariffler\Core\Data\AdminProof;
 use Tariffler\Core\Data\CatalogResult;
+use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Enums\PlanVersionState;
 use Tariffler\Core\Storage\CatalogStore;
 
@@ -24,9 +25,11 @@ final readonly class PublishPlanVersion
         string $operationKey,
         AdminProof $adminProof,
     ): CatalogResult {
+        $versionId = Ref::normalizeId($versionId);
+
         return $this->store->mutate(
             $spaceId, $adminProof, self::ACTION, $versionId, $operationKey, $expectedRevision,
-            fn (PostgresConnection $database): array => $this->proofInput($database, $spaceId, $versionId, lock: true),
+            fn (PostgresConnection $database, bool $lock): array => $this->proofInput($database, $spaceId, $versionId, $lock),
             function (PostgresConnection $database, int $epoch, string $recordedAt) use (
                 $spaceId, $versionId, $expectedRevision, $adminProof,
             ): string {

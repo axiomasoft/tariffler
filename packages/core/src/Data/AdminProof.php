@@ -14,16 +14,26 @@ use DateTimeImmutable;
  */
 final readonly class AdminProof
 {
+    public string $spaceId;
+
+    public string $resource;
+
+    public string $operationKey;
+
     public function __construct(
         public Ref $actor,
         public Ref $source,
-        public string $spaceId,
+        string $spaceId,
         public string $action,
-        public string $resource,
-        public string $operationKey,
+        string $resource,
+        string $operationKey,
         public string $inputDigest,
         public DateTimeImmutable $validUntil,
-    ) {}
+    ) {
+        $this->spaceId = Ref::normalizeId($spaceId);
+        $this->resource = Ref::normalizeId($resource);
+        $this->operationKey = Ref::normalizeId($operationKey);
+    }
 
     /** @param array<string, mixed> $input */
     public static function digest(
@@ -36,7 +46,7 @@ final readonly class AdminProof
         int $expectedRevision,
         array $input = [],
     ): string {
-        return CanonicalJson::digest([
+        return CanonicalJson::commandDigest([
             'digest_version' => 1,
             'space_id' => $spaceId,
             'actor' => $actor,

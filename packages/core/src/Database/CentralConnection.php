@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace Tariffler\Core\Database;
 
+use Illuminate\Database\PostgresConnection;
 use Illuminate\Support\Facades\Config;
+use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
+use LogicException;
 
 /** @internal */
 final class CentralConnection
@@ -19,5 +22,19 @@ final class CentralConnection
         }
 
         return $name;
+    }
+
+    public static function database(bool $direct = false): PostgresConnection
+    {
+        $name = self::name();
+        if ($direct) {
+            $name = explode('::', $name, 2)[0].'::direct';
+        }
+        $database = DB::connection($name);
+        if (! $database instanceof PostgresConnection) {
+            throw new LogicException('Tariffler storage requires PostgreSQL.');
+        }
+
+        return $database;
     }
 }

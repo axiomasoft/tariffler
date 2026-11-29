@@ -329,13 +329,14 @@ final class CatalogPostgresTest extends TestCase
         self::assertSame('stale_revision', $publisher->publish(self::SPACE, $draft, $revision, 'publish', $proof)->rejection);
         self::assertSame('draft', $this->versionRow($draft)->state);
         self::assertSame(0, $this->spaceEpoch());
-        self::assertSame(0, $this->database->table('trf_commands')->count());
+        self::assertSame('rejected', $this->database->table('trf_commands')->whereNull('policy_epoch')->sole()->result_code);
 
         $this->database->table('trf_plan_terms')->insert($this->rawTerm($draft, $extra, 'extra'));
         self::assertSame($revision + 2, $this->versionRow($draft)->draft_revision);
         (clone $terms)->where('feature_key', 'extra')->delete();
         self::assertSame($revision + 3, $this->versionRow($draft)->draft_revision);
-        self::assertSame(1, $this->publish($draft, 'publish')->policyEpoch);
+        self::assertSame('idempotency_conflict', $this->publish($draft, 'publish')->rejection);
+        self::assertSame(1, $this->publish($draft, 'publish-revised')->policyEpoch);
         self::assertSame(RuleState::Denied, $this->store->terms(self::SPACE, $draft)['journal']->ruleState);
     }
 
@@ -366,9 +367,9 @@ final class CatalogPostgresTest extends TestCase
         self::assertSame('draft', $this->versionRow($draft)->state);
         self::assertSame([], $this->store->termRows($this->database, self::SPACE, $draft));
         self::assertSame(2, $this->spaceEpoch());
-        self::assertSame(2, $this->database->table('trf_commands')->count());
+        self::assertSame(3, $this->database->table('trf_commands')->count());
 
-        self::assertSame(3, $this->publish($draft, 'publish-draft')->policyEpoch);
+        self::assertSame(3, $this->publish($draft, 'publish-revised-draft')->policyEpoch);
         $term = $this->store->terms(self::SPACE, $draft)['journal'];
         self::assertSame(RuleState::Denied, $term->ruleState);
         self::assertSame($second, $term->originVersionId);
@@ -456,7 +457,9 @@ final class CatalogPostgresTest extends TestCase
         foreach ([$this->draft(1, self::V1), $this->draft(2, self::V2)] as $index => $draft) {
             $source = $index === 0 ? $operatorConsole : $importer;
             $proof = $this->proof(PublishPlanVersion::ACTION, $draft, $key, 1, source: $source);
-            self::assertSame($index + 1, $publisher->publish(self::SPACE, $draft, 1, $key, $proof)->policyEpoch);
+            $result = $publisher->publish(self::SPACE, $draft, 1, $key, $proof);
+            self::assertSame($index + 1, $result->policyEpoch);
+            self::assertEquals($result, $publisher->publish(self::SPACE, $draft, 1, $key, $proof));
 
             $receipt = $this->database->table('trf_commands')->where('space_id', self::SPACE)
                 ->where('command_kind', PublishPlanVersion::ACTION)->where('operation_key', $key)
@@ -471,7 +474,7 @@ final class CatalogPostgresTest extends TestCase
                 SQL),
         ]);
         $third = $this->store->createDraft(self::SPACE, $this->plan, 3);
-        self::assertSame('operation_key_used', $publisher->publish(
+        self::assertSame('idempotency_conflict', $publisher->publish(
             self::SPACE, $third, 1, $key, $this->proof(PublishPlanVersion::ACTION, $third, $key, 1, source: $operatorConsole),
         )->rejection);
         self::assertSame('draft', $this->versionRow($third)->state);
@@ -1005,7 +1008,9 @@ final class CatalogPostgresTest extends TestCase
             self::assertGreaterThan($winner->recordedAt, $later);
             self::assertSame(2, $this->store->epochAt(self::SPACE, $winner->recordedAt));
             self::assertSame(3, $this->store->epochAt(self::SPACE, $later));
-            self::assertSame([1, 2, 3], $this->database->table('trf_commands')->orderBy('recorded_at')->pluck('policy_epoch')->all());
+            self::assertSame([1, 2, 3], $this->database->table('trf_commands')->whereNotNull('policy_epoch')
+                ->orderBy('recorded_at')->pluck('policy_epoch')->all());
+            self::assertSame('rejected', $this->database->table('trf_commands')->where('operation_key', 'concurrent-loser')->sole()->result_code);
             self::assertSame([$feature], $this->database->table('trf_plan_terms')->where('version_id', $contested)->pluck('feature_id')->all());
         } finally {
             if ($this->database->transactionLevel() > 0) {

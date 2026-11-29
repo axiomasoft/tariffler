@@ -10,36 +10,41 @@ use DateTimeZone;
 use Illuminate\Database\PostgresConnection;
 use Illuminate\Database\Query\JoinClause;
 use Illuminate\Database\QueryException;
-use Illuminate\Support\Facades\Config;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
-use LogicException;
 use stdClass;
 use Tariffler\Core\Catalog\CatalogRejection;
 use Tariffler\Core\Data\AdminProof;
 use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\CatalogResult;
+use Tariffler\Core\Data\CommandEffect;
+use Tariffler\Core\Data\CommandIdentity;
+use Tariffler\Core\Data\CommandReceipt;
 use Tariffler\Core\Data\PlanTermView;
 use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Database\CentralConnection;
+use Tariffler\Core\Enums\CommandResultCode;
 use Tariffler\Core\Enums\FeatureKind;
 use Tariffler\Core\Enums\OverridePolicy;
 use Tariffler\Core\Enums\RuleState;
 
 /**
- * @phpstan-type VersionRow object{id: string, state: string, draft_revision: int, draft_token: string, base_version_id: ?string}&stdClass
+ * @phpstan-type VersionRow object{id: string, state: string, draft_revision: int, draft_token: string,
+ *     base_version_id: ?string, terms_digest: ?string}&stdClass
  * @phpstan-type TermRow object{
  *     id: string, feature_key: string, feature_id: string, definition_version: int|string, kind: string,
  *     rule_state: string, limit_minor: ?string, override_policy: string, origin_version_id: string,
  *     handler_id: string, handler_version: string, params_json: ?string, schema_version: ?string,
  *     config_schema_version: string, meter_policy_ref: ?string
  * }&stdClass
+ * @phpstan-type AssignmentRow object{
+ *     id: string, assignment_id: string, plan_version_id: string, service_context: ?string, priority: int|string,
+ *     funding_mode: string, included_basis_ref: ?string, overage_basis_ref: ?string, payer_ref: ?string,
+ *     agreement_ref: ?string, agreement_revision: ?string, component_ref: ?string
+ * }&stdClass
  */
 final class CatalogStore
 {
-    private const string SQL_UTC_TIMESTAMP_FORMAT = 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"';
-
     private const array SEGMENT_FIELDS = [
         'trf_assignment_revisions' => 'subject_ref, service_context, slot, plan_version_id, agreement_ref,
             agreement_revision, component_ref, priority, funding_mode, included_basis_ref, overage_basis_ref,
@@ -48,15 +53,12 @@ final class CatalogStore
             authority_ref, evidence_ref',
     ];
 
+    public function __construct(private readonly CommandJournal $journal = new CommandJournal) {}
+
     /** @internal */
     public function connection(): PostgresConnection
     {
-        $database = DB::connection(CentralConnection::name());
-        if (! $database instanceof PostgresConnection) {
-            throw new LogicException('Tariffler storage requires PostgreSQL.');
-        }
-
-        return $database;
+        return CentralConnection::database();
     }
 
     /**
@@ -111,7 +113,7 @@ final class CatalogStore
     /**
      * @internal Call within the transaction that owns the version write.
      *
-     * @param list<array<string, int|string|null>> $rows
+     * @param  list<array<string, int|string|null>>  $rows
      */
     public function insertTerms(PostgresConnection $database, array $rows): void
     {
@@ -124,7 +126,7 @@ final class CatalogStore
     /**
      * @internal
      *
-     * @param  array<string, mixed>|Closure(PostgresConnection): array<string, mixed>  $input
+     * @param  array<string, mixed>|Closure(PostgresConnection, bool): array<string, mixed>  $input
      * @param  callable(PostgresConnection, int, string): (string|array{ref: string, body: array<string, mixed>})  $write
      */
     public function mutate(
@@ -137,93 +139,109 @@ final class CatalogStore
         array|Closure $input,
         callable $write,
     ): CatalogResult {
-        if ($operationKey === '' || $resource === '' || $expectedRevision < 0) {
-            throw new InvalidArgumentException('Catalog mutations need a resource, operation key and nonnegative expected revision.');
-        }
-
-        $database = $this->connection();
         try {
-            return $database->transaction(function () use (
-                $database, $spaceId, $adminProof, $action, $resource, $operationKey, $expectedRevision, $input, $write,
-            ): CatalogResult {
-                $timeout = Config::integer('tariffler.lock_timeout_ms', 2000);
-                if ($timeout < 1) {
-                    throw new InvalidArgumentException('Tariffler lock timeout must be positive.');
-                }
-                $previousTimeout = $database->transactionLevel() > 1
-                    ? $database->scalar("SELECT current_setting('lock_timeout')", [], false)
-                    : null;
-                $database->selectOne("SELECT set_config('lock_timeout', ?, true)", [$timeout.'ms'], false);
-                $space = $database->table('trf_spaces')->where('id', $spaceId)->lockForUpdate()->first();
-                if ($space === null) {
-                    throw new CatalogRejection('space_unavailable');
-                }
-
-                if ($adminProof->spaceId !== $spaceId || $adminProof->action !== $action
-                    || $adminProof->resource !== $resource || $adminProof->operationKey !== $operationKey) {
-                    throw new CatalogRejection('invalid_admin_proof');
-                }
-
-                $digest = AdminProof::digest(
-                    $adminProof->actor, $adminProof->source, $spaceId, $action, $resource, $operationKey, $expectedRevision,
-                    $input instanceof Closure ? $input($database) : $input,
-                );
-                /** @var string $now */
-                $now = $database->scalar(
-                    "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', ?)",
-                    [self::SQL_UTC_TIMESTAMP_FORMAT],
-                    false,
-                );
-                if (! hash_equals($digest, $adminProof->inputDigest) || $adminProof->validUntil <= new DateTimeImmutable($now)) {
-                    throw new CatalogRejection('invalid_admin_proof');
-                }
-
-                $grammar = $database->getQueryGrammar();
-                $spaces = $grammar->wrapTable('trf_spaces');
-                /** @var object{policy_epoch: int|string, recorded_at: string} $position */
-                $position = $database->selectOne(<<<SQL
-                    UPDATE $spaces SET policy_epoch = policy_epoch + 1,
-                        last_policy_recorded_at = greatest(clock_timestamp(), last_policy_recorded_at + interval '1 microsecond')
-                    WHERE id = ?
-                    RETURNING policy_epoch, to_char(last_policy_recorded_at AT TIME ZONE 'UTC', ?) AS recorded_at
-                    SQL, [$spaceId, self::SQL_UTC_TIMESTAMP_FORMAT], false);
-                $epoch = (int) $position->policy_epoch;
-                $recordedAt = $position->recorded_at;
-                $result = $write($database, $epoch, $recordedAt);
-                $resultRef = is_string($result) ? $result : $result['ref'];
-                $resultBody = is_string($result) ? '{}' : CanonicalJson::encode((object) $result['body']);
-
-                // E1.2 stores the committed policy position. The public replay protocol is owned by CommandJournal.
-                $commands = $grammar->wrapTable('trf_commands');
-                $insert = $database->affectingStatement(<<<SQL
-                    INSERT INTO $commands (space_id, source_ref, command_kind, operation_key, input_digest,
-                        result_code, result_ref, result_body, recorded_at, policy_epoch)
-                    VALUES (?, ?, ?, ?, ?, 'succeeded', ?, ?, ?, ?)
-                    ON CONFLICT (space_id, source_key, command_kind, operation_key) DO NOTHING
-                    SQL, [
-                    $spaceId, $adminProof->source->key(), $action, $operationKey, $digest,
-                    $resultRef, $resultBody, $recordedAt, $epoch,
-                ]);
-                if ($insert === 0) {
-                    throw new CatalogRejection('operation_key_used');
-                }
-
-                // A nested success keeps SET LOCAL changes. A rollback to the savepoint restores them.
-                if ($previousTimeout !== null) {
-                    $database->selectOne("SELECT set_config('lock_timeout', ?, true)", [$previousTimeout], false);
-                }
-
-                return new CatalogResult($resultRef, $epoch, new DateTimeImmutable($recordedAt)->setTimezone(new DateTimeZone('UTC')));
-            });
+            $receipt = $this->command($spaceId, $adminProof, $action, $resource, $operationKey, $expectedRevision, $input, $write);
         } catch (CatalogRejection $rejection) {
             return new CatalogResult(rejection: $rejection->getMessage());
-        } catch (QueryException $exception) {
-            if ($exception->getCode() === '23P01') {
-                return new CatalogResult(rejection: 'overlapping_segments');
+        }
+
+        if ($receipt->resultCode !== CommandResultCode::Succeeded) {
+            $reason = $receipt->resultBody['reason'] ?? null;
+
+            return new CatalogResult(rejection: is_string($reason) ? $reason : $receipt->resultCode->value);
+        }
+
+        return new CatalogResult($receipt->resultRef, $receipt->policyEpoch, $receipt->recordedAt);
+    }
+
+    /**
+     * @internal A validated policy command takes the same fence and epoch as catalog mutations.
+     *
+     * @param  array<string, mixed>|Closure(PostgresConnection, bool): array<string, mixed>  $input
+     * @param  callable(PostgresConnection, int, string): (string|array{ref: string, body: array<string, mixed>})  $write
+     */
+    public function command(
+        string $spaceId,
+        AdminProof $adminProof,
+        string $action,
+        string $resource,
+        string $operationKey,
+        int $expectedRevision,
+        array|Closure $input,
+        callable $write,
+    ): CommandReceipt {
+        if ($operationKey === '' || $resource === '' || $expectedRevision < 0) {
+            throw new InvalidArgumentException('Policy mutations need a resource, operation key and nonnegative expected revision.');
+        }
+
+        $spaceId = Ref::normalizeId($spaceId);
+        $resource = Ref::normalizeId($resource);
+        $operationKey = Ref::normalizeId($operationKey);
+        $database = $this->connection();
+        if (! $database->table('trf_spaces')->useWritePdo()->where('id', $spaceId)->exists()) {
+            throw new CatalogRejection('space_unavailable');
+        }
+        if ($adminProof->spaceId !== $spaceId || $adminProof->action !== $action
+            || $adminProof->resource !== $resource || $adminProof->operationKey !== $operationKey) {
+            throw new CatalogRejection('invalid_admin_proof');
+        }
+
+        // Check the caller and the actual input even when the key already has an outcome.
+        $authorize = static function (PostgresConnection $connection, bool $lock = false) use (
+            $spaceId, $adminProof, $action, $resource, $operationKey, $expectedRevision, $input,
+        ): string {
+            $digest = AdminProof::digest(
+                $adminProof->actor, $adminProof->source, $spaceId, $action, $resource, $operationKey, $expectedRevision,
+                $input instanceof Closure ? $input($connection, $lock) : $input,
+            );
+            if (! hash_equals($digest, $adminProof->inputDigest) || $adminProof->validUntil <= CommandJournal::now($connection)) {
+                throw new CatalogRejection('invalid_admin_proof');
             }
 
-            throw $exception;
+            return $digest;
+        };
+        $identity = new CommandIdentity(new Ref('tariffler', 'space', $spaceId), $adminProof->source, $action, $operationKey, $authorize($database));
+
+        $receipt = $this->journal->run($identity, function (PostgresConnection $connection) use ($spaceId, $authorize, $write): CommandEffect {
+            // NO KEY UPDATE serializes policy writers without upgrading the FK's key-share lock.
+            $connection->table('trf_spaces')->where('id', $spaceId)->lock('for no key update')->first(['id']);
+            $authorize($connection, true);
+
+            try {
+                return $connection->transaction(function () use ($connection, $spaceId, $write): CommandEffect {
+                    $spaces = $connection->getQueryGrammar()->wrapTable('trf_spaces');
+                    /** @var object{policy_epoch: int|string, recorded_at: string} $position */
+                    $position = $connection->selectOne(<<<SQL
+                        UPDATE $spaces SET policy_epoch = policy_epoch + 1,
+                            last_policy_recorded_at = greatest(clock_timestamp(), last_policy_recorded_at + interval '1 microsecond')
+                        WHERE id = ?
+                        RETURNING policy_epoch, to_char(last_policy_recorded_at AT TIME ZONE 'UTC', ?) AS recorded_at
+                        SQL, [$spaceId, CommandJournal::UTC_FORMAT], false);
+                    $epoch = (int) $position->policy_epoch;
+                    $result = $write($connection, $epoch, $position->recorded_at);
+
+                    return new CommandEffect(
+                        ref: is_string($result) ? $result : $result['ref'],
+                        body: is_string($result) ? [] : $result['body'],
+                        policyEpoch: $epoch,
+                        recordedAt: new DateTimeImmutable($position->recorded_at),
+                    );
+                });
+            } catch (CatalogRejection $rejection) {
+                return new CommandEffect(CommandResultCode::Rejected, body: ['reason' => $rejection->getMessage()]);
+            } catch (QueryException $exception) {
+                if (! CommandJournal::hasSqlState($exception, '23P01')) {
+                    throw $exception;
+                }
+
+                return new CommandEffect(CommandResultCode::Rejected, body: ['reason' => 'overlapping_segments']);
+            }
+        });
+        if ($receipt->replayed || $receipt->resultCode === CommandResultCode::IdempotencyConflict) {
+            $authorize($database);
         }
+
+        return $receipt;
     }
 
     /**
@@ -238,7 +256,9 @@ final class CatalogStore
             $query->lockForUpdate();
         }
 
-        /** @var (object{id: string, state: string, draft_revision: int|string, draft_token: string, base_version_id: ?string}&stdClass)|null $row */
+        /** @var (object{id: string, state: string, draft_revision: int|string, draft_token: string,
+         *     base_version_id: ?string, terms_digest: ?string}&stdClass)|null $row
+         */
         $row = $query->first();
         if ($row !== null) {
             $row->draft_revision = (int) $row->draft_revision;
@@ -253,14 +273,17 @@ final class CatalogStore
      *
      * @return list<TermRow>
      */
-    public function termRows(PostgresConnection $database, string $spaceId, string $versionId): array
+    public function termRows(PostgresConnection $database, string $spaceId, string $versionId, ?string $featureKey = null): array
     {
-        /** @var list<TermRow> */
-        return $database->table('trf_plan_terms AS t')
+        $query = $database->table('trf_plan_terms AS t')
             ->join('trf_features AS f', fn (JoinClause $join) => $join->on('t.space_id', 'f.space_id')->on('t.feature_id', 'f.id'))
-            ->where('t.space_id', $spaceId)->where('t.version_id', $versionId)->useWritePdo()
-            ->get(['t.*', 'f.definition_version', 'f.kind', 'f.handler_id', 'f.handler_version', 'f.config_schema_version'])
-            ->all();
+            ->where('t.space_id', $spaceId)->where('t.version_id', $versionId)->useWritePdo();
+        if ($featureKey !== null) {
+            $query->where('t.feature_key', $featureKey);
+        }
+
+        /** @var list<TermRow> */
+        return $query->get(['t.*', 'f.definition_version', 'f.kind', 'f.handler_id', 'f.handler_version', 'f.config_schema_version'])->all();
     }
 
     /**
@@ -272,14 +295,12 @@ final class CatalogStore
     {
         /** @var array<string, mixed> $params */
         $params = $row->params_json === null ? [] : (array) CanonicalJson::decodeStoredObject($row->params_json);
-        /** @var object{namespace: string, type: string, external_id: string}|null $meterRef */
-        $meterRef = $row->meter_policy_ref === null ? null : json_decode($row->meter_policy_ref, flags: JSON_THROW_ON_ERROR);
 
         return new PlanTermView(
             $row->id, $row->feature_key, $row->feature_id, (int) $row->definition_version, FeatureKind::from($row->kind),
             RuleState::from($row->rule_state), $row->limit_minor, OverridePolicy::from($row->override_policy),
             $row->origin_version_id, $row->handler_id, $row->handler_version, $row->schema_version ?? $row->config_schema_version,
-            $params, $meterRef === null ? null : new Ref($meterRef->namespace, $meterRef->type, $meterRef->external_id),
+            $params, Ref::fromKey($row->meter_policy_ref),
         );
     }
 
@@ -300,10 +321,10 @@ final class CatalogStore
         return $terms;
     }
 
-    public function epochAt(string $spaceId, DateTimeImmutable $knownAt): int
+    public function epochAt(string $spaceId, DateTimeImmutable $knownAt, ?PostgresConnection $database = null): int
     {
         /** @var int|string|null $epoch */
-        $epoch = $this->connection()->table('trf_commands')->useWritePdo()
+        $epoch = ($database ?? $this->connection())->table('trf_commands')->useWritePdo()
             ->where('space_id', $spaceId)->whereNotNull('policy_epoch')
             ->where('recorded_at', '<=', self::timestamp($knownAt))
             ->orderByDesc('recorded_at')->orderByDesc('policy_epoch')->value('policy_epoch');
@@ -311,12 +332,21 @@ final class CatalogStore
         return (int) $epoch;
     }
 
-    /** @return list<stdClass> */
-    public function assignmentsAt(string $spaceId, Ref $subject, ?string $context, DateTimeImmutable $effectiveAt, int $knownEpoch): array
-    {
-        $rows = $this->connection()->table('trf_assignment_revisions')->useWritePdo()
-            ->where('space_id', $spaceId)->where('context_key', $context ?? '')
-            ->whereRaw('subject_key = (?::jsonb)::text', [$subject->key()])
+    /** @return list<AssignmentRow> */
+    public function assignmentsAt(
+        string $spaceId,
+        Ref $subject,
+        ?string $context,
+        DateTimeImmutable $effectiveAt,
+        int $knownEpoch,
+        ?PostgresConnection $database = null,
+        bool $includeFallback = false,
+    ): array {
+        $contexts = $includeFallback && $context !== null ? [$context, ''] : [$context ?? ''];
+        $query = ($database ?? $this->connection())->table('trf_assignment_revisions')->useWritePdo()
+            ->where('space_id', $spaceId)->whereIn('context_key', $contexts);
+        /** @var array<AssignmentRow> $rows */
+        $rows = RefKey::where($query, 'subject_key', $subject)
             ->whereRaw('valid @> ?::timestamptz AND known @> ?::bigint', [self::timestamp($effectiveAt), $knownEpoch])
             ->orderBy('priority')->orderBy('id')->get()->all();
 
@@ -331,12 +361,13 @@ final class CatalogStore
         string $featureKey,
         DateTimeImmutable $effectiveAt,
         int $knownEpoch,
+        ?PostgresConnection $database = null,
     ): array {
-        $rows = $this->connection()->table('trf_overrides AS o')->useWritePdo()
+        $query = ($database ?? $this->connection())->table('trf_overrides AS o')->useWritePdo()
             ->join('trf_features AS f', fn (JoinClause $join) => $join->on('o.space_id', 'f.space_id')->on('o.feature_id', 'f.id'))
             ->where('o.space_id', $spaceId)->where('o.context_key', $context ?? '')
-            ->where('f.feature_key', $featureKey)->where('o.action', 'local_block')
-            ->whereRaw('target_key = (?::jsonb)::text', [$subject->key()])
+            ->where('f.feature_key', $featureKey)->where('o.action', 'local_block');
+        $rows = RefKey::where($query, 'target_key', $subject)
             ->whereRaw('valid @> ?::timestamptz AND known @> ?::bigint', [self::timestamp($effectiveAt), $knownEpoch])
             ->orderBy('o.priority')->orderBy('o.id')->get(['o.*'])->all();
 
@@ -361,6 +392,9 @@ final class CatalogStore
         string $recordedAt,
     ): string {
         $keyColumn = $table === 'trf_assignment_revisions' ? 'assignment_id' : 'override_key';
+        if ($keyColumn === 'override_key') {
+            $key = $this->overrideKey($database, $spaceId, $key);
+        }
         $revision = $this->reviseSegments($database, $table, $spaceId, $keyColumn, $key, $expectedRevision, $valid, $epoch, $recordedAt);
 
         $id = (string) Str::uuid();
@@ -398,6 +432,9 @@ final class CatalogStore
         string $recordedAt,
     ): array {
         $keyColumn = $table === 'trf_assignment_revisions' ? 'assignment_id' : 'override_key';
+        if ($keyColumn === 'override_key') {
+            $key = $this->overrideKey($database, $spaceId, $key);
+        }
         $revision = $this->reviseSegments($database, $table, $spaceId, $keyColumn, $key, $expectedRevision, $input['valid'], $epoch, $recordedAt);
         $affected = $database->table($table)->where('space_id', $spaceId)->where($keyColumn, $key)
             ->whereRaw('upper(known) = ?::bigint AND valid && ?::tstzrange', [$epoch, $input['valid']])
@@ -412,6 +449,21 @@ final class CatalogStore
             'revision' => $revision,
             'replaced_segment_ids' => $affected,
         ]];
+    }
+
+    private function overrideKey(PostgresConnection $database, string $spaceId, string $key): string
+    {
+        if (! Ref::isUuid($key)) {
+            return $key;
+        }
+        $query = $database->table('trf_overrides')->useWritePdo()->where('space_id', $spaceId);
+        /** @var list<string> $matches */
+        $matches = RefKey::whereId($query, 'override_key', $key)->distinct()->limit(2)->pluck('override_key')->values()->all();
+        if (count($matches) > 1) {
+            throw new CatalogRejection('ambiguous_override_key');
+        }
+
+        return $matches[0] ?? $key;
     }
 
     /**

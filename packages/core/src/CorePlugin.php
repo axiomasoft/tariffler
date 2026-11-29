@@ -9,6 +9,7 @@ use Packman\Plugins\Data\Plugin\PluginManifest;
 use Packman\Plugins\Enums\Contributions\SlotKind;
 use Packman\Plugins\Laravel\PluginRegistrar;
 use Tariffler\Core\Catalog\BuiltinFeatureEvaluator;
+use Tariffler\Core\Contracts\CoverageContributor;
 use Tariffler\Core\Contracts\FeatureEvaluator;
 
 final class CorePlugin implements ExtensionPlugin
@@ -20,6 +21,7 @@ final class CorePlugin implements ExtensionPlugin
 
     public function register(PluginRegistrar $registrar): void
     {
+        $registrar->defineSlot(CoverageContributor::class, SlotKind::Contributor);
         $registrar->defineSlot(FeatureEvaluator::class, SlotKind::Handler);
         $registrar->contributeSlot(
             FeatureEvaluator::class,
