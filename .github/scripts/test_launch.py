@@ -51,7 +51,7 @@ class Handoff(unittest.TestCase):
             launcher.save(folder / "evidence/V1.json", {"check_id": "V1", "exit": 0,
                           "procedure": {"cmd": self.task.check if entry is self.impl else f"git diff --check {self.base}..{self.head}"}})
         self.proof = {"subject": "TARIFFLER.E1.1", "base": self.base, "candidate": {"head": self.head},
-                      "reviewer": {"provider": "codex", "model": "gpt-6.2-astra", "effort": "high"},
+                      "reviewer": {"provider": "codex", "model": "gpt-6.2-astra", "effort": "medium"},
                       "run": "cnd-a", "verdict": "GREEN", "open": {"major": 0, "blocker": 0}}
         self.file = launcher.artifacts(self.repo, self.review) / "review-receipt.json"
         self.args = argparse.Namespace(receipt=str(self.file), base=self.base, ci_run=None)
