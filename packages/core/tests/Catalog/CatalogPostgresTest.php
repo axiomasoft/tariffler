@@ -1015,6 +1015,24 @@ final class CatalogPostgresTest extends TestCase
         }
     }
 
+    public function test_nested_publication_preserves_the_outer_transaction_lock_timeout(): void
+    {
+        $version = $this->draft(1, self::V1);
+        $revision = (int) $this->versionRow($version)->draft_revision;
+
+        $this->database->transaction(function () use ($version, $revision): void {
+            $this->database->statement("SET LOCAL lock_timeout = '10s'");
+
+            $rejected = $this->publish($version, 'stale-publication', $revision + 1);
+            self::assertSame('stale_revision', $rejected->rejection);
+            self::assertSame('10s', $this->database->scalar('SHOW lock_timeout'));
+
+            $published = $this->publish($version, 'nested-publication', $revision);
+            self::assertSame(1, $published->policyEpoch, $published->rejection ?? '');
+            self::assertSame('10s', $this->database->scalar('SHOW lock_timeout'));
+        });
+    }
+
     public function test_policy_time_advances_one_microsecond_if_the_clock_is_behind(): void
     {
         $this->database->table('trf_spaces')->where('id', self::SPACE)->update([

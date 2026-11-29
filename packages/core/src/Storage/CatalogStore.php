@@ -150,6 +150,9 @@ final class CatalogStore
                 if ($timeout < 1) {
                     throw new InvalidArgumentException('Tariffler lock timeout must be positive.');
                 }
+                $previousTimeout = $database->transactionLevel() > 1
+                    ? $database->scalar("SELECT current_setting('lock_timeout')", [], false)
+                    : null;
                 $database->selectOne("SELECT set_config('lock_timeout', ?, true)", [$timeout.'ms'], false);
                 $space = $database->table('trf_spaces')->where('id', $spaceId)->lockForUpdate()->first();
                 if ($space === null) {
@@ -203,6 +206,11 @@ final class CatalogStore
                 ]);
                 if ($insert === 0) {
                     throw new CatalogRejection('operation_key_used');
+                }
+
+                // A nested success keeps SET LOCAL changes. A rollback to the savepoint restores them.
+                if ($previousTimeout !== null) {
+                    $database->selectOne("SELECT set_config('lock_timeout', ?, true)", [$previousTimeout], false);
                 }
 
                 return new CatalogResult($resultRef, $epoch, new DateTimeImmutable($recordedAt)->setTimezone(new DateTimeZone('UTC')));
