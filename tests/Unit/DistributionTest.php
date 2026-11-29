@@ -83,6 +83,28 @@ final class DistributionTest extends TestCase
         self::assertSame('^0.1.2', $manifest['require']['axiomasoft/packman-plugins'] ?? null);
     }
 
+    public function test_quotas_archive_has_direct_dependencies_and_is_verified_independently(): void
+    {
+        $dist = $this->buildDist();
+        $path = "$dist/tariffler-quotas-0.1.0.zip";
+        $archive = new ZipArchive;
+        self::assertTrue($archive->open($path));
+        $manifest = $archive->getFromName('tariffler/packages/quotas/composer.json');
+        $archive->close();
+        self::assertIsString($manifest);
+        $manifest = json_decode($manifest, true, flags: JSON_THROW_ON_ERROR);
+        $feed = json_decode(file_get_contents("$dist/packages.json"), true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame($manifest['require'], $feed['packages']['axiomasoft/tariffler-quotas']['0.1.0']['require']);
+        self::assertSame('*', $manifest['require']['ext-bcmath']);
+        self::assertSame('^0.1.2', $manifest['require']['axiomasoft/packman']);
+        self::assertArrayNotHasKey('axiomasoft/tariffler-sponsorship', $manifest['require']);
+
+        self::assertSame(0, file_put_contents($path, ''));
+        $verify = $this->verifyDist($dist);
+        self::assertNotSame(0, $verify->run());
+        self::assertStringContainsString("Candidate archive checksum mismatch: $path", $verify->getErrorOutput());
+    }
+
     public function test_external_composer_resolution_rejects_packman_0_1_1(): void
     {
         $dist = $this->buildDist();

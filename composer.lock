@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "741c4c3a6fe0dd4306350fb707b61054",
+    "content-hash": "6bcc33859c94e6fd80f6821d03b55325",
     "packages": [
         {
             "name": "axiomasoft/packman",
@@ -180,6 +180,44 @@
                 "proprietary"
             ],
             "description": "Tariffler catalogue and access policies for Laravel.",
+            "transport-options": {
+                "relative": true
+            }
+        },
+        {
+            "name": "axiomasoft/tariffler-quotas",
+            "version": "dev-main",
+            "dist": {
+                "type": "path",
+                "url": "packages/quotas",
+                "reference": "1172ff3743ccd235473ea3decc5f9a8013108561"
+            },
+            "require": {
+                "axiomasoft/packman": "^0.1.2",
+                "axiomasoft/packman-plugins": "^0.1.2",
+                "axiomasoft/tariffler": "^0.1.0 || dev-main",
+                "ext-bcmath": "*",
+                "illuminate/database": "^13.0",
+                "illuminate/support": "^13.0",
+                "php": ">=8.4 <8.6"
+            },
+            "type": "library",
+            "extra": {
+                "laravel": {
+                    "providers": [
+                        "Tariffler\\Quotas\\QuotasServiceProvider"
+                    ]
+                }
+            },
+            "autoload": {
+                "psr-4": {
+                    "Tariffler\\Quotas\\": "src/"
+                }
+            },
+            "license": [
+                "proprietary"
+            ],
+            "description": "Meter definitions, funding pools and quota accounting for Tariffler.",
             "transport-options": {
                 "relative": true
             }

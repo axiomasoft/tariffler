@@ -40,25 +40,33 @@ index=$(php "$root/scripts/verify-dist.php" "$candidate/received")
 sha256sum "$candidate/received"/tariffler-*.zip
 
 cp "$root/resources/distribution/core/"{composer.json,prove.php} "$candidate/"
+cp "$root/resources/distribution/quotas/prove.php" "$candidate/prove-quotas.php"
 mkdir -p "$candidate/bootstrap/cache"
 cd "$candidate"
 
 export COMPOSER=composer.json COMPOSER_HOME="$candidate/composer" COMPOSER_CACHE_DIR="$candidate/cache"
 composer config repositories.tariffler-dist composer "$index"
-require=(composer require axiomasoft/tariffler:0.1.0 --update-no-dev --no-interaction --prefer-dist --no-progress)
-for ((attempt = 1; ; attempt++)); do
-    status=0
-    "${require[@]}" || status=$?
-    printf '%s -> exit %d\n' "${require[*]}" "$status"
-    if (( status == 0 )); then
-        break
-    fi
-    # Composer reports transport failures with exit 100.
-    if (( status != 100 || attempt == 4 )); then
-        exit "$status"
-    fi
-    printf 'Retrying Composer after a transport failure in %d second(s).\n' "$attempt" >&2
-    sleep "$attempt"
-    php "$root/scripts/verify-dist.php" "$candidate/received" >/dev/null
-done
+install_package() {
+    local attempt status
+    local -a require=(composer require "$1" --update-no-dev --no-interaction --prefer-dist --no-progress)
+    for ((attempt = 1; ; attempt++)); do
+        status=0
+        "${require[@]}" || status=$?
+        printf '%s -> exit %d\n' "${require[*]}" "$status"
+        if (( status == 0 )); then
+            return
+        fi
+        # Composer reports transport failures with exit 100.
+        if (( status != 100 || attempt == 4 )); then
+            exit "$status"
+        fi
+        printf 'Retrying Composer after a transport failure in %d second(s).\n' "$attempt" >&2
+        sleep "$attempt"
+        php "$root/scripts/verify-dist.php" "$candidate/received" >/dev/null
+    done
+}
+
+install_package axiomasoft/tariffler:0.1.0
 php prove.php
+install_package axiomasoft/tariffler-quotas:0.1.0
+php prove-quotas.php
