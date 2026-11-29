@@ -40,6 +40,30 @@ final class CatalogTermsTest extends TestCase
         CanonicalJson::digest(['number' => 9007199254740993]);
     }
 
+    public function test_stored_numbers_preserve_their_decimal_value_and_json_type(): void
+    {
+        $params = CanonicalJson::decodeStoredObject(<<<'JSON'
+            {"entries":[100000000000000000000,0.12500,-0.0000001,"quoted: \"100000000000000000001\""],"9007199254740993":{}}
+            JSON);
+
+        self::assertSame(
+            '{"9007199254740993":{},"entries":[100000000000000000000,0.125,-1e-7,"quoted: \"100000000000000000001\""]}',
+            CanonicalJson::encode($params),
+        );
+    }
+
+    public function test_stored_numbers_that_change_when_canonicalized_are_rejected(): void
+    {
+        foreach (['9007199254740993', '100000000000000000001', '-100000000000000000001.0', '0.125000000000000001', '1e-325', '1e309'] as $number) {
+            try {
+                CanonicalJson::decodeStoredObject('{"nested":[{"number":'.$number.'}]}');
+                self::fail("Lossy number $number was accepted.");
+            } catch (InvalidArgumentException $exception) {
+                self::assertStringContainsString('Use a decimal string.', $exception->getMessage());
+            }
+        }
+    }
+
     public function test_uncanonical_quantities_are_rejected_before_sql(): void
     {
         foreach (['-1', '00', '1e3', str_repeat('9', 39), null] as $invalid) {

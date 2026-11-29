@@ -15,6 +15,32 @@ final class CanonicalJson
         return hash('sha256', self::encode($value));
     }
 
+    public static function decodeStoredObject(string $json): stdClass
+    {
+        $value = json_decode($json, flags: JSON_THROW_ON_ERROR);
+        if (! $value instanceof stdClass) {
+            throw new InvalidArgumentException('Stored canonical JSON must be an object.');
+        }
+
+        // Skip strings and compare the original number tokens before using the decoded values.
+        $pattern = <<<'REGEX'
+            ~"(?:[^"\\]++|\\.)*+"(*SKIP)(*F)|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?~
+            REGEX;
+        if (preg_match_all($pattern, $json, $matches) === false) {
+            throw new InvalidArgumentException('Could not check stored JSON numbers for precision.');
+        }
+
+        foreach ($matches[0] as $number) {
+            $decoded = json_decode($number, flags: JSON_THROW_ON_ERROR);
+            if ((is_float($decoded) && ! is_finite($decoded))
+                || self::decimalParts($number) !== self::decimalParts(self::encode($decoded))) {
+                throw new InvalidArgumentException('This stored number loses precision in canonical JSON. Use a decimal string.');
+            }
+        }
+
+        return $value;
+    }
+
     public static function encode(mixed $value): string
     {
         return match (true) {
@@ -62,6 +88,24 @@ final class CanonicalJson
         }
 
         return $encoded;
+    }
+
+    /** @return array{string, int} Signed significant digits and their base-ten exponent. */
+    private static function decimalParts(string $number): array
+    {
+        [$coefficient, $exponent] = explode('e', strtolower($number), 2) + [1 => '0'];
+        [$whole, $fraction] = explode('.', ltrim($coefficient, '-'), 2) + [1 => ''];
+        $digits = ltrim($whole.$fraction, '0');
+        if ($digits === '') {
+            return ['0', 0];
+        }
+
+        $significant = rtrim($digits, '0');
+
+        return [
+            ($coefficient[0] === '-' ? '-' : '').$significant,
+            (int) $exponent - strlen($fraction) + strlen($digits) - strlen($significant),
+        ];
     }
 
     private static function number(float $value): string

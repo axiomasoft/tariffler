@@ -272,6 +272,15 @@ return new class extends Migration
                         RAISE EXCEPTION 'Base version must be published in the same space' USING ERRCODE = '23503';
                     END IF;
                 END IF;
+
+                IF TG_OP = 'UPDATE' THEN
+                    IF (NEW.space_id, NEW.id, NEW.plan_id, NEW.version, NEW.base_version_id)
+                        IS DISTINCT FROM (OLD.space_id, OLD.id, OLD.plan_id, OLD.version, OLD.base_version_id) THEN
+                        NEW.draft_revision := greatest(NEW.draft_revision, OLD.draft_revision + 1);
+                    ELSIF NEW.draft_revision < OLD.draft_revision THEN
+                        RAISE EXCEPTION 'Draft revision cannot decrease' USING ERRCODE = '55000';
+                    END IF;
+                END IF;
                 RETURN NEW;
             END
             $$;

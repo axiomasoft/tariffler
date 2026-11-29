@@ -11,6 +11,7 @@ use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
 use Orchestra\Testbench\TestCase;
+use Packman\Plugins\Contracts\Contributions\Extensions;
 use Packman\Plugins\Exceptions\Graph\MissingExtensionException;
 use Packman\Plugins\Laravel\PluginsServiceProvider;
 use Ramsey\Uuid\Uuid;
@@ -21,6 +22,7 @@ use Tariffler\Core\Catalog\BuiltinFeatureEvaluator;
 use Tariffler\Core\Catalog\PublishPlanVersion;
 use Tariffler\Core\Catalog\RetirePlanVersion;
 use Tariffler\Core\Catalog\SetOverride;
+use Tariffler\Core\Contracts\FeatureEvaluator;
 use Tariffler\Core\Data\AdminProof;
 use Tariffler\Core\Data\CatalogResult;
 use Tariffler\Core\Data\Ref;
@@ -210,6 +212,41 @@ final class CatalogPostgresTest extends TestCase
         self::assertSame($revision + 3, $this->versionRow($draft)->draft_revision);
         self::assertSame(1, $this->publish($draft, 'publish')->policyEpoch);
         self::assertSame(RuleState::Denied, $this->store->terms(self::SPACE, $draft)['journal']->ruleState);
+    }
+
+    public function test_sql_base_change_invalidates_approval_of_the_previous_draft_revision(): void
+    {
+        $journal = $this->seedFeature('journal');
+        $first = $this->draft(1, self::V1, terms: [
+            'journal' => ['featureId' => $journal, 'ruleState' => RuleState::Enabled],
+        ]);
+        $second = $this->draft(2, self::V2, terms: [
+            'journal' => ['featureId' => $journal, 'ruleState' => RuleState::Denied],
+        ]);
+        self::assertSame(1, $this->publish($first, 'first-base')->policyEpoch);
+        self::assertSame(2, $this->publish($second, 'second-base')->policyEpoch);
+
+        $draft = $this->store->createDraft(self::SPACE, $this->plan, 3, $first);
+        $revision = $this->versionRow($draft)->draft_revision;
+        $proof = $this->proof(PublishPlanVersion::ACTION, $draft, 'publish-draft', $revision);
+        $draftRow = $this->database->table('trf_plan_versions')->where('id', $draft);
+        $draftRow->update(['base_version_id' => $first]);
+        self::assertSame($revision, $this->versionRow($draft)->draft_revision);
+
+        $draftRow->update(['base_version_id' => $second, 'draft_revision' => $revision]);
+        $publisher = $this->app->make(PublishPlanVersion::class);
+        self::assertSame('stale_revision', $publisher->publish(self::SPACE, $draft, $revision, 'publish-draft', $proof)->rejection);
+        self::assertSame($revision + 1, $this->versionRow($draft)->draft_revision);
+        $this->assertSqlState('55000', fn () => $draftRow->update(['draft_revision' => $revision]));
+        self::assertSame('draft', $this->versionRow($draft)->state);
+        self::assertSame([], $this->store->termRows($this->database, self::SPACE, $draft));
+        self::assertSame(2, $this->spaceEpoch());
+        self::assertSame(2, $this->database->table('trf_commands')->count());
+
+        self::assertSame(3, $this->publish($draft, 'publish-draft')->policyEpoch);
+        $term = $this->store->terms(self::SPACE, $draft)['journal'];
+        self::assertSame(RuleState::Denied, $term->ruleState);
+        self::assertSame($second, $term->originVersionId);
     }
 
     public function test_assignment_rejects_unapproved_input_before_advancing_policy(): void
@@ -414,6 +451,46 @@ final class CatalogPostgresTest extends TestCase
         ]);
         [$row] = $this->store->termRows($this->database, self::SPACE, $draft);
         self::assertSame(['number' => '9007199254740993'], $this->store->termView($row)->params);
+    }
+
+    public function test_sql_parameters_must_round_trip_without_rounding_before_publication(): void
+    {
+        $evaluator = $this->createStub(FeatureEvaluator::class);
+        $evaluator->method('id')->willReturn('test.numeric');
+        $evaluator->method('version')->willReturn('1');
+        $extensions = $this->createStub(Extensions::class);
+        $extensions->method('handler')->willReturn($evaluator);
+        $this->app->instance(Extensions::class, $extensions);
+
+        $feature = $this->seedFeature('numeric', handler: 'test.numeric');
+        $draft = $this->draft(1, self::V1);
+        $term = [...$this->rawTerm($draft, $feature, 'numeric'), 'schema_version' => '1'];
+        $this->database->table('trf_plan_terms')->insert([
+            ...$term, 'params_json' => '{"values":[100000000000000000001]}',
+        ]);
+        try {
+            $this->publish($draft, 'publish-numeric');
+            self::fail('Lossy SQL parameters were published.');
+        } catch (InvalidArgumentException $exception) {
+            self::assertStringContainsString('Use a decimal string.', $exception->getMessage());
+        }
+        self::assertSame('draft', $this->versionRow($draft)->state);
+        self::assertNull($this->versionRow($draft)->terms_digest);
+        self::assertSame(0, $this->spaceEpoch());
+        self::assertSame(0, $this->database->table('trf_commands')->count());
+
+        $this->database->table('trf_plan_terms')->where('id', $term['id'])->update([
+            'params_json' => '{"values":[100000000000000000000,0.125,"100000000000000000001"]}',
+        ]);
+        self::assertSame(1, $this->publish($draft, 'publish-numeric')->policyEpoch);
+        $child = $this->draft(2, self::V2, $draft);
+        self::assertSame(2, $this->publish($child, 'inherit-numeric')->policyEpoch);
+        [$source] = $this->store->termRows($this->database, self::SPACE, $draft);
+        [$inherited] = $this->store->termRows($this->database, self::SPACE, $child);
+        self::assertSame($source->params_json, $inherited->params_json);
+        self::assertSame(['values' => [1e20, 0.125, '100000000000000000001']], $this->store->termView($inherited)->params);
+        self::assertSame($draft, $inherited->origin_version_id);
+        self::assertSame($this->versionRow($draft)->terms_digest, $this->versionRow($child)->terms_digest);
     }
 
     public function test_sql_rejects_mismatched_feature_keys_cross_space_links_and_draft_bases(): void

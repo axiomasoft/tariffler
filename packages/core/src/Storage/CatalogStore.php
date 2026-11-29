@@ -223,7 +223,7 @@ final class CatalogStore
     public function termView(stdClass $row): PlanTermView
     {
         /** @var array<string, mixed> $params */
-        $params = $row->params_json === null ? [] : (array) json_decode($row->params_json, flags: JSON_THROW_ON_ERROR);
+        $params = $row->params_json === null ? [] : (array) CanonicalJson::decodeStoredObject($row->params_json);
         /** @var object{namespace: string, type: string, external_id: string}|null $meterRef */
         $meterRef = $row->meter_policy_ref === null ? null : json_decode($row->meter_policy_ref, flags: JSON_THROW_ON_ERROR);
 
