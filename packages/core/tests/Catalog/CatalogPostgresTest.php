@@ -82,6 +82,11 @@ final class CatalogPostgresTest extends TestCase
         self::assertInstanceOf(PostgresConnection::class, $migrationDatabase);
         $this->migrationDatabase = $migrationDatabase;
         $this->migrationDatabase->setTablePrefix(self::PREFIX);
+        $this->migrationDatabase->transaction(function (): void {
+            // The extension lives across fixture schemas. Serialize installation on a fresh database.
+            $this->migrationDatabase->select('SELECT pg_advisory_xact_lock(hashtext(?))', ['tariffler.catalog.btree_gist']);
+            $this->migrationDatabase->statement('CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA public');
+        });
         $this->schema = $this->createSchema();
         $this->migrateCatalog($this->schema);
         $this->actor = new Ref('commerce', 'operator', 'catalog-admin');
@@ -138,6 +143,27 @@ final class CatalogPostgresTest extends TestCase
         }
 
         self::assertSame($version, $this->versionRow($version)->id);
+    }
+
+    public function test_dropping_one_catalog_schema_preserves_exclusions_in_another(): void
+    {
+        $otherSchema = $this->createSchema();
+        try {
+            $this->migrateCatalog($otherSchema);
+            $this->dropSchema($this->schema);
+            $this->schema = $otherSchema;
+        } finally {
+            if ($this->schema !== $otherSchema) {
+                $this->dropSchema($otherSchema);
+            }
+        }
+
+        foreach (['trf_assignment_revisions', 'trf_overrides'] as $table) {
+            self::assertSame(1, $this->database->scalar(
+                "SELECT count(*) FROM pg_constraint WHERE contype = 'x' AND conrelid = to_regclass(?)",
+                [self::PREFIX.$table],
+            ), $table);
+        }
     }
 
     public function test_publication_materializes_exact_states_and_retire_preserves_pinned_assignments(): void
@@ -769,6 +795,41 @@ final class CatalogPostgresTest extends TestCase
         self::assertSame(['values' => [1e20, 0.125, '100000000000000000001']], $this->store->termView($inherited)->params);
         self::assertSame($draft, $inherited->origin_version_id);
         self::assertSame($this->versionRow($draft)->terms_digest, $this->versionRow($child)->terms_digest);
+    }
+
+    public function test_inherited_sql_parameters_keep_the_float_type_validated_by_the_evaluator(): void
+    {
+        $evaluator = $this->createMock(FeatureEvaluator::class);
+        $evaluator->method('id')->willReturn('test.float');
+        $evaluator->method('version')->willReturn('1');
+        $evaluator->expects(self::exactly(3))->method('validate')->willReturnCallback(static function (array $params): void {
+            self::assertSame(1.0, $params['rate']);
+        });
+        $extensions = $this->createStub(Extensions::class);
+        $extensions->method('handler')->willReturn($evaluator);
+        $this->app->instance(Extensions::class, $extensions);
+
+        $feature = $this->seedFeature('rate', handler: 'test.float');
+        $base = $this->draft(1, self::V1);
+        $this->database->table('trf_plan_terms')->insert([
+            ...$this->rawTerm($base, $feature, 'rate'),
+            'schema_version' => '1',
+            'params_json' => '{"rate":1.0}',
+        ]);
+        self::assertSame(1, $this->publish($base, 'publish-rate')->policyEpoch);
+        $digest = $this->versionRow($base)->terms_digest;
+
+        $child = $this->draft(2, self::V2, $base);
+        self::assertSame(2, $this->publish($child, 'inherit-rate')->policyEpoch);
+        $grandchild = $this->store->createDraft(self::SPACE, $this->plan, 3, $child);
+        self::assertSame(3, $this->publish($grandchild, 'inherit-rate-again')->policyEpoch);
+
+        foreach ([$base, $child, $grandchild] as $versionId) {
+            $term = $this->store->terms(self::SPACE, $versionId)['rate'];
+            self::assertSame(['rate' => 1.0], $term->params);
+            self::assertSame($base, $term->originVersionId);
+            self::assertSame($digest, $this->versionRow($versionId)->terms_digest);
+        }
     }
 
     public function test_evaluator_validation_cannot_change_published_parameters_or_digest(): void

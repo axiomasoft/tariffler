@@ -7,7 +7,6 @@ namespace Tariffler\Core\Catalog;
 use Illuminate\Database\PostgresConnection;
 use Illuminate\Support\Str;
 use Tariffler\Core\Data\AdminProof;
-use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\CatalogResult;
 use Tariffler\Core\Enums\PlanVersionState;
 use Tariffler\Core\Storage\CatalogStore;
@@ -39,7 +38,7 @@ final readonly class PublishPlanVersion
                 $versionId = $version->id;
                 $compiled = $this->compiler->compile($database, $spaceId, $versionId, $version->base_version_id);
                 $inherited = [];
-                foreach ($compiled['terms'] as $term) {
+                foreach ($compiled['terms'] as ['term' => $term, 'paramsJson' => $paramsJson]) {
                     if ($term->originVersionId === $versionId) {
                         continue;
                     }
@@ -52,7 +51,8 @@ final readonly class PublishPlanVersion
                         'rule_state' => $term->ruleState->value,
                         'limit_minor' => $term->limitMinor,
                         'meter_policy_ref' => $term->meterPolicyRef?->key(),
-                        'params_json' => CanonicalJson::encode((object) $term->params),
+                        // Keep the stored numeric types that the evaluator validated.
+                        'params_json' => $paramsJson,
                         'schema_version' => $term->schemaVersion,
                         'override_policy' => $term->overridePolicy->value,
                         'origin_version_id' => $term->originVersionId,

@@ -21,7 +21,7 @@ final readonly class CompileTerms
     /**
      * @internal
      *
-     * @return array{terms: array<array-key, PlanTermView>, digest: string}
+     * @return array{terms: array<array-key, array{term: PlanTermView, paramsJson: ?string}>, digest: string}
      */
     public function compile(PostgresConnection $database, string $spaceId, string $versionId, ?string $baseId): array
     {
@@ -71,7 +71,7 @@ final readonly class CompileTerms
             $validationParams = $row->params_json === null ? [] : (array) json_decode($row->params_json, flags: JSON_THROW_ON_ERROR);
             $handler->validate($validationParams, $term->schemaVersion);
 
-            $terms[$term->featureKey] = $term;
+            $terms[$term->featureKey] = ['term' => $term, 'paramsJson' => $row->params_json];
             $digest->{$term->featureKey} = [
                 'definition_version' => $term->definitionVersion,
                 'kind' => $term->kind->value,
