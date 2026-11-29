@@ -175,7 +175,8 @@ jobs:
           TARIFFLER_DIST: ${{ runner.temp }}/tariffler-dist
         run: |
           test -z "$(git status --porcelain)"
-          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          export SOURCE_DATE_EPOCH
           composer ci:build-dist
           php scripts/verify-dist.php "$TARIFFLER_DIST" >/dev/null
           dist_sha256=$(sha256sum "$TARIFFLER_DIST/packages.json")

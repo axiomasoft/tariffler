@@ -879,8 +879,9 @@ final readonly class SourceWindowScenario
         array $positions = [], ?Ref $repair = null): void
     {
         $pairs = array_map(static fn (SourcePosition $p): array => [$p->sequence, $p->digest], $positions);
+        $last = array_key_last($pairs);
         $args = [$this->f->space, $window, $partition, $source, $generation, $pairs[0][0] ?? null,
-            $pairs[array_key_last($pairs)][0] ?? null, (string) count($pairs), DeliveryDigest::pairs($pairs), $watermark, $repair];
+            $last !== null ? $pairs[$last][0] : null, (string) count($pairs), DeliveryDigest::pairs($pairs), $watermark, $repair];
         Check::same(true, $this->inputs->attest(...$args), 'Attest '.$partition);
         Check::same(false, $this->inputs->attest(...$args), 'Replay attestation '.$partition);
     }
