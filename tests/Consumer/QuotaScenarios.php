@@ -919,7 +919,8 @@ final readonly class SourceWindowScenario
             $rows = $this->f->db->table('trf_source_inputs')->where('window_id', $window)
                 ->where('input_partition', $input['input_partition'])->orderBy('source_seq')->get(['source_seq', 'input_digest']);
             $pairs = $rows->map(static fn (object $row): array => [$row->source_seq, $row->input_digest])->all();
-            Check::same([(string) count($pairs), $pairs[0][0] ?? null, $pairs[array_key_last($pairs)][0] ?? null, DeliveryDigest::pairs($pairs)],
+            $last = array_key_last($pairs);
+            Check::same([(string) count($pairs), $pairs[0][0] ?? null, $last !== null ? $pairs[$last][0] : null, DeliveryDigest::pairs($pairs)],
                 [$input['count'], $input['first_seq'], $input['last_seq'], $input['digest']], 'Manifest confirms the input ledger '.$input['input_partition']);
         }
 
