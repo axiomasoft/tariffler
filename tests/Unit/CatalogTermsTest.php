@@ -69,6 +69,20 @@ final class CatalogTermsTest extends TestCase
         );
     }
 
+    public function test_digest_v1_preserves_number_precision_when_ini_set_is_disabled(): void
+    {
+        $process = new Process([
+            PHP_BINARY, '-d', 'disable_functions=ini_set', '-d', 'serialize_precision=3', '-r', <<<'PHP'
+                require 'vendor/autoload.php';
+
+                echo \Tariffler\Core\Data\CanonicalJson::encode([1, 9007199254740992, 1.23456789]);
+                PHP,
+        ], dirname(__DIR__, 2));
+        $process->mustRun();
+
+        self::assertSame('[1,9007199254740992,1.23456789]', $process->getOutput());
+    }
+
     public function test_stored_numbers_preserve_their_decimal_value_and_json_type(): void
     {
         $params = CanonicalJson::decodeStoredObject(<<<'JSON'

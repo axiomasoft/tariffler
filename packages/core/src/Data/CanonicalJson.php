@@ -137,7 +137,7 @@ final class CanonicalJson
             return '0';
         }
 
-        $precision = ini_set('serialize_precision', '-1');
+        $precision = function_exists('ini_set') ? ini_set('serialize_precision', '-1') : false;
         if ($precision === false) {
             $shortest = self::shortestWithLockedPrecision($value);
         } else {
