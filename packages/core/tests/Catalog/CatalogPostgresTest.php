@@ -571,6 +571,36 @@ final class CatalogPostgresTest extends TestCase
         self::assertCount(2, $this->assignmentsAt('2026-04-10', 6));
     }
 
+    public function test_sql_requires_both_overage_refs_to_be_valid_or_absent(): void
+    {
+        $version = $this->draft(1, self::V1);
+        self::assertSame(1, $this->publish($version, 'v1')->policyEpoch);
+        $assignment = $this->assign('school-A', $version, '2026-04-01', null, 0, 'assignment');
+        self::assertSame(2, $assignment->policyEpoch);
+        $segment = $this->database->table('trf_assignment_revisions')->where('assignment_id', $assignment->resultRef);
+        self::assertSame(1, $segment->update(['funding_mode' => 'direct']));
+
+        $basis = (new Ref('commerce', 'basis', 'B'))->key();
+        $payer = (new Ref('commerce', 'payer', 'P'))->key();
+        foreach ([
+            [$basis, 'null'],
+            ['null', $payer],
+            ['null', 'null'],
+            [$basis, null],
+            [null, $payer],
+            [$basis, '{}'],
+            [$basis, '{"namespace":"commerce","type":"payer","external_id":42}'],
+            ['{"namespace":"commerce","type":"basis","external_id":""}', $payer],
+        ] as [$overageBasisRef, $payerRef]) {
+            $this->assertSqlState('23514', fn () => $segment->update([
+                'overage_basis_ref' => $overageBasisRef,
+                'payer_ref' => $payerRef,
+            ]));
+        }
+
+        self::assertSame(1, $segment->update(['overage_basis_ref' => $basis, 'payer_ref' => $payer]));
+    }
+
     public function test_local_block_uses_subject_context_and_feature_without_an_assignment(): void
     {
         $journal = $this->seedFeature('journal');

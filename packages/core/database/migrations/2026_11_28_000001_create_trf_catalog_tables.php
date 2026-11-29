@@ -214,7 +214,8 @@ return new class extends Migration
                 CHECK (NOT isempty(known) AND lower(known) IS NOT NULL AND lower(known) > 0),
                 CHECK (funding_mode <> 'none' OR (agreement_ref IS NULL AND agreement_revision IS NULL
                     AND component_ref IS NULL AND included_basis_ref IS NULL AND overage_basis_ref IS NULL AND payer_ref IS NULL)),
-                CHECK ((overage_basis_ref IS NULL) = (payer_ref IS NULL)),
+                CHECK ((overage_basis_ref IS NULL AND payer_ref IS NULL)
+                    OR ({trf_ref_key}(overage_basis_ref) IS NOT NULL AND {trf_ref_key}(payer_ref) IS NOT NULL)),
                 EXCLUDE USING gist (space_id WITH =, subject_key WITH =, context_key WITH =, slot WITH =, valid WITH &&, known WITH &&)
             );
             SQL,
