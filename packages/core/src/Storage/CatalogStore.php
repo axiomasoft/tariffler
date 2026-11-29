@@ -84,7 +84,7 @@ final class CatalogStore
                 'rule_state' => $term['ruleState']->value,
                 'limit_minor' => $term['limitMinor'] ?? null,
                 'meter_policy_ref' => ($term['meterPolicyRef'] ?? null)?->key(),
-                'params_json' => isset($term['params']) ? CanonicalJson::encode((object) $term['params']) : null,
+                'params_json' => isset($term['params']) ? CanonicalJson::encodeStoredObject((object) $term['params']) : null,
                 'schema_version' => $term['schemaVersion'] ?? null,
                 'override_policy' => ($term['overridePolicy'] ?? OverridePolicy::Forbidden)->value,
                 'origin_version_id' => $id,

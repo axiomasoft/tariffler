@@ -44,18 +44,28 @@ final class CanonicalJson
 
     public static function encode(mixed $value): string
     {
+        return self::encodeValue($value, preserveFloatType: false);
+    }
+
+    public static function encodeStoredObject(stdClass $value): string
+    {
+        return self::encodeValue($value, preserveFloatType: true);
+    }
+
+    private static function encodeValue(mixed $value, bool $preserveFloatType): string
+    {
         return match (true) {
             $value instanceof Ref => self::object([
                 'namespace' => $value->namespace,
                 'type' => $value->type,
                 'external_id' => $value->externalId,
-            ]),
-            $value instanceof stdClass => self::object(get_object_vars($value)),
+            ], $preserveFloatType),
+            $value instanceof stdClass => self::object(get_object_vars($value), $preserveFloatType),
             is_array($value) => array_is_list($value)
-                ? '['.implode(',', array_map(self::encode(...), $value)).']'
-                : self::object($value),
+                ? '['.implode(',', array_map(static fn (mixed $item): string => self::encodeValue($item, $preserveFloatType), $value)).']'
+                : self::object($value, $preserveFloatType),
             is_int($value) => self::integer($value),
-            is_float($value) => self::number($value),
+            is_float($value) => self::encodeFloat($value, $preserveFloatType),
             is_string($value), is_bool($value), $value === null => json_encode(
                 $value,
                 JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS,
@@ -65,7 +75,7 @@ final class CanonicalJson
     }
 
     /** @param array<array-key, mixed> $members */
-    private static function object(array $members): string
+    private static function object(array $members, bool $preserveFloatType): string
     {
         uksort($members, static fn (int|string $left, int|string $right): int => strcmp(
             mb_convert_encoding((string) $left, 'UTF-16BE', 'UTF-8'),
@@ -74,10 +84,18 @@ final class CanonicalJson
 
         $encoded = [];
         foreach ($members as $key => $value) {
-            $encoded[] = self::encode((string) $key).':'.self::encode($value);
+            $encoded[] = self::encode((string) $key).':'.self::encodeValue($value, $preserveFloatType);
         }
 
         return '{'.implode(',', $encoded).'}';
+    }
+
+    private static function encodeFloat(float $value, bool $preserveFloatType): string
+    {
+        $encoded = self::number($value);
+
+        // JSONB keeps the decimal scale so PHP can still distinguish 1.0 from 1 on decode.
+        return $preserveFloatType && strpbrk($encoded, '.e') === false ? $encoded.'.0' : $encoded;
     }
 
     private static function integer(int $value): string

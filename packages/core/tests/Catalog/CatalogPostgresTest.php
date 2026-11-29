@@ -17,6 +17,7 @@ use Packman\Plugins\Contracts\Contributions\Extensions;
 use Packman\Plugins\Exceptions\Graph\MissingExtensionException;
 use Packman\Plugins\Laravel\PluginsServiceProvider;
 use PDO;
+use PHPUnit\Framework\Attributes\TestWith;
 use Ramsey\Uuid\Uuid;
 use Symfony\Component\Process\InputStream;
 use Symfony\Component\Process\Process;
@@ -797,25 +798,39 @@ final class CatalogPostgresTest extends TestCase
         self::assertSame($this->versionRow($draft)->terms_digest, $this->versionRow($child)->terms_digest);
     }
 
-    public function test_inherited_sql_parameters_keep_the_float_type_validated_by_the_evaluator(): void
+    #[TestWith([false], 'SQL import')]
+    #[TestWith([true], 'createDraft')]
+    public function test_inherited_parameters_keep_the_float_type_validated_by_the_evaluator(bool $useDraftApi): void
     {
         $evaluator = $this->createMock(FeatureEvaluator::class);
         $evaluator->method('id')->willReturn('test.float');
         $evaluator->method('version')->willReturn('1');
         $evaluator->expects(self::exactly(3))->method('validate')->willReturnCallback(static function (array $params): void {
             self::assertSame(1.0, $params['rate']);
+            self::assertSame([1, 1.0, 1.23456789], $params['nested']->values);
         });
         $extensions = $this->createStub(Extensions::class);
         $extensions->method('handler')->willReturn($evaluator);
         $this->app->instance(Extensions::class, $extensions);
 
         $feature = $this->seedFeature('rate', handler: 'test.float');
-        $base = $this->draft(1, self::V1);
-        $this->database->table('trf_plan_terms')->insert([
-            ...$this->rawTerm($base, $feature, 'rate'),
-            'schema_version' => '1',
-            'params_json' => '{"rate":1.0}',
-        ]);
+        if ($useDraftApi) {
+            $base = $this->draft(1, self::V1, terms: [
+                'rate' => [
+                    'featureId' => $feature,
+                    'ruleState' => RuleState::Enabled,
+                    'schemaVersion' => '1',
+                    'params' => ['rate' => 1.0, 'nested' => ['values' => [1, 1.0, 1.23456789]]],
+                ],
+            ]);
+        } else {
+            $base = $this->draft(1, self::V1);
+            $this->database->table('trf_plan_terms')->insert([
+                ...$this->rawTerm($base, $feature, 'rate'),
+                'schema_version' => '1',
+                'params_json' => '{"rate":1.0,"nested":{"values":[1,1.0,1.23456789]}}',
+            ]);
+        }
         self::assertSame(1, $this->publish($base, 'publish-rate')->policyEpoch);
         $digest = $this->versionRow($base)->terms_digest;
 
@@ -826,7 +841,8 @@ final class CatalogPostgresTest extends TestCase
 
         foreach ([$base, $child, $grandchild] as $versionId) {
             $term = $this->store->terms(self::SPACE, $versionId)['rate'];
-            self::assertSame(['rate' => 1.0], $term->params);
+            self::assertSame(1.0, $term->params['rate']);
+            self::assertSame([1, 1.0, 1.23456789], $term->params['nested']->values);
             self::assertSame($base, $term->originVersionId);
             self::assertSame($digest, $this->versionRow($versionId)->terms_digest);
         }
