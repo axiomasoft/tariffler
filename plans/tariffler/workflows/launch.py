@@ -272,10 +272,15 @@ def do_launch(args, task, table, repo, directory):
         if args.extra_grok and not any(r["role"] == "review" and r["lane"] == "primary" and r["head"] == head
                                        for r in history["launches"]):
             raise ValueError("Complete the primary E7.3 review before requesting Grok")
+        allow_extra = getattr(args, "allow_extra", False)
         if feedback_file and not transferred:
             last_review = history["launches"][-1] if history["launches"] else {}
-            if last_review.get("role") != "review" or last_review["head"] != head:
+            if last_review.get("role") != "review":
                 raise ValueError("Feedback must belong to the last review of the current candidate")
+            if last_review["head"] != head:
+                if not allow_extra:
+                    raise ValueError("Feedback must belong to the last review of the current candidate")
+                git(repo, "merge-base", "--is-ancestor", last_review["head"], head)
             expected = artifacts(Path(last_review["repo"]), last_review) / "review-receipt.json"
             if Path(feedback_file).resolve() != expected.resolve():
                 published = published_review(task)
@@ -285,10 +290,10 @@ def do_launch(args, task, table, repo, directory):
                 feedback_file = expected
             cmd(["orch.py", "validate", "review-receipt", str(expected)], repo)
             feedback = read(expected)
-            if feedback["run"] != last_review["run"] or feedback["candidate"]["head"] != head:
+            if feedback["run"] != last_review["run"] or feedback["candidate"]["head"] != last_review["head"]:
                 raise ValueError("Feedback does not match the current candidate")
-        if args.feedback and sum(r["role"] == "implement" and r.get("brief_digest") == brief_digest
-                                 for r in history["launches"]) >= 3:
+        if args.feedback and not allow_extra and sum(r["role"] == "implement" and r.get("brief_digest") == brief_digest
+                                                     for r in history["launches"]) >= 3:
             raise ValueError("Correction already reviewed or in progress; report remaining findings to the owner")
         if history["launches"]:
             last = history["launches"][-1]
@@ -437,6 +442,9 @@ def main():
             p.add_argument("--start", action="store_true", help="start SKM; default only previews routes")
             p.add_argument("--feedback", type=Path)
             p.add_argument("--extra-grok", action="store_true")
+            if name == "implement":
+                p.add_argument("--allow-extra", action="store_true",
+                               help="allow an owner-authorized extra correction cycle")
         else:
             p.add_argument("--receipt", required=True)
             source = p.add_mutually_exclusive_group(required=True)
