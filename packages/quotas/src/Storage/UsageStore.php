@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tariffler\Quotas\Storage;
 
+use Closure;
 use DateTimeImmutable;
 use Illuminate\Database\PostgresConnection;
 use Illuminate\Database\Query\Builder;
@@ -13,6 +14,8 @@ use LogicException;
 use stdClass;
 use Tariffler\Core\Access\AuthorityHeads;
 use Tariffler\Core\Access\DecideAccess;
+use Tariffler\Core\Catalog\CatalogRejection;
+use Tariffler\Core\Contracts\AuthorityVerifier;
 use Tariffler\Core\Data\AccessQuery;
 use Tariffler\Core\Data\AuthorityProof;
 use Tariffler\Core\Data\CanonicalJson;
@@ -35,16 +38,23 @@ use Tariffler\Quotas\Enums\ReservationState;
  *
  * @phpstan-import-type Consent from QuotaStore
  * @phpstan-import-type Grant from QuotaStore
+ * @phpstan-import-type Balance from QuotaStore
  *
  * @phpstan-type Reservation stdClass&object{id: string, space_id: string, source_ref: string, operation_key: string, work_ref: string, snapshot_id: string, state: string, lease_until: string, fence: int, state_version: int, dispatch_attempt: ?string}
  * @phpstan-type Part array{meter_id: string, pool_id: ?string, grant_id: ?string, binding_window_id: ?string, consent_window_id: ?string, included_max: numeric-string, billable_max: numeric-string}
- * @phpstan-type StoredPart stdClass&object{id: string, pool_id: ?string, grant_id: ?string, binding_window_id: ?string, consent_window_id: ?string, included_max: numeric-string, billable_max: numeric-string}
+ * @phpstan-type StoredPart stdClass&object{id: ?string, pool_id: ?string, grant_id: ?string, binding_window_id: ?string, consent_window_id: ?string, included_max: numeric-string, billable_max: numeric-string}
  * @phpstan-type Window stdClass&object{id: string, export_partition: string, period_ref: string, starts_at: string, ends_at: string, status: string, basis_refs: string}
- * @phpstan-type Snapshot stdClass&object{query: object{beneficiary: stdClass, context: ?string, feature: string, seller: ?stdClass, environment: ?string}, coverage: stdClass, admitted_until: string, meter: object{id: string}, binding_id: string, billable_max: numeric-string, consent?: object{id: string, billing_route_version: string}}
+ * @phpstan-type Snapshot stdClass&object{id: string, space_id: string, query: object{beneficiary: stdClass, context: ?string, feature: string, seller: ?stdClass, environment: ?string},
+ *     coverage: stdClass&object{included_basis?: ?stdClass}, admitted_until: string, meter: object{id: string, unit: string}, binding_id: string,
+ *     included_max: numeric-string, billable_max: numeric-string, consent?: object{id: string, billing_route_version: string, cap_minor: numeric-string,
+ *     overage_basis_ref: stdClass, payer_ref: stdClass}, consent_window_limit?: numeric-string, commercial_mapping?: stdClass, period_ref: string, original_basis_ref: string,
+ *     windows: list<object{id: string, starts_at: string, ends_at: string}>, record_part?: StoredPart, allocator_version: string}
+ * @phpstan-type LockedParts array{pools: array<string, Balance>, bindings: array<string, object{limit_minor: numeric-string, held: numeric-string, used: numeric-string}>,
+ *     grants: array<string, Grant>, consents: array<string, object{cap_minor: numeric-string, held: numeric-string, used: numeric-string}>}
  */
 final readonly class UsageStore
 {
-    public function __construct(private QuotaStore $quotas, private AuthorityHeads $authority) {}
+    public function __construct(private QuotaStore $quotas, private AuthorityHeads $authority, private CommandJournal $journal) {}
 
     public function table(PostgresConnection $db, string $table, string $space): Builder
     {
@@ -99,6 +109,64 @@ final readonly class UsageStore
         );
     }
 
+    /** @param Snapshot $snapshot */
+    public static function sameSubject(AccessQuery $query, stdClass $snapshot): bool
+    {
+        $original = $snapshot->query;
+
+        return CanonicalJson::encode($query->beneficiary) === CanonicalJson::encode($original->beneficiary)
+            && $query->serviceContext === $original->context && $query->featureKey === $original->feature
+            && CanonicalJson::encode($query->seller) === CanonicalJson::encode($original->seller)
+            && $query->environment === $original->environment;
+    }
+
+    /** @param array<string, mixed> $input */
+    public function authorizeRevision(
+        AuthorityVerifier $verifier, CommandIdentity $identity, AccessQuery $query, string $action, array $input,
+    ): AuthorityProof|CommandReceipt {
+        self::matchIdentity($identity, $query, $action, $input);
+        $direct = $this->outsideTransaction();
+        $proof = $verifier->verify($query, $action, $identity->operationKey);
+        $failure = $this->checkProof($direct, $identity, $query, $proof);
+
+        return $failure === null ? $proof : self::refused($direct, $identity, $failure)->command;
+    }
+
+    /**
+     * @param  Closure(PostgresConnection): void  $lockChain
+     * @param  Closure(PostgresConnection, int): CommandEffect  $write
+     */
+    public function runRevision(
+        CommandIdentity $identity, AccessQuery $query, AuthorityProof $proof, Closure $lockChain, Closure $write,
+    ): CommandReceipt {
+        $space = $identity->space->externalId;
+        try {
+            return $this->journal->run($identity, function (PostgresConnection $db) use ($identity, $query, $proof, $space, $lockChain, $write): CommandEffect {
+                $lockChain($db);
+                $epoch = $this->quotas->policyEpoch($db, $space, lock: true);
+                $failure = $this->checkProof($db, $identity, $query, $proof, lock: true);
+                if ($failure !== null) {
+                    throw new CatalogRejection($failure->value);
+                }
+
+                $result = $write($db, $epoch);
+                if (($failure = $this->checkProof($db, $identity, $query, $proof)) !== null) {
+                    throw new CatalogRejection($failure->value);
+                }
+
+                return $result;
+            });
+        } catch (CatalogRejection $rejection) {
+            return self::refused($this->outsideTransaction(), $identity, $rejection->getMessage())->command;
+        }
+    }
+
+    public function lockFact(PostgresConnection $db, string $space, Ref $source, string $factId): void
+    {
+        $key = CanonicalJson::encode([$space, $source, $factId]);
+        $db->selectOne('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))', [$key], false);
+    }
+
     /** @return array<string, mixed> */
     public static function coverageKey(CoverageDecision $decision): array
     {
@@ -134,6 +202,21 @@ final readonly class UsageStore
             'component_ref' => Ref::fromKey($consent->component_ref), 'price_ref' => Ref::fromKey($consent->price_ref),
             'calendar_ref' => Ref::fromKey($consent->calendar_ref), 'evidence_ref' => Ref::fromKey($consent->evidence_ref),
         ];
+    }
+
+    /**
+     * @param  Consent  $consent
+     * @param  Window  $window
+     * @param  array<string, mixed>  $mapping
+     */
+    public static function commercialMapping(stdClass $consent, stdClass $window, array $mapping, Ref $subject): stdClass
+    {
+        return (object) ([
+            'agreementRef' => Ref::fromKey($consent->agreement_ref), 'agreementRevision' => $consent->agreement_revision,
+            'componentRef' => Ref::fromKey($consent->component_ref), 'priceRef' => Ref::fromKey($consent->price_ref),
+            'periodRef' => $window->period_ref, 'periodStart' => $window->starts_at, 'periodEnd' => $window->ends_at,
+            'routeVersion' => $consent->billing_route_version, 'consentValid' => $consent->valid,
+        ] + $mapping + ['subjectRef' => $subject]);
     }
 
     public function checkProof(
@@ -174,7 +257,7 @@ final readonly class UsageStore
      * @param  non-empty-list<Ref>  $bases
      * @return list<Window>
      */
-    public function lockWindows(PostgresConnection $db, string $space, array $bases, DateTimeImmutable $at): array
+    public function lockWindows(PostgresConnection $db, string $space, array $bases, DateTimeImmutable $at, bool $exclusive = false): array
     {
         $instant = CatalogStore::timestamp($at);
         $query = $this->table($db, 'trf_stream_windows', $space)->where('starts_at', '<=', $instant)->where('ends_at', '>', $instant);
@@ -186,7 +269,7 @@ final readonly class UsageStore
         });
 
         /** @var list<Window> */
-        return $query->orderBy('id')->lock('for share')->get()->all();
+        return $query->orderBy('id')->lock($exclusive ? 'for no key update' : 'for share')->get()->all();
     }
 
     /**
@@ -215,12 +298,31 @@ final readonly class UsageStore
     }
 
     /** @return list<Window> */
-    public function lockReservationWindows(PostgresConnection $db, string $space, string $id): array
+    public function lockReservationWindows(PostgresConnection $db, string $space, string $id, bool $exclusive = false): array
     {
         $work = $this->table($db, 'trf_window_work', $space)->where('reservation_id', $id)->select('stream_window_id');
 
         /** @var list<Window> */
-        return $this->table($db, 'trf_stream_windows', $space)->whereIn('id', $work)->orderBy('id')->lock('for share')->get()->all();
+        return $this->table($db, 'trf_stream_windows', $space)->whereIn('id', $work)->orderBy('id')
+            ->lock($exclusive ? 'for no key update' : 'for share')->get()->all();
+    }
+
+    /**
+     * @param  Snapshot  $snapshot
+     * @return list<Window>
+     */
+    public function lockSnapshotWindows(PostgresConnection $db, string $space, stdClass $snapshot): array
+    {
+        /** @var list<Window> */
+        return $this->table($db, 'trf_stream_windows', $space)->whereIn('id', array_column($snapshot->windows, 'id'))
+            ->orderBy('id')->lock('for no key update')->get()->all();
+    }
+
+    /** @param list<Window> $windows */
+    public function markWindowsDirty(PostgresConnection $db, string $space, array $windows, bool $onlySealed = false): void
+    {
+        $ids = array_column($onlySealed ? array_filter($windows, static fn (stdClass $window): bool => $window->status === 'sealed') : $windows, 'id');
+        $this->table($db, 'trf_stream_windows', $space)->whereIn('id', $ids)->where('dirty', false)->update(['dirty' => true]);
     }
 
     /** @return Reservation|null */
@@ -277,11 +379,36 @@ final readonly class UsageStore
      */
     public function snapshot(PostgresConnection $db, stdClass $row): stdClass
     {
-        /** @var string $body */
-        $body = $this->table($db, 'trf_decision_snapshots', $row->space_id)->where('id', $row->snapshot_id)->value('body');
+        return $this->snapshotById($db, $row->space_id, $row->snapshot_id);
+    }
 
+    /** @return Snapshot */
+    public function snapshotById(PostgresConnection $db, string $space, string $id): stdClass
+    {
+        /** @var object{body: string, digest: string} $row */
+        $row = $this->table($db, 'trf_decision_snapshots', $space)->where('id', $id)->sole(['body', 'digest']);
         /** @var Snapshot */
-        return CanonicalJson::decodeStoredObject($body);
+        $snapshot = CanonicalJson::decodeStoredObject($row->body);
+        if (! hash_equals($row->digest, hash('sha256', CanonicalJson::encodeStoredObject($snapshot)))) {
+            throw new LogicException('The original usage snapshot does not match its digest.');
+        }
+
+        return $snapshot;
+    }
+
+    /** @param array<string, mixed> $snapshot */
+    public function storeSnapshot(
+        PostgresConnection $db, string $space, DateTimeImmutable $at, int $epoch, Ref $basis, string $period, array $snapshot,
+    ): string {
+        $id = (string) Str::uuid();
+        $position = [
+            'space_id' => $space, 'id' => $id, 'format_version' => 1, 'effective_at' => CatalogStore::timestamp($at),
+            'known_seq' => $epoch, 'original_basis_ref' => $basis->key(), 'period_ref' => $period,
+        ];
+        $body = CanonicalJson::encodeStoredObject((object) (['known_seq' => (string) $epoch] + $position + $snapshot));
+        $db->table('trf_decision_snapshots')->insert($position + ['body' => $body, 'digest' => hash('sha256', $body)]);
+
+        return $id;
     }
 
     /**
@@ -294,16 +421,8 @@ final readonly class UsageStore
         string $period, array $windows, array $snapshot, array $parts, DateTimeImmutable $lease, string $included, string $billable,
     ): CommandEffect {
         $space = $identity->space->externalId;
-        $snapshotId = (string) Str::uuid();
+        $snapshotId = $this->storeSnapshot($db, $space, $at, $epoch, $basis, $period, $snapshot);
         $id = (string) Str::uuid();
-        $position = [
-            'space_id' => $space, 'id' => $snapshotId, 'format_version' => 1, 'effective_at' => CatalogStore::timestamp($at),
-            'known_seq' => $epoch, 'original_basis_ref' => $basis->key(), 'period_ref' => $period,
-        ];
-        $body = CanonicalJson::encodeStoredObject((object) (['known_seq' => (string) $epoch] + $position + $snapshot));
-        $db->table('trf_decision_snapshots')->insert($position + [
-            'body' => $body, 'digest' => hash('sha256', $body),
-        ]);
         $reservation = [
             'space_id' => $space, 'id' => $id, 'source_ref' => $identity->source->key(), 'operation_key' => $identity->operationKey,
             'work_ref' => $identity->operationKey, 'snapshot_id' => $snapshotId, 'state' => ReservationState::Held->value,
@@ -330,24 +449,46 @@ final readonly class UsageStore
     public function returnHold(PostgresConnection $db, stdClass $row, Ref $source, string $kind): void
     {
         $space = $row->space_id;
-        /** @var list<StoredPart> $parts */
-        $parts = $this->table($db, 'trf_reservation_parts', $space)->where('reservation_id', $row->id)->orderBy('ordinal')->get()->all();
-        $pools = self::resourceIds($parts, 'pool_id');
-        if ($pools !== []) {
-            $this->quotas->lockPools($db, $space, $pools);
-        }
-        $this->lockResource($db, $space, 'trf_binding_windows', self::resourceIds($parts, 'binding_window_id'));
-        /** @var array<string, Grant> $grants */
-        $grants = $this->lockResource($db, $space, 'trf_grants', self::resourceIds($parts, 'grant_id'));
-        $this->lockResource($db, $space, 'trf_consent_windows', self::resourceIds($parts, 'consent_window_id'));
+        $parts = $this->parts($db, $space, $row->id);
+        ['grants' => $grants] = $this->lockParts($db, $space, $parts);
         $at = CommandJournal::now($db);
         foreach ($parts as $part) {
             $grant = $grants[$part->grant_id] ?? null;
-            $expired = $grant !== null && (($grant->expires_at !== null && $at >= new DateTimeImmutable($grant->expires_at))
-                || ($grant->voided_at !== null && $at >= new DateTimeImmutable($grant->voided_at)));
+            $expired = self::closed($grant, $at);
             $this->move($db, $space, $part, $source, $at, $kind, bcsub('0', $part->included_max, 0),
                 bcsub('0', $part->billable_max, 0), $expired ? $part->included_max : '0');
         }
+    }
+
+    /** @return list<StoredPart> */
+    public function parts(PostgresConnection $db, string $space, string $reservation): array
+    {
+        /** @var list<StoredPart> */
+        return $this->table($db, 'trf_reservation_parts', $space)->where('reservation_id', $reservation)->orderBy('ordinal')->get()->all();
+    }
+
+    /**
+     * @param  list<StoredPart>  $parts
+     * @return LockedParts
+     */
+    public function lockParts(PostgresConnection $db, string $space, array $parts): array
+    {
+        $pools = $this->quotas->lockPools($db, $space, self::resourceIds($parts, 'pool_id'));
+        /** @var LockedParts['bindings'] $bindings */
+        $bindings = $this->lockResource($db, $space, 'trf_binding_windows', self::resourceIds($parts, 'binding_window_id'));
+        /** @var LockedParts['grants'] $grants */
+        $grants = $this->lockResource($db, $space, 'trf_grants', self::resourceIds($parts, 'grant_id'));
+        /** @var LockedParts['consents'] $consents */
+        $consents = $this->lockResource($db, $space, 'trf_consent_windows', self::resourceIds($parts, 'consent_window_id'));
+
+        return compact('pools', 'bindings', 'grants', 'consents');
+    }
+
+    /** @param Grant|null $grant */
+    public static function closed(?stdClass $grant, DateTimeImmutable $at): bool
+    {
+        return $grant !== null && (($grant->expires_at !== null && $at >= new DateTimeImmutable($grant->expires_at))
+            || ($grant->voided_at !== null && $at >= new DateTimeImmutable($grant->voided_at)));
     }
 
     /**
@@ -380,22 +521,25 @@ final readonly class UsageStore
      * @param  numeric-string  $included
      * @param  numeric-string  $billable
      * @param  numeric-string  $expired
+     * @param  numeric-string  $includedUsed
+     * @param  numeric-string  $billableUsed
      */
-    private function move(
+    public function move(
         PostgresConnection $db, string $space, stdClass $part, Ref $source, DateTimeImmutable $at, string $kind,
-        string $included, string $billable, string $expired,
+        string $included, string $billable, string $expired, string $includedUsed = '0', string $billableUsed = '0',
+        ?string $revision = null,
     ): void {
         foreach ([
-            'trf_pool_balances' => ['pool_id', $part->pool_id, $included, $expired],
-            'trf_binding_windows' => ['id', $part->binding_window_id, $included, '0'],
-            'trf_grants' => ['id', $part->grant_id, $included, $expired],
-            'trf_consent_windows' => ['id', $part->consent_window_id, $billable, '0'],
-        ] as $table => [$key, $id, $held, $closed]) {
+            'trf_pool_balances' => ['pool_id', $part->pool_id, $included, $includedUsed, $expired],
+            'trf_binding_windows' => ['id', $part->binding_window_id, $included, $includedUsed, '0'],
+            'trf_grants' => ['id', $part->grant_id, $included, $includedUsed, $expired],
+            'trf_consent_windows' => ['id', $part->consent_window_id, $billable, $billableUsed, '0'],
+        ] as $table => [$key, $id, $held, $used, $closed]) {
             if ($id !== null) {
                 $row = $this->table($db, $table, $space)->where($key, $id);
-                /** @var object{held: numeric-string, expired: numeric-string} $current */
+                /** @var object{held: numeric-string, used: numeric-string, expired: numeric-string} $current */
                 $current = $row->sole();
-                $values = ['held' => bcadd($current->held, $held, 0)];
+                $values = ['held' => bcadd($current->held, $held, 0), 'used' => bcadd($current->used, $used, 0)];
                 if ($closed !== '0') {
                     $values['expired'] = bcadd($current->expired, $closed, 0);
                 }
@@ -403,11 +547,14 @@ final readonly class UsageStore
             }
         }
         $db->table('trf_movements')->insert([
-            'space_id' => $space, 'effect_key' => $kind.':'.$part->id, 'kind' => $kind, 'source_ref' => $source->key(),
+            'space_id' => $space, 'effect_key' => $kind.':'.($revision === null ? $part->id : $revision.':'.($part->id ?? 'record')),
+            'kind' => $kind, 'source_ref' => $source->key(), 'usage_revision_id' => $revision,
             'reservation_part_id' => $part->id, 'pool_id' => $part->pool_id, 'grant_id' => $part->grant_id,
             'binding_window_id' => $part->binding_window_id, 'consent_window_id' => $part->consent_window_id,
-            'delta_held' => $included, 'delta_expired' => $expired, 'cap_held_delta' => $billable,
-            'limit_held_delta' => $part->binding_window_id === null ? '0' : $included, 'effective_at' => CatalogStore::timestamp($at),
+            'delta_held' => $included, 'delta_used' => $includedUsed, 'delta_expired' => $expired,
+            'cap_held_delta' => $billable, 'cap_used_delta' => $billableUsed,
+            'limit_held_delta' => $part->binding_window_id === null ? '0' : $included,
+            'limit_used_delta' => $part->binding_window_id === null ? '0' : $includedUsed, 'effective_at' => CatalogStore::timestamp($at),
         ]);
     }
 }

@@ -8,7 +8,9 @@ use DateTimeImmutable;
 use InvalidArgumentException;
 use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\Ref;
+use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Quotas\Funding\MinorUnits;
+use Tariffler\Quotas\Storage\UsageStore;
 
 final readonly class UsageFact
 {
@@ -17,6 +19,10 @@ final readonly class UsageFact
     public ?string $attempt;
 
     public string $meter;
+
+    public ?string $workRef;
+
+    public ?string $snapshotId;
 
     /** @param array<string, mixed> $breakdown */
     public function __construct(
@@ -30,14 +36,37 @@ final readonly class UsageFact
         public DateTimeImmutable $until,
         public Ref $evidence,
         public array $breakdown = [],
+        ?string $workRef = null,
+        public int $revision = 1,
+        public ?string $predecessorDigest = null,
+        ?string $snapshotId = null,
+        public bool $final = true,
     ) {
-        if ($factId === '' || $attempt === '' || $meter === '' || $unit === '' || $from >= $until) {
+        if ($factId === '' || $attempt === '' || $workRef === '' || $meter === '' || $unit === '' || $from >= $until) {
             throw new InvalidArgumentException('Usage facts require an identity, meter, unit and nonempty interval.');
+        }
+        if ($revision < 1 || ($revision === 1) !== ($predecessorDigest === null)
+            || ($predecessorDigest !== null && preg_match('/^[0-9a-f]{64}$/D', $predecessorDigest) !== 1)) {
+            throw new InvalidArgumentException('A replacement fact requires the previous revision digest.');
         }
         MinorUnits::validate($quantity);
         CanonicalJson::encodeStoredObject((object) $breakdown);
         $this->factId = Ref::normalizeId($factId);
         $this->attempt = Ref::normalizeId($attempt);
         $this->meter = Ref::normalizeId($meter);
+        $this->workRef = Ref::normalizeId($workRef);
+        $this->snapshotId = $snapshotId === null ? null : UsageStore::uuid($snapshotId);
+    }
+
+    /** @return array<string, mixed> */
+    public function input(): array
+    {
+        return [
+            'source' => $this->source, 'fact_id' => $this->factId, 'work_ref' => $this->workRef, 'attempt' => $this->attempt,
+            'meter_id' => $this->meter, 'unit' => $this->unit, 'quantity' => $this->quantity,
+            'from' => CatalogStore::timestamp($this->from), 'until' => CatalogStore::timestamp($this->until),
+            'evidence' => $this->evidence, 'breakdown' => (object) $this->breakdown, 'final' => $this->final,
+            'revision' => (string) $this->revision, 'predecessor_digest' => $this->predecessorDigest, 'snapshot_id' => $this->snapshotId,
+        ];
     }
 }

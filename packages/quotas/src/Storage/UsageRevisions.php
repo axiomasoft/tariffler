@@ -1,0 +1,270 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tariffler\Quotas\Storage;
+
+use DateTimeImmutable;
+use Illuminate\Database\PostgresConnection;
+use Illuminate\Database\Query\Builder;
+use LogicException;
+use stdClass;
+use Tariffler\Core\Data\CanonicalJson;
+use Tariffler\Core\Data\CommandEffect;
+use Tariffler\Core\Data\Ref;
+use Tariffler\Core\Storage\CatalogStore;
+use Tariffler\Core\Storage\CommandJournal;
+use Tariffler\Quotas\Data\UsageFact;
+use Tariffler\Quotas\Enums\AllocationKind;
+use Tariffler\Quotas\Funding\MinorUnits;
+use Tariffler\Quotas\Usage\AllocateUsage;
+
+/**
+ * @internal
+ *
+ * @phpstan-import-type Snapshot from UsageStore
+ * @phpstan-import-type StoredPart from UsageStore
+ * @phpstan-import-type LockedParts from UsageStore
+ *
+ * @phpstan-type Revision stdClass&object{id: string, source_ref: string, fact_id: string, revision: int,
+ *     reservation_id: ?string, snapshot_id: string, work_ref: ?string, attempt_ref: ?string, meter_id: string,
+ *     unit: string, quantity: numeric-string, digest: string, evidence_ref: string, result_body: string}
+ * @phpstan-type AllocationRow stdClass&object{id: string, usage_revision_id: string, slice_key: string, kind: string,
+ *     quantity: numeric-string, reason: ?string, basis_ref: ?string, payer_ref: ?string}
+ * @phpstan-type Slice array{part: StoredPart, key: string, kind: AllocationKind::Included|AllocationKind::Billable,
+ *     held: numeric-string, previous: numeric-string, free: numeric-string}
+ */
+final readonly class UsageRevisions
+{
+    private const string NUMERIC_MAX = '99999999999999999999999999999999999999';
+
+    public function __construct(private UsageStore $store, private AllocateUsage $allocate) {}
+
+    public function chain(PostgresConnection $db, string $space, Ref $source, string $fact): Builder
+    {
+        return $this->store->table($db, 'trf_usage_revisions', $space)->where('source_ref', $source->key())->where('fact_id', $fact);
+    }
+
+    /** @return Revision|null */
+    public function revision(PostgresConnection $db, string $space, Ref $source, string $fact, ?int $revision = null): ?stdClass
+    {
+        $chain = $this->chain($db, $space, $source, $fact);
+        if ($revision !== null) {
+            $chain->where('revision', $revision);
+        }
+
+        /** @var Revision|null */
+        return $chain->orderByDesc('revision')->first();
+    }
+
+    /** @return Revision|null */
+    public function byId(PostgresConnection $db, string $space, string $id): ?stdClass
+    {
+        /** @var Revision|null */
+        return $this->store->table($db, 'trf_usage_revisions', $space)->where('id', $id)->first();
+    }
+
+    /** @return AllocationRow|null */
+    public function allocation(PostgresConnection $db, string $space, string $id): ?stdClass
+    {
+        /** @var AllocationRow|null */
+        return $this->store->table($db, 'trf_usage_allocations', $space)->where('id', $id)->first();
+    }
+
+    /**
+     * @param  Snapshot  $snapshot
+     * @param  array<string, mixed>  $approval
+     */
+    public static function digest(UsageFact $fact, stdClass $snapshot, ?Ref $reason = null, array $approval = []): string
+    {
+        return CanonicalJson::commandDigest([
+            'fact' => ['snapshot_id' => $snapshot->id] + $fact->input(), 'space_id' => $snapshot->space_id,
+            'reason' => $reason, 'approval' => (object) $approval,
+        ]);
+    }
+
+    /** @param Revision $row */
+    public static function replay(stdClass $row, string $digest): CommandEffect
+    {
+        if (! hash_equals($row->digest, $digest)) {
+            return UsageStore::reject('conflict');
+        }
+
+        /** @var array<string, mixed> $body */
+        $body = json_decode($row->result_body, true, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
+
+        return new CommandEffect(ref: $row->id, body: ['fact_replay' => true] + $body);
+    }
+
+    /** @param Snapshot $snapshot */
+    public static function matchesSnapshot(UsageFact $fact, stdClass $snapshot): bool
+    {
+        if ($fact->meter !== $snapshot->meter->id || $fact->unit !== $snapshot->meter->unit
+            || ($fact->snapshotId !== null && $fact->snapshotId !== $snapshot->id)) {
+            return false;
+        }
+        foreach ($snapshot->windows as $window) {
+            if ($fact->from < new DateTimeImmutable($window->starts_at) || $fact->until > new DateTimeImmutable($window->ends_at)) {
+                return false;
+            }
+        }
+
+        return $snapshot->windows !== [];
+    }
+
+    /**
+     * The fact and window gates are already held. Persist a full revision and its deltas on the caller's transaction.
+     *
+     * @param  Snapshot  $snapshot
+     * @param  list<StoredPart>  $parts
+     * @param  Revision|null  $previous
+     */
+    public function write(
+        PostgresConnection $db, string $space, UsageFact $fact, stdClass $snapshot, string $digest, array $parts,
+        ?string $reservation = null, ?stdClass $previous = null, ?Ref $reason = null,
+    ): CommandEffect {
+        if ($snapshot->allocator_version !== '1') {
+            throw new LogicException('Unsupported usage allocator version.');
+        }
+        $resources = $this->store->lockParts($db, $space, $parts);
+        $at = CommandJournal::now($db);
+        /** @var array<string, numeric-string> $prior */
+        $prior = $previous === null ? [] : $this->store->table($db, 'trf_usage_allocations', $space)
+            ->where('usage_revision_id', $previous->id)->where('kind', '<>', AllocationKind::Unresolved->value)
+            ->pluck('quantity', 'slice_key')->all();
+        $settling = $reservation !== null && $previous === null;
+        $slices = $this->slices($snapshot, $parts, $resources, $prior, $settling, $at);
+        $totals = ['included' => ['previous' => '0', 'free' => '0'], 'billable' => ['previous' => '0', 'free' => '0']];
+        foreach ($slices as $slice) {
+            $kind = $slice['kind']->value;
+            $totals[$kind]['previous'] = bcadd($totals[$kind]['previous'], $slice['previous'], 0);
+            $totals[$kind]['free'] = bcadd($totals[$kind]['free'], $slice['free'], 0);
+        }
+        $split = $this->allocate->allocate($fact->quantity, $snapshot->included_max, $snapshot->billable_max,
+            $totals['included']['previous'], $totals['billable']['previous'], $totals['included']['free'], $totals['billable']['free']);
+        $consent = $snapshot->consent ?? null;
+        $paidBasis = self::refKey($consent?->overage_basis_ref);
+        $payer = self::refKey($consent?->payer_ref);
+        $includedBasis = self::refKey($snapshot->coverage->included_basis ?? null);
+        $row = QuotaStore::row($space, []);
+        $id = $row['id'];
+        assert(is_string($id));
+        $allocations = [];
+        $unresolvedId = null;
+        if ($split['unresolved'] !== '0') {
+            $unresolved = QuotaStore::row($space, [
+                'usage_revision_id' => $id, 'slice_key' => 'unresolved', 'kind' => AllocationKind::Unresolved->value,
+                'quantity' => $split['unresolved'], 'reason' => $split['reason'],
+            ]);
+            $allocations[] = $unresolved;
+            $unresolvedId = $unresolved['id'];
+        }
+        $result = $split + [
+            'digest' => $digest, 'fact_id' => $fact->factId, 'revision' => (string) $fact->revision, 'snapshot_id' => $snapshot->id,
+            'original_basis_ref' => $snapshot->original_basis_ref, 'payer_ref' => $payer, 'period_ref' => $snapshot->period_ref,
+            'commercial_mapping' => $snapshot->commercial_mapping ?? null, 'unresolved_allocation_id' => $unresolvedId,
+        ];
+        $db->table('trf_usage_revisions')->insert($row + [
+            'source_ref' => $fact->source->key(), 'fact_id' => $fact->factId, 'revision' => $fact->revision,
+            'predecessor_id' => $previous?->id, 'predecessor_digest' => $fact->predecessorDigest,
+            'reservation_id' => $reservation, 'snapshot_id' => $snapshot->id, 'work_ref' => $fact->workRef, 'attempt_ref' => $fact->attempt,
+            'meter_id' => $fact->meter, 'unit' => $fact->unit, 'quantity' => $fact->quantity,
+            'physical_breakdown' => CanonicalJson::encodeCommandResult($fact->breakdown),
+            'started_at' => CatalogStore::timestamp($fact->from), 'ended_at' => CatalogStore::timestamp($fact->until),
+            'evidence_ref' => $fact->evidence->key(), 'reason_ref' => $reason?->key(), 'digest' => $digest,
+            'result_body' => CanonicalJson::encodeCommandResult($result), 'recorded_at' => CatalogStore::timestamp($at),
+        ]);
+
+        // Preserve already-used original lots first. On decreases, release the tail in original depletion order.
+        $keep = [
+            'included' => MinorUnits::min($totals['included']['previous'], $split['included']),
+            'billable' => MinorUnits::min($totals['billable']['previous'], $split['billable']),
+        ];
+        $add = ['included' => bcsub($split['included'], $keep['included'], 0), 'billable' => bcsub($split['billable'], $keep['billable'], 0)];
+        foreach ($slices as $slice) {
+            $part = $slice['part'];
+            $kind = $slice['kind']->value;
+            $kept = MinorUnits::min($keep[$kind], $slice['previous']);
+            $added = MinorUnits::min($add[$kind], $slice['free']);
+            $keep[$kind] = bcsub($keep[$kind], $kept, 0);
+            $add[$kind] = bcsub($add[$kind], $added, 0);
+            $quantity = bcadd($kept, $added, 0);
+            $isIncluded = $slice['kind'] === AllocationKind::Included;
+            if ($quantity !== '0') {
+                $allocations[] = QuotaStore::row($space, [
+                    'usage_revision_id' => $id, 'slice_key' => $slice['key'], 'kind' => $kind, 'quantity' => $quantity,
+                    'basis_ref' => $isIncluded ? $includedBasis : $paidBasis, 'payer_ref' => $isIncluded ? null : $payer,
+                    'reservation_part_id' => $part->id, 'pool_id' => $part->pool_id, 'grant_id' => $part->grant_id,
+                    'binding_window_id' => $part->binding_window_id, 'consent_window_id' => $part->consent_window_id,
+                ]);
+            }
+            $used = bcsub($quantity, $slice['previous'], 0);
+            if ($used === '0' && $slice['held'] === '0') {
+                continue;
+            }
+            $held = bcsub('0', $slice['held'], 0);
+            $expired = UsageStore::closed($resources['grants'][$part->grant_id] ?? null, $at)
+                ? MinorUnits::max('0', bcsub(bcsub('0', $held, 0), $used, 0)) : '0';
+            $this->store->move($db, $space, $part, $fact->source, $at, $previous !== null ? 'correct' : ($settling ? 'settle' : 'record'),
+                $isIncluded ? $held : '0', $isIncluded ? '0' : $held, $expired, $isIncluded ? $used : '0', $isIncluded ? '0' : $used, $id);
+        }
+        foreach ($allocations as $allocation) {
+            $db->table('trf_usage_allocations')->insert($allocation);
+        }
+
+        return new CommandEffect(ref: $id, body: $result);
+    }
+
+    /**
+     * @param  Snapshot  $snapshot
+     * @param  list<StoredPart>  $parts
+     * @param  LockedParts  $resources
+     * @param  array<string, numeric-string>  $prior
+     * @return list<Slice>
+     */
+    private function slices(stdClass $snapshot, array $parts, array $resources, array $prior, bool $settling, DateTimeImmutable $at): array
+    {
+        $slices = [];
+        $bindingFree = [];
+        foreach ($parts as $part) {
+            $key = $part->id ?? 'record';
+            $previous = $prior[$key] ?? '0';
+            $isIncluded = $part->pool_id !== null;
+            $kind = $isIncluded ? AllocationKind::Included : AllocationKind::Billable;
+            $max = $isIncluded ? $part->included_max : $part->billable_max;
+            $held = $settling ? $max : '0';
+            if ($isIncluded) {
+                $balance = $resources['pools'][$part->pool_id];
+                $grant = $resources['grants'][$part->grant_id] ?? null;
+                $free = match (true) {
+                    $balance->granted === null => bcsub(self::NUMERIC_MAX, $balance->used, 0),
+                    $settling => $held,
+                    $grant !== null && ! UsageStore::closed($grant, $at) => QuotaStore::free($grant),
+                    default => '0',
+                };
+                $free = MinorUnits::min($free, bcsub($max, $previous, 0));
+                if (! $settling && $part->binding_window_id !== null) {
+                    $id = $part->binding_window_id;
+                    $limit = $resources['bindings'][$id];
+                    $bindingFree[$id] ??= bcsub(bcsub($limit->limit_minor, $limit->held, 0), $limit->used, 0);
+                    $free = MinorUnits::min($free, $bindingFree[$id]);
+                    $bindingFree[$id] = bcsub($bindingFree[$id], $free, 0);
+                }
+            } else {
+                $cap = $resources['consents'][$part->consent_window_id];
+                $consent = $snapshot->consent ?? throw new LogicException('A paid part requires its original consent.');
+                $limit = MinorUnits::min($cap->cap_minor, $snapshot->consent_window_limit ?? $consent->cap_minor);
+                $free = $settling ? $held : MinorUnits::max('0', bcsub(bcsub($limit, $cap->held, 0), $cap->used, 0));
+                $free = MinorUnits::min($free, bcsub($max, $previous, 0));
+            }
+            $slices[] = compact('part', 'key', 'kind', 'held', 'previous', 'free');
+        }
+
+        return $slices;
+    }
+
+    private static function refKey(?stdClass $ref): ?string
+    {
+        return $ref === null ? null : CanonicalJson::encode($ref);
+    }
+}

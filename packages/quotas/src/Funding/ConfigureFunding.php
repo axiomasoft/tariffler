@@ -9,6 +9,7 @@ use Illuminate\Database\PostgresConnection;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
+use LogicException;
 use stdClass;
 use Tariffler\Core\Catalog\CatalogRejection;
 use Tariffler\Core\Data\AdminProof;
@@ -284,6 +285,7 @@ final readonly class ConfigureFunding
      */
     public function materializeConsentWindows(
         PostgresConnection $db, string $space, int $epoch, string $consentId, array $dates, bool $requireUnambiguous = true,
+        bool $preserveLimit = false,
     ): array {
         /** @var Consent|null $consent */
         $consent = $this->store->query($db, 'trf_consents', $space)->where('id', Ref::normalizeId($consentId))
@@ -317,7 +319,7 @@ final readonly class ConfigureFunding
             $periods[$period['key']] = $period + ['limit' => $cap];
         }
 
-        return $this->windows($db, 'trf_consent_windows', 'cap_minor', $space, $key, $calendar->version, $periods);
+        return $this->windows($db, 'trf_consent_windows', 'cap_minor', $space, $key, $calendar->version, $periods, $preserveLimit);
     }
 
     /**
@@ -327,8 +329,10 @@ final readonly class ConfigureFunding
      * @param  array<string, array{key: string, start: DateTimeImmutable, end: DateTimeImmutable, limit: numeric-string}>  $periods
      * @return array<string, OpenWindow>
      */
-    private function windows(PostgresConnection $db, string $table, string $limitColumn, string $space, array $key, string $version, array $periods): array
-    {
+    private function windows(
+        PostgresConnection $db, string $table, string $limitColumn, string $space, array $key, string $version, array $periods,
+        bool $preserveLimit = false,
+    ): array {
         if ($periods === []) {
             return [];
         }
@@ -353,11 +357,21 @@ final readonly class ConfigureFunding
             $period = $periods[$window->period_key];
             QuotaStore::verifyPeriod($period, $window);
             $committed = bcadd($window->held, $window->used, 0);
-            (clone $query)->where('id', $window->id)->update([$limitColumn => MinorUnits::max($committed, $period['limit'])]);
+            $limit = $period['limit'];
+            if ($preserveLimit) {
+                // A historical approval cannot reinstate a superseded shared cap.
+                $storedLimit = $window->{$limitColumn} ?? null;
+                if (! is_string($storedLimit)) {
+                    throw new LogicException('A budget window must have an exact decimal limit.');
+                }
+                $limit = MinorUnits::min($limit, MinorUnits::validate($storedLimit));
+            } else {
+                (clone $query)->where('id', $window->id)->update([$limitColumn => MinorUnits::max($committed, $limit)]);
+            }
             $result[$period['key']] = [
-                'id' => $window->id, 'period_key' => $period['key'], 'limit' => $period['limit'],
+                'id' => $window->id, 'period_key' => $period['key'], 'limit' => $limit,
                 'held' => $window->held, 'used' => $window->used,
-                'available' => MinorUnits::max('0', bcsub($period['limit'], $committed, 0)),
+                'available' => MinorUnits::max('0', bcsub($limit, $committed, 0)),
             ];
         }
         if (count($result) !== count($periods)) {

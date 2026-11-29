@@ -30,6 +30,9 @@ final class ReservationHarness implements AuthorityVerifier, BillingRouteSupport
 
     public bool $noEffect = false;
 
+    /** @var list<string> */
+    public array $unavailableActions = [];
+
     public static function configure(Application $app, string $schema): self
     {
         $postgres = Config::array('database.connections.pgsql');
@@ -69,7 +72,8 @@ final class ReservationHarness implements AuthorityVerifier, BillingRouteSupport
     public function verify(AccessQuery $query, string $action, ?string $operationKey = null): AuthorityProof
     {
         $now = CommandJournal::now(CentralConnection::database(direct: true));
-        $outcome = $action === 'release_no_effect' && ! $this->noEffect ? EvidenceOutcome::Unavailable : EvidenceOutcome::Allow;
+        $unavailable = in_array($action, $this->unavailableActions, true) || ($action === 'release_no_effect' && ! $this->noEffect);
+        $outcome = $unavailable ? EvidenceOutcome::Unavailable : EvidenceOutcome::Allow;
 
         return new AuthorityProof($action, $query->actor, $query->beneficiary, $query->serviceContext, $operationKey, [
             new AuthorityEvidence(self::ref('authority', 'identity'), self::ref('stream', 'schools'), $query->actor,

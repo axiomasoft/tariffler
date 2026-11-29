@@ -228,14 +228,9 @@ final readonly class ReserveUsage
         $originalWindow = UsageStore::workWindows($windows, $originalBasis, null)[0];
         $snapshot = $this->snapshot($query, $decision, $binding, $meterRow, $parts, $windows, $included, $billable, $admittedUntil);
         if ($billable !== '0') {
-            $consentSnapshot = UsageStore::consentSnapshot($consent);
-            $snapshot['consent'] = $consentSnapshot;
-            $snapshot['commercial_mapping'] = (object) ([
-                'agreementRef' => $consentSnapshot['agreement_ref'], 'agreementRevision' => $consent->agreement_revision,
-                'componentRef' => $consentSnapshot['component_ref'], 'priceRef' => $consentSnapshot['price_ref'],
-                'periodRef' => $originalWindow->period_ref, 'periodStart' => $originalWindow->starts_at,
-                'periodEnd' => $originalWindow->ends_at, 'routeVersion' => $capability->version, 'consentValid' => $consent->valid,
-            ] + $capability->commercialMapping + ['subjectRef' => $query->beneficiary]);
+            $snapshot['consent'] = UsageStore::consentSnapshot($consent);
+            $snapshot['consent_window_limit'] = $cap['limit'];
+            $snapshot['commercial_mapping'] = UsageStore::commercialMapping($consent, $originalWindow, $capability->commercialMapping, $query->beneficiary);
             $snapshot['billing_route_valid_until'] = CatalogStore::timestamp($capability->validUntil);
         }
 

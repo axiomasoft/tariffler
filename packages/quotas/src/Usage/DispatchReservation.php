@@ -172,7 +172,7 @@ final readonly class DispatchReservation
                 return UsageStore::reject('reservation_unavailable');
             }
             $snapshot = $this->store->snapshot($db, $row);
-            if (! self::sameSubject($query, $snapshot)) {
+            if (! UsageStore::sameSubject($query, $snapshot)) {
                 return UsageStore::reject('reservation_unavailable');
             }
             if ($row->fence !== $fence || $row->state_version !== $version) {
@@ -231,17 +231,6 @@ final readonly class DispatchReservation
         });
 
         return new ReservationReceipt($receipt, committedDispatch: $action === self::AUTHORIZE);
-    }
-
-    /** @param Snapshot $snapshot */
-    private static function sameSubject(AccessQuery $query, stdClass $snapshot): bool
-    {
-        $original = $snapshot->query;
-
-        return CanonicalJson::encode($query->beneficiary) === CanonicalJson::encode($original->beneficiary)
-            && $query->serviceContext === $original->context && $query->featureKey === $original->feature
-            && CanonicalJson::encode($query->seller) === CanonicalJson::encode($original->seller)
-            && $query->environment === $original->environment;
     }
 
     /** @param Reservation $row */
