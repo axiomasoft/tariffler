@@ -152,7 +152,7 @@ final readonly class ReadUsage
                 return $result;
             }
             $space = $query->space->externalId;
-            ['binding' => $binding, 'reason' => $reason] = $this->funding->bindingAt($db, $space, $decision, $meter, $at);
+            ['binding' => $binding, 'reason' => $reason] = $this->funding->bindingAt($db, $space, $decision, $meter, $at, coveragePath: $query->coveragePath);
             if ($binding === null) {
                 return array_replace($result, ['outcome' => DecisionOutcome::Unresolved, 'reason' => $reason]);
             }

@@ -11,6 +11,7 @@ use Illuminate\Support\Collection;
 use LogicException;
 use stdClass;
 use Tariffler\Core\Data\AccessQuery;
+use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\CoverageCandidate;
 use Tariffler\Core\Data\PlanTermView;
 use Tariffler\Core\Data\Ref;
@@ -27,6 +28,12 @@ use Tariffler\Core\Storage\RefKey;
 final class PolicyView
 {
     private bool $unresolvedCoverageChain = false;
+
+    /** @var array<string, list<AssignmentRow>> */
+    private array $assignmentCache = [];
+
+    /** @var array<string, bool> */
+    private array $featureContextCache = [];
 
     private function __construct(
         private readonly PostgresConnection $database,
@@ -191,7 +198,9 @@ final class PolicyView
      */
     public function assignments(AccessQuery $query): array
     {
-        return $this->catalog->assignmentsAt(
+        $key = CanonicalJson::encode([$query->beneficiary, $query->serviceContext]);
+
+        return $this->assignmentCache[$key] ??= $this->catalog->assignmentsAt(
             $this->spaceId, $query->beneficiary, $query->serviceContext, $this->effectiveAt, $this->knownEpoch,
             $this->database, includeFallback: true,
         );
@@ -212,7 +221,10 @@ final class PolicyView
     /** @internal */
     public function termRequiresContext(PlanTermView $term): bool
     {
-        return $this->table('trf_features')->where('id', $term->featureId)->where('requires_context', true)->exists();
+        return $this->featureContextCache[$term->featureId] ??= $this->table('trf_features')
+            ->where('id', $term->featureId)
+            ->where('requires_context', true)
+            ->exists();
     }
 
     /** @internal */

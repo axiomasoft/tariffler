@@ -4,7 +4,7 @@
     "type": "library",
     "license": "proprietary",
     "require": {
-        "php": ">=8.4 <8.6",
+        "php": ">=8.4 <8.7",
         "axiomasoft/tariffler": "^0.1.0 || dev-main",
         "psr/clock": "^1.0",
         "symfony/process": "^7.4 || ^8.0"

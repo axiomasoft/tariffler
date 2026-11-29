@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Config;
 use Illuminate\Support\ServiceProvider;
 use InvalidArgumentException;
 use Packman\Plugins\Laravel\ExtensionRegistrar;
+use Packman\Schema\Contracts\Migration\SchemaSetProvider;
 use Tariffler\Core\Access\UnavailableAuthorityVerifier;
 use Tariffler\Core\Contracts\AuthorityVerifier;
 
@@ -18,6 +19,9 @@ final class TarifflerServiceProvider extends ServiceProvider
     {
         $this->mergeConfigFrom(__DIR__.'/../config/tariffler.php', 'tariffler');
         ExtensionRegistrar::builtInFor($this->app, CorePlugin::class);
+        if (interface_exists(SchemaSetProvider::class)) {
+            $this->app->tag([CoreSchemaSets::class], SchemaSetProvider::class);
+        }
         $this->app->bindIf(AuthorityVerifier::class, static function (Container $app): AuthorityVerifier {
             $verifier = Config::get('tariffler.authority.verifier') ?? UnavailableAuthorityVerifier::class;
             if (! is_string($verifier) || $verifier === AuthorityVerifier::class || ! is_a($verifier, AuthorityVerifier::class, true)) {
@@ -30,6 +34,8 @@ final class TarifflerServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
-        $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
+        if (config('packman.schema.auto_load_migrations', true) === true) {
+            $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
+        }
     }
 }

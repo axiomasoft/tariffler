@@ -16,6 +16,7 @@ use Tariffler\Core\Data\AdminProof;
 use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\CommandReceipt;
 use Tariffler\Core\Data\CoverageDecision;
+use Tariffler\Core\Data\CoveragePath;
 use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Database\CentralConnection;
 use Tariffler\Core\Enums\DecisionOutcome;
@@ -95,13 +96,14 @@ final readonly class ConfigureFunding
                 'space_id' => $space, 'pool_id' => $id, 'meter_id' => $input['meter_id'], 'mode' => $mode->value,
                 'granted' => match ($mode) {
                     PoolMode::FiniteGrants => '0',
-                    PoolMode::Seats => $capacity,
+                    PoolMode::Seats, PoolMode::Capacity => $capacity,
                     PoolMode::Unlimited => null,
                 },
             ]);
             if ($capacity !== null) {
+                $kind = $mode === PoolMode::Seats ? 'seat_capacity' : 'pool_capacity';
                 $this->store->movement($db, [
-                    'space_id' => $space, 'pool_id' => $id, 'kind' => 'seat_capacity', 'effect_key' => 'seat_capacity:'.$id,
+                    'space_id' => $space, 'pool_id' => $id, 'kind' => $kind, 'effect_key' => $kind.':'.$id,
                     'source_ref' => $proof->source->key(), 'delta_granted' => $capacity, 'effective_at' => $at,
                 ]);
             }
@@ -110,13 +112,15 @@ final readonly class ConfigureFunding
         });
     }
 
+    /** @param list<string> $spilloverPoolIds */
     public function bindPool(
         AdminProof $proof, int $expectedRevision, string $assignmentId, Ref $includedBasis, string $coverageSelector,
         Ref $scope, string $meterId, string $poolId, DateTimeImmutable $from, ?DateTimeImmutable $until = null,
         ?string $sublimitKey = null, ?string $sublimitMinor = null, ?FundingCalendar $calendar = null,
+        array $spilloverPoolIds = [],
     ): CommandReceipt {
         $input = self::bindingInput($assignmentId, $includedBasis, $coverageSelector, $scope, $meterId, $poolId,
-            $from, $until, $sublimitKey, $sublimitMinor, $calendar);
+            $from, $until, $sublimitKey, $sublimitMinor, $calendar, $spilloverPoolIds);
         $space = $proof->spaceId;
 
         return $this->command($proof, self::BIND_POOL, $expectedRevision, $input, function (PostgresConnection $db, int $epoch, string $at) use (
@@ -125,7 +129,11 @@ final readonly class ConfigureFunding
             if (! $this->store->query($db, 'trf_assignments', $space)->where('id', $input['assignment_id'])->exists()) {
                 throw new CatalogRejection('assignment_unavailable');
             }
-            if (! $this->store->query($db, 'trf_pools', $space)->where('id', $input['pool_id'])->where('meter_id', $input['meter_id'])->exists()) {
+            $spillover = $input['spillover_pool_ids'] ?? [];
+            unset($input['spillover_pool_ids']);
+            $allPools = $spillover === [] ? [$input['pool_id']] : $spillover;
+            if ($this->store->query($db, 'trf_pools', $space)->whereIn('id', $allPools)
+                ->where('meter_id', $input['meter_id'])->count() !== count(array_unique($allPools))) {
                 throw new CatalogRejection('meter_incompatible');
             }
             if ($input['sublimit_key'] !== null && $this->store->query($db, 'trf_pool_bindings', $space)
@@ -134,7 +142,22 @@ final readonly class ConfigureFunding
                 throw new CatalogRejection('sublimit_scope_conflict');
             }
 
-            return $this->replacePolicy($db, 'trf_pool_bindings', 'binding_key', $proof, $expectedRevision, $input, $epoch, $at);
+            $bindingId = $this->replacePolicy($db, 'trf_pool_bindings', 'binding_key', $proof, $expectedRevision, $input, $epoch, $at);
+            if ($spillover !== []) {
+                $poolRows = [];
+                foreach ($spillover as $priority => $orderedPoolId) {
+                    $poolRows[] = [
+                        'space_id' => $space,
+                        'binding_id' => $bindingId,
+                        'priority' => $priority,
+                        'pool_id' => $orderedPoolId,
+                        'meter_id' => $input['meter_id'],
+                    ];
+                }
+                $this->store->insert($db, 'trf_pool_binding_pools', $poolRows);
+            }
+
+            return $bindingId;
         });
     }
 
@@ -168,8 +191,9 @@ final readonly class ConfigureFunding
     /** @return array{binding: ?Binding, reason: ?DecisionReason} */
     public function resolveBinding(
         string $space, CoverageDecision $decision, string $meterId, DateTimeImmutable $at, ?Ref $allowedCommonScope = null,
+        ?string $coveragePath = null,
     ): array {
-        return $this->store->snapshot(fn (PostgresConnection $db): array => $this->bindingAt($db, $space, $decision, $meterId, $at, $allowedCommonScope));
+        return $this->store->snapshot(fn (PostgresConnection $db): array => $this->bindingAt($db, $space, $decision, $meterId, $at, $allowedCommonScope, $coveragePath));
     }
 
     /**
@@ -179,25 +203,123 @@ final readonly class ConfigureFunding
      */
     public function bindingAt(
         PostgresConnection $db, string $space, CoverageDecision $decision, string $meterId, DateTimeImmutable $at, ?Ref $allowedCommonScope = null,
+        ?string $coveragePath = null,
     ): array {
         if ($decision->outcome !== DecisionOutcome::Allow || $decision->assignmentId === null || $decision->includedFunding === null
             || $decision->coverageSelector === null || $decision->scopeRef === null) {
             return ['binding' => null, 'reason' => DecisionReason::MissingPoolBinding];
         }
         $epoch = $decision->policyEpoch ?? $this->store->policyEpoch($db, $space);
-        $query = $this->store->policyAt($this->store->query($db, 'trf_pool_bindings', $space), $at, $epoch)
+        $base = $this->store->policyAt($this->store->query($db, 'trf_pool_bindings', $space), $at, $epoch)
             ->where('assignment_id', Ref::normalizeId($decision->assignmentId))
             ->where('included_basis_ref', $decision->includedFunding->key())
-            ->where('coverage_selector', Ref::normalizeId($decision->coverageSelector))
             ->where('meter_id', Ref::normalizeId($meterId));
-        /** @var Binding|null $binding */
-        $binding = (clone $query)->where('scope_ref', $decision->scopeRef->key())->first();
-        if ($binding === null && $allowedCommonScope !== null) {
+
+        $selectors = [Ref::normalizeId($decision->coverageSelector)];
+        if ($coveragePath !== null) {
+            foreach (array_reverse(CoveragePath::ancestors($coveragePath)) as $ancestor) {
+                if (! in_array($ancestor, $selectors, true)) {
+                    $selectors[] = $ancestor;
+                }
+            }
+        }
+
+        $binding = null;
+        foreach ($selectors as $selector) {
+            $query = (clone $base)->where('coverage_selector', $selector);
             /** @var Binding|null $binding */
-            $binding = $query->where('scope_ref', $allowedCommonScope->key())->first();
+            $binding = (clone $query)->where('scope_ref', $decision->scopeRef->key())->first();
+            if ($binding === null && $allowedCommonScope !== null) {
+                /** @var Binding|null $binding */
+                $binding = $query->where('scope_ref', $allowedCommonScope->key())->first();
+            }
+            if ($binding !== null) {
+                break;
+            }
         }
 
         return ['binding' => $binding, 'reason' => $binding === null ? DecisionReason::MissingPoolBinding : null];
+    }
+
+    /**
+     * Resolve deterministic ordered pool IDs for a binding (primary pool + spillover pools).
+     *
+     * @param  Binding  $binding
+     * @return list<string>
+     */
+    public function bindingPools(PostgresConnection $db, string $space, stdClass $binding): array
+    {
+        /** @var list<string> $pools */
+        $pools = $this->store->query($db, 'trf_pool_binding_pools', $space)
+            ->where('binding_id', $binding->id)
+            ->orderBy('priority')
+            ->orderBy('pool_id')
+            ->pluck('pool_id')
+            ->all();
+
+        if ($pools === []) {
+            return [$binding->pool_id];
+        }
+        if (! in_array($binding->pool_id, $pools, true)) {
+            $pools[] = $binding->pool_id;
+        }
+
+        return $pools;
+    }
+
+    /**
+     * Evaluate hierarchical ltree-compatible coveragePath sublimits from root ancestor to leaf.
+     *
+     * @return array{available: ?numeric-string, windows: list<OpenWindow>, bindings: list<Binding>}
+     */
+    public function hierarchicalSublimits(
+        PostgresConnection $db,
+        string $space,
+        CoverageDecision $decision,
+        string $meterId,
+        DateTimeImmutable $at,
+        string $coveragePath,
+    ): array {
+        if ($decision->outcome !== DecisionOutcome::Allow || $decision->assignmentId === null
+            || $decision->includedFunding === null || $decision->scopeRef === null) {
+            return ['available' => null, 'windows' => [], 'bindings' => []];
+        }
+        $ancestors = CoveragePath::ancestors($coveragePath);
+        $epoch = $decision->policyEpoch ?? $this->store->policyEpoch($db, $space);
+        /** @var list<Binding> $rows */
+        $rows = $this->store->policyAt($this->store->query($db, 'trf_pool_bindings', $space), $at, $epoch)
+            ->where('assignment_id', Ref::normalizeId($decision->assignmentId))
+            ->where('included_basis_ref', $decision->includedFunding->key())
+            ->where('scope_ref', $decision->scopeRef->key())
+            ->where('meter_id', Ref::normalizeId($meterId))
+            ->whereIn('coverage_selector', $ancestors)
+            ->get()
+            ->all();
+
+        $bySelector = [];
+        foreach ($rows as $row) {
+            $bySelector[$row->coverage_selector] = $row;
+        }
+
+        $ordered = [];
+        $windows = [];
+        $minAvailable = null;
+        foreach ($ancestors as $ancestor) {
+            $row = $bySelector[$ancestor] ?? null;
+            if ($row === null) {
+                continue;
+            }
+            $ordered[] = $row;
+            if ($row->sublimit_minor !== null) {
+                $materialized = array_values($this->materializeBindingWindows($db, $space, $epoch, $row->id, [$at]));
+                $window = $materialized[0];
+                $windows[] = $window;
+                $available = MinorUnits::validate($window['available']);
+                $minAvailable = $minAvailable === null ? $available : MinorUnits::min($minAvailable, $available);
+            }
+        }
+
+        return ['available' => $minAvailable, 'windows' => $windows, 'bindings' => $ordered];
     }
 
     /** @return Consent|null A missing or ambiguous consent closes paid admission. */
@@ -480,8 +602,8 @@ final readonly class ConfigureFunding
     /** @return array{owner_ref: string, meter_id: string, mode: string, calendar_ref: string, calendar_version: string, calendar_rules: string, capacity: ?string} */
     public static function poolInput(Ref $owner, string $meterId, PoolMode $mode, FundingCalendar $calendar, ?string $capacity = null): array
     {
-        if (($capacity !== null) !== ($mode === PoolMode::Seats)) {
-            throw new InvalidArgumentException('Seat pools require an explicit capacity.');
+        if (($capacity !== null) !== in_array($mode, [PoolMode::Seats, PoolMode::Capacity], true)) {
+            throw new InvalidArgumentException('Seat and capacity pools require an explicit capacity.');
         }
 
         return [
@@ -491,29 +613,45 @@ final readonly class ConfigureFunding
         ];
     }
 
-    /** @return array{assignment_id: string, included_basis_ref: string, coverage_selector: string, scope_ref: string,
+    /**
+     * @param  list<string>  $spilloverPoolIds
+     * @return array{assignment_id: string, included_basis_ref: string, coverage_selector: string, scope_ref: string,
      *     meter_id: string, pool_id: string, sublimit_key: ?string, sublimit_minor: ?numeric-string, sublimit_calendar_ref: ?string,
-     *     sublimit_calendar_version: ?string, sublimit_calendar_rules: ?string, valid: string}
+     *     sublimit_calendar_version: ?string, sublimit_calendar_rules: ?string, valid: string, spillover_pool_ids?: list<string>}
      */
     public static function bindingInput(
         string $assignmentId, Ref $includedBasis, string $coverageSelector, Ref $scope, string $meterId, string $poolId,
         DateTimeImmutable $from, ?DateTimeImmutable $until = null, ?string $sublimitKey = null,
-        ?string $sublimitMinor = null, ?FundingCalendar $calendar = null,
+        ?string $sublimitMinor = null, ?FundingCalendar $calendar = null, array $spilloverPoolIds = [],
     ): array {
         if ($coverageSelector === '' || $sublimitKey === '' || ($sublimitKey !== null) !== ($sublimitMinor !== null)
             || ($sublimitKey !== null) !== ($calendar !== null)) {
             throw new InvalidArgumentException('A binding requires a selector and a complete sublimit when specified.');
         }
 
-        return [
+        $primaryPool = Ref::normalizeId($poolId);
+        $input = [
             'assignment_id' => Ref::normalizeId($assignmentId), 'included_basis_ref' => $includedBasis->key(),
             'coverage_selector' => Ref::normalizeId($coverageSelector), 'scope_ref' => $scope->key(),
-            'meter_id' => Ref::normalizeId($meterId), 'pool_id' => Ref::normalizeId($poolId),
+            'meter_id' => Ref::normalizeId($meterId), 'pool_id' => $primaryPool,
             'sublimit_key' => Ref::normalizeId($sublimitKey), 'sublimit_minor' => $sublimitMinor === null ? null : MinorUnits::validate($sublimitMinor),
             'sublimit_calendar_ref' => $calendar?->ref->key(), 'sublimit_calendar_version' => $calendar?->version,
             'sublimit_calendar_rules' => $calendar === null ? null : CanonicalJson::encode($calendar->rules()),
             'valid' => CatalogStore::validRange($from, $until),
         ];
+
+        if ($spilloverPoolIds !== []) {
+            $ordered = [$primaryPool];
+            foreach ($spilloverPoolIds as $spilloverPoolId) {
+                $normalized = Ref::normalizeId($spilloverPoolId);
+                if (! in_array($normalized, $ordered, true)) {
+                    $ordered[] = $normalized;
+                }
+            }
+            $input['spillover_pool_ids'] = $ordered;
+        }
+
+        return $input;
     }
 
     /** @return array<string, string> */

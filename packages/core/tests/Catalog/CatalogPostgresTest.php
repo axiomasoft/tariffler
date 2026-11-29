@@ -91,7 +91,7 @@ final class CatalogPostgresTest extends TestCase
         $this->schema = $this->createSchema();
         $this->migrateCatalog($this->schema);
         $this->actor = new Ref('commerce', 'operator', 'catalog-admin');
-        $this->subject = new Ref('edufy', 'school', 'school-A');
+        $this->subject = new Ref('acme', 'school', 'school-A');
         $this->evidence = new Ref('commerce', 'evidence', 'approval');
         $this->seedSpace(self::SPACE);
         $this->seedSpace(self::OTHER_SPACE);
@@ -414,7 +414,7 @@ final class CatalogPostgresTest extends TestCase
 
         $from = new DateTimeImmutable('2026-04-01Z');
         $until = new DateTimeImmutable('2026-05-01Z');
-        $otherSubject = new Ref('edufy', 'school', 'school-B');
+        $otherSubject = new Ref('acme', 'school', 'school-B');
         $key = 'school-assignment';
         $operation = 'contract';
         $proof = $this->proof(
@@ -1226,7 +1226,7 @@ final class CatalogPostgresTest extends TestCase
             'seller_type' => 'organization',
             'seller_external_id' => 'seller',
             'environment' => 'test',
-            'namespace' => 'edufy',
+            'namespace' => 'acme',
             'space_key' => $id,
         ]);
     }

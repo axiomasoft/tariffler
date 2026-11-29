@@ -19,21 +19,22 @@
         "packman": {
             "type": "composer",
             "url": "https://raw.githubusercontent.com/axiomasoft/packman/v0.1.2/resources/distribution/packages.json",
-            "only": ["axiomasoft/packman", "axiomasoft/packman-plugins"]
+            "only": ["axiomasoft/packman", "axiomasoft/packman-plugins", "axiomasoft/packman-schema"]
         }
     },
     "require": {
-        "php": ">=8.4 <8.6",
+        "php": ">=8.4 <8.7",
         "axiomasoft/tariffler": "dev-main as 0.1.0",
         "axiomasoft/tariffler-quotas": "dev-main",
         "axiomasoft/tariffler-sponsorship": "dev-main"
     },
     "require-dev": {
         "ext-zip": "*",
+        "axiomasoft/packman-schema": "^0.1.2",
         "axiomasoft/tariffler-testkit": "dev-main",
         "laravel/pint": "^1.0",
         "orchestra/testbench": "^11.0",
-        "phpstan/phpstan": "^2.1",
+        "phpstan/phpstan": "^2.3",
         "phpunit/phpunit": "^12.5"
     },
     "scripts": {
@@ -47,9 +48,6 @@
         "ci:consumer": "bash scripts/with-postgres.sh bash scripts/consumer.sh"
     },
     "config": {
-        "platform": {
-            "php": "8.4.1"
-        },
         "sort-packages": true
     }
 }

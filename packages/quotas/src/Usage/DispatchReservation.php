@@ -199,7 +199,7 @@ final readonly class DispatchReservation
                 || CanonicalJson::encode($snapshot->coverage) !== CanonicalJson::encode(UsageStore::coverageKey($decision))) {
                 return UsageStore::reject('stale_admission');
             }
-            $binding = $this->funding->bindingAt($db, $space, $decision, $snapshot->meter->id, $now)['binding'];
+            $binding = $this->funding->bindingAt($db, $space, $decision, $snapshot->meter->id, $now, coveragePath: $query->coveragePath)['binding'];
             if ($binding === null || $binding->id !== $snapshot->binding_id) {
                 return UsageStore::reject('stale_admission');
             }

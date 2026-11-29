@@ -6,6 +6,7 @@ namespace Tariffler\Quotas;
 
 use Illuminate\Support\ServiceProvider;
 use Packman\Plugins\Laravel\ExtensionRegistrar;
+use Packman\Schema\Contracts\Migration\SchemaSetProvider;
 use Tariffler\Quotas\Contracts\BillableFeed;
 use Tariffler\Quotas\Delivery\DatabaseBillableFeed;
 use Tariffler\Quotas\Storage\QuotaStore;
@@ -17,6 +18,9 @@ final class QuotasServiceProvider extends ServiceProvider
     public function register(): void
     {
         ExtensionRegistrar::builtInFor($this->app, QuotasPlugin::class);
+        if (interface_exists(SchemaSetProvider::class)) {
+            $this->app->tag([QuotasSchemaSets::class], SchemaSetProvider::class);
+        }
         $this->app->singleton(QuotaStore::class);
         $this->app->singleton(UsageStore::class);
         $this->app->singleton(StreamStore::class);
@@ -25,6 +29,8 @@ final class QuotasServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
-        $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
+        if (config('packman.schema.auto_load_migrations', true) === true) {
+            $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
+        }
     }
 }

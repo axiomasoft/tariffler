@@ -8,13 +8,16 @@ use DateTimeImmutable;
 use DateTimeZone;
 use InvalidArgumentException;
 use Tariffler\Core\Data\Ref;
+use Tariffler\Quotas\Enums\CalendarCadence;
 
-/** A versioned contractual month. Short months clamp the anchor to their last day. */
+/** A versioned contractual period calendar (monthly, quarterly, or annual). Short months clamp the anchor to their last day. */
 final readonly class FundingCalendar
 {
     public const string DST_POLICY = 'shift_forward_first_occurrence';
 
     private DateTimeZone $zone;
+
+    public CalendarCadence $cadence;
 
     public function __construct(
         public Ref $ref,
@@ -22,35 +25,95 @@ final readonly class FundingCalendar
         public string $timezone,
         public int $anchorDay = 1,
         public string $anchorTime = '00:00:00',
+        CalendarCadence|string $cadence = CalendarCadence::Monthly,
+        public int $anchorMonth = 1,
     ) {
+        $resolvedCadence = is_string($cadence) ? CalendarCadence::tryFrom($cadence) : $cadence;
         if ($version === '' || ! in_array($timezone, DateTimeZone::listIdentifiers(DateTimeZone::ALL_WITH_BC), true)
             || $anchorDay < 1 || $anchorDay > 31
+            || $anchorMonth < 1 || $anchorMonth > 12
+            || $resolvedCadence === null
             || preg_match('/^(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$/D', $anchorTime) !== 1) {
-            throw new InvalidArgumentException('A funding calendar needs an IANA zone, version and valid local anchor.');
+            throw new InvalidArgumentException('A funding calendar needs an IANA zone, version, cadence and valid local anchor.');
         }
+        $this->cadence = $resolvedCadence;
         $this->zone = new DateTimeZone($timezone);
     }
 
     /** @return array{key: string, start: DateTimeImmutable, end: DateTimeImmutable} */
     public function period(DateTimeImmutable $at): array
     {
-        $month = new DateTimeImmutable($at->setTimezone($this->zone)->format('Y-m-01'), new DateTimeZone('UTC'));
-        $start = $this->boundary($month);
-        if ($at < $start) {
-            $month = $month->modify('-1 month');
+        $utc = new DateTimeZone('UTC');
+        $local = $at->setTimezone($this->zone);
+        $year = (int) $local->format('Y');
+        $monthNum = (int) $local->format('n');
+
+        if ($this->cadence === CalendarCadence::Monthly) {
+            $month = new DateTimeImmutable($local->format('Y-m-01'), $utc);
             $start = $this->boundary($month);
+            if ($at < $start) {
+                $month = $month->modify('-1 month');
+                $start = $this->boundary($month);
+            }
+
+            return [
+                'key' => $month->format('Y-m'),
+                'start' => $start->setTimezone($utc),
+                'end' => $this->boundary($month->modify('+1 month'))->setTimezone($utc),
+            ];
         }
 
-        return ['key' => $month->format('Y-m'), 'start' => $start, 'end' => $this->boundary($month->modify('+1 month'))];
+        if ($this->cadence === CalendarCadence::Quarterly) {
+            $offset = (($monthNum - $this->anchorMonth) % 3 + 3) % 3;
+            $anchor = (new DateTimeImmutable(sprintf('%04d-%02d-01', $year, $monthNum), $utc))->modify(sprintf('-%d months', $offset));
+            $start = $this->boundary($anchor);
+            if ($at < $start) {
+                $anchor = $anchor->modify('-3 months');
+                $start = $this->boundary($anchor);
+            }
+            $key = $this->anchorMonth === 1
+                ? sprintf('%s-Q%d', $anchor->format('Y'), intdiv((int) $anchor->format('n') - 1, 3) + 1)
+                : $anchor->format('Y-m').'-3m';
+
+            return [
+                'key' => $key,
+                'start' => $start->setTimezone($utc),
+                'end' => $this->boundary($anchor->modify('+3 months'))->setTimezone($utc),
+            ];
+        }
+
+        $anchor = new DateTimeImmutable(sprintf('%04d-%02d-01', $year, $this->anchorMonth), $utc);
+        $start = $this->boundary($anchor);
+        if ($at < $start) {
+            $anchor = $anchor->modify('-1 year');
+            $start = $this->boundary($anchor);
+        }
+        $key = $this->anchorMonth === 1 ? $anchor->format('Y') : $anchor->format('Y-m').'-12m';
+
+        return [
+            'key' => $key,
+            'start' => $start->setTimezone($utc),
+            'end' => $this->boundary($anchor->modify('+1 year'))->setTimezone($utc),
+        ];
     }
 
-    /** @return array{timezone: string, anchor_day: int, anchor_time: string, dst_policy: string} */
+    /** @return array{timezone: string, anchor_day: int, anchor_time: string, dst_policy: string, cadence?: string, anchor_month?: int} */
     public function rules(): array
     {
-        return [
-            'timezone' => $this->timezone, 'anchor_day' => $this->anchorDay, 'anchor_time' => $this->anchorTime,
+        $rules = [
+            'timezone' => $this->timezone,
+            'anchor_day' => $this->anchorDay,
+            'anchor_time' => $this->anchorTime,
             'dst_policy' => self::DST_POLICY,
         ];
+        if ($this->cadence !== CalendarCadence::Monthly || $this->anchorMonth !== 1) {
+            $rules['cadence'] = $this->cadence->value;
+        }
+        if ($this->anchorMonth !== 1) {
+            $rules['anchor_month'] = $this->anchorMonth;
+        }
+
+        return $rules;
     }
 
     private function boundary(DateTimeImmutable $month): DateTimeImmutable

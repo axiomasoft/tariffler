@@ -24,6 +24,7 @@ final readonly class CoverageDecision
     /**
      * @param  list<AuthorityEvidence>  $verifiedEvidences
      * @param  array<string, mixed>  $metadata
+     * @param  array<string, mixed>  $attributes
      */
     public function __construct(
         public DecisionOutcome $outcome,
@@ -44,6 +45,7 @@ final readonly class CoverageDecision
         public ?Ref $payerRef = null,
         public array $verifiedEvidences = [],
         public array $metadata = [],
+        public array $attributes = [],
     ) {
         PlanTermView::validateLimit($ruleState ?? RuleState::Denied, $limitMinor);
         $this->planVersionId = Ref::normalizeId($planVersionId);

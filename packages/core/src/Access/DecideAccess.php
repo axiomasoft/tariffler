@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace Tariffler\Core\Access;
 
+use DateTimeImmutable;
 use Illuminate\Database\PostgresConnection;
 use Illuminate\Support\Facades\Config;
+use InvalidArgumentException;
 use LogicException;
 use Packman\Plugins\Exceptions\Graph\MissingExtensionException;
 use Tariffler\Core\Contracts\AuthorityVerifier;
@@ -15,6 +17,8 @@ use Tariffler\Core\Data\AuthorityEvidence;
 use Tariffler\Core\Data\AuthorityProof;
 use Tariffler\Core\Data\CoverageCandidate;
 use Tariffler\Core\Data\CoverageDecision;
+use Tariffler\Core\Data\DecisionBatch;
+use Tariffler\Core\Data\SubjectRef;
 use Tariffler\Core\Enums\DecisionOutcome;
 use Tariffler\Core\Enums\DecisionReason;
 use Tariffler\Core\Enums\FundingMode;
@@ -41,6 +45,94 @@ final readonly class DecideAccess
             $database, $query, $this->verifier->verify($query, self::ACTION),
             self::ACTION, Config::boolean('tariffler.authority.require_proof_for_read', true),
         ));
+    }
+
+    /**
+     * Compile access decisions for multiple features in a single REPEATABLE READ snapshot.
+     *
+     * @param  list<string>  $featureKeys
+     * @param  array<string, mixed>  $context
+     */
+    public function decideMany(SubjectRef $subject, array $featureKeys, array $context = []): DecisionBatch
+    {
+        $serviceContext = self::contextString($context, 'service_context', 'serviceContext');
+        $effectiveAt = self::contextDateTime($context, 'effective_at', 'effectiveAt');
+        $knownAt = self::contextDateTime($context, 'known_at', 'knownAt');
+        $knownEpoch = self::contextInt($context, 'known_epoch', 'knownEpoch');
+        $coveragePath = self::contextString($context, 'coverage_path', 'coveragePath');
+
+        $uniqueKeys = [];
+        foreach ($featureKeys as $featureKey) {
+            if ($featureKey === '') {
+                throw new InvalidArgumentException('Batch feature keys must be non-empty strings.');
+            }
+            $uniqueKeys[$featureKey] = true;
+        }
+        $keys = array_keys($uniqueKeys);
+        $anchor = $subject->toAccessQuery(
+            $keys[0] ?? '__batch__',
+            $serviceContext,
+            $effectiveAt,
+            $knownAt,
+            $knownEpoch,
+            $coveragePath,
+        );
+        $queries = [];
+        foreach ($keys as $key) {
+            $queries[$key] = $subject->toAccessQuery($key, $serviceContext, $effectiveAt, $knownAt, $knownEpoch, $coveragePath);
+        }
+        $required = Config::boolean('tariffler.authority.require_proof_for_read', true);
+
+        return PolicyView::snapshot($this->catalog, function (PostgresConnection $database) use ($anchor, $queries, $required, $effectiveAt, $knownAt): DecisionBatch {
+            $epoch = PolicyView::spaceEpoch($database, $anchor);
+            $now = CommandJournal::now($database);
+            $policy = $epoch === null ? null : PolicyView::at($database, $this->catalog, $anchor, $epoch, $now);
+
+            $decisions = [];
+            foreach ($queries as $key => $query) {
+                $proof = $this->verifier->verify($query, self::ACTION);
+                if (! AuthorityHeads::binds($proof, $query, self::ACTION)) {
+                    $decisions[$key] = self::failure(DecisionReason::AuthorityUnavailable);
+
+                    continue;
+                }
+                if ($epoch === null) {
+                    $decisions[$key] = self::failure(DecisionReason::AuthorityUnavailable);
+
+                    continue;
+                }
+                $failure = $this->authority->check($database, $query->space->externalId, $proof->evidences, self::ACTION, $now, $required);
+                if ($failure !== null) {
+                    $decisions[$key] = self::failure($failure);
+
+                    continue;
+                }
+                if ($policy === null) {
+                    $decisions[$key] = self::failure(DecisionReason::HistoryUnavailable);
+
+                    continue;
+                }
+                $decisions[$key] = $this->evaluateOnPolicy(
+                    $database,
+                    $query,
+                    $proof,
+                    $policy,
+                    self::ACTION,
+                    $required,
+                    lock: false,
+                    operationKey: null,
+                    historical: false,
+                    trace: null,
+                );
+            }
+
+            return new DecisionBatch(
+                $policy === null ? $epoch : $policy->knownEpoch,
+                $policy === null ? ($effectiveAt ?? $now) : $policy->effectiveAt,
+                $policy === null ? ($knownAt ?? $now) : $policy->knownAt,
+                $decisions,
+            );
+        });
     }
 
     /**
@@ -92,6 +184,22 @@ final readonly class DecideAccess
         if ($policy === null) {
             return self::failure(DecisionReason::HistoryUnavailable);
         }
+
+        return $this->evaluateOnPolicy($database, $query, $proof, $policy, $action, $required, $lock, $operationKey, $historical, $trace);
+    }
+
+    private function evaluateOnPolicy(
+        PostgresConnection $database,
+        AccessQuery $query,
+        AuthorityProof $proof,
+        PolicyView $policy,
+        string $action,
+        bool $required,
+        bool $lock,
+        ?string $operationKey,
+        bool $historical,
+        ?CoverageTrace $trace,
+    ): CoverageDecision {
 
         $authorityAt = $historical ? $policy->knownAt : $policy->now;
         $historyEpoch = $historical ? $policy->knownEpoch : null;
@@ -172,13 +280,53 @@ final readonly class DecideAccess
             }
         }
 
+        $metadata = ['terms_digest' => $versionDigest];
+        $attributes = $evaluation === null ? [] : $evaluation->attributes;
+        if ($attributes !== []) {
+            $metadata['attributes'] = $attributes;
+        }
+
         return new CoverageDecision(
             $outcome, $reason, $candidate->planVersionId, $candidate->assignmentId, $candidate->assignmentRevisionId,
             $term?->id, $evaluation?->ruleState, $evaluation?->limitMinor, $policy->knownEpoch, $term?->originVersionId,
             $candidate->fundingMode, $candidate->coverageSelector, $candidate->scopeRef,
             $candidate->includedFunding, $candidate->overageFunding, $candidate->payerRef, $evidences,
-            metadata: ['terms_digest' => $versionDigest],
+            metadata: $metadata,
+            attributes: $attributes,
         );
+    }
+
+    /** @param array<string, mixed> $context */
+    private static function contextString(array $context, string $snake, string $camel): ?string
+    {
+        $value = $context[$snake] ?? $context[$camel] ?? null;
+        if ($value !== null && ! is_string($value)) {
+            throw new InvalidArgumentException("Context key [$snake] must be a string or null.");
+        }
+
+        return $value;
+    }
+
+    /** @param array<string, mixed> $context */
+    private static function contextDateTime(array $context, string $snake, string $camel): ?DateTimeImmutable
+    {
+        $value = $context[$snake] ?? $context[$camel] ?? null;
+        if ($value !== null && ! $value instanceof DateTimeImmutable) {
+            throw new InvalidArgumentException("Context key [$snake] must be a DateTimeImmutable or null.");
+        }
+
+        return $value;
+    }
+
+    /** @param array<string, mixed> $context */
+    private static function contextInt(array $context, string $snake, string $camel): ?int
+    {
+        $value = $context[$snake] ?? $context[$camel] ?? null;
+        if ($value !== null && ! is_int($value)) {
+            throw new InvalidArgumentException("Context key [$snake] must be an integer or null.");
+        }
+
+        return $value;
     }
 
     /** @internal */

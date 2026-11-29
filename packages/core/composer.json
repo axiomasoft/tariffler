@@ -4,14 +4,18 @@
     "type": "library",
     "license": "proprietary",
     "require": {
-        "php": ">=8.4 <8.6",
+        "php": ">=8.4 <8.7",
         "ext-pdo": "*",
         "ext-pdo_pgsql": "*",
         "axiomasoft/packman": "^0.1.2",
         "axiomasoft/packman-plugins": "^0.1.2",
-        "illuminate/contracts": "^13.0",
-        "illuminate/database": "^13.0",
-        "illuminate/support": "^13.0"
+        "illuminate/contracts": "^12.0 || ^13.0",
+        "illuminate/database": "^12.0 || ^13.0",
+        "illuminate/support": "^12.0 || ^13.0"
+    },
+    "suggest": {
+        "axiomasoft/packman-schema": "Optional Packman schema set governance (^0.1.2).",
+        "ext-sodium": "Required for Ed25519 snapshot signing in SignedSnapshotExporter."
     },
     "autoload": {
         "psr-4": {

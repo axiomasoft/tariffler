@@ -1,0 +1,193 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tariffler\Tests\Unit;
+
+use DateTimeImmutable;
+use InvalidArgumentException;
+use Packman\Plugins\Contracts\Contributions\Extensions;
+use PHPUnit\Framework\TestCase;
+use Tariffler\Core\Access\AuthorityHeads;
+use Tariffler\Core\Access\DecideAccess;
+use Tariffler\Core\Access\ResolveCoverage;
+use Tariffler\Core\Access\SignedSnapshotExporter;
+use Tariffler\Core\Access\UnavailableAuthorityVerifier;
+use Tariffler\Core\Data\CoverageDecision;
+use Tariffler\Core\Data\DecisionBatch;
+use Tariffler\Core\Data\FeatureEvaluation;
+use Tariffler\Core\Data\Ref;
+use Tariffler\Core\Data\SignedSnapshot;
+use Tariffler\Core\Data\SubjectRef;
+use Tariffler\Core\Enums\DecisionOutcome;
+use Tariffler\Core\Enums\DecisionReason;
+use Tariffler\Core\Enums\RuleState;
+use Tariffler\Core\Storage\CatalogStore;
+use Tariffler\Core\Storage\CommandJournal;
+use Tariffler\Core\Storage\HandlerRegistry;
+
+final class SignedSnapshotExporterTest extends TestCase
+{
+    public function test_exports_jcs_ed25519_snapshot_with_null_unlimited_and_merkle_proofs(): void
+    {
+        $keypair = sodium_crypto_sign_keypair();
+        $secretKey = sodium_crypto_sign_secretkey($keypair);
+        $publicKey = sodium_crypto_sign_publickey($keypair);
+
+        $exporter = $this->makeExporter();
+        $spaceId = '01940000-0000-7000-8000-000000000001';
+        $subject = new SubjectRef(new Ref('tariffler', 'space', $spaceId), new Ref('acme', 'workspace', 'ws-1'));
+        $issuedAt = new DateTimeImmutable('2026-11-30T00:00:00Z');
+        $expiresAt = new DateTimeImmutable('2026-11-30T00:05:00Z');
+
+        $batch = new DecisionBatch(
+            7,
+            $issuedAt,
+            $issuedAt,
+            [
+                'api.unlimited' => new CoverageDecision(
+                    DecisionOutcome::Allow,
+                    DecisionReason::Allowed,
+                    ruleState: RuleState::Unlimited,
+                    limitMinor: null,
+                    policyEpoch: 7,
+                    attributes: ['tier' => 'enterprise'],
+                ),
+                'seats.cap' => new CoverageDecision(
+                    DecisionOutcome::Allow,
+                    DecisionReason::Allowed,
+                    ruleState: RuleState::Limited,
+                    limitMinor: '250',
+                    policyEpoch: 7,
+                    attributes: ['seat_type' => 'editor'],
+                ),
+            ],
+        );
+
+        $snapshot = $exporter->exportFromBatch(
+            $subject,
+            $batch,
+            7,
+            'trf-ed25519-2026-01',
+            $secretKey,
+            $expiresAt,
+            ['storage.bytes' => ['limit_minor' => null, 'used_minor' => '1024', 'remaining_minor' => null]],
+            $issuedAt,
+        );
+
+        self::assertTrue(SignedSnapshotExporter::verify($snapshot, $publicKey));
+        self::assertNull($snapshot->payload['features']['api.unlimited']['limit_minor']);
+        self::assertSame('250', $snapshot->payload['features']['seats.cap']['limit_minor']);
+        self::assertNull($snapshot->payload['quotas']['storage.bytes']['limit_minor']);
+
+        // Scalar/JSON array roundtrip compatible with Laravel 13 cache.serializable_classes = false.
+        $roundtrip = SignedSnapshot::fromArray(json_decode(json_encode($snapshot->toArray(), JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR));
+        self::assertTrue(SignedSnapshotExporter::verify($roundtrip, $publicKey));
+        $batchArray = $batch->toArray();
+        self::assertNull($batchArray['decisions']['api.unlimited']['limit_minor']);
+        self::assertSame(['tier' => 'enterprise'], $batchArray['decisions']['api.unlimited']['attributes']);
+
+        // Merkle leaf proof verification (positive + 1-byte tampered leaf fails).
+        $seatProof = $snapshot->merkleProofs['features.seats.cap'];
+        self::assertTrue(SignedSnapshotExporter::verifyMerkleProof(
+            $snapshot->merkleRoot,
+            'features.seats.cap',
+            $snapshot->payload['features']['seats.cap'],
+            $seatProof,
+        ));
+        self::assertFalse(SignedSnapshotExporter::verifyMerkleProof(
+            $snapshot->merkleRoot,
+            'features.seats.cap',
+            ['limit_minor' => '251'] + $snapshot->payload['features']['seats.cap'],
+            $seatProof,
+        ));
+
+        // Same-epoch renewal produces identical policy_content_sha256 with newer issued_at.
+        $renewed = $exporter->exportFromBatch(
+            $subject,
+            $batch,
+            7,
+            'trf-ed25519-2026-01',
+            $secretKey,
+            $expiresAt->modify('+5 minutes'),
+            ['storage.bytes' => ['limit_minor' => null, 'used_minor' => '1024', 'remaining_minor' => null]],
+            $issuedAt->modify('+2 minutes'),
+        );
+        self::assertSame($snapshot->policyContentSha256, $renewed->policyContentSha256);
+        self::assertTrue(SignedSnapshotExporter::verify($renewed, $publicKey));
+    }
+
+    public function test_tampered_jcs_payload_or_policy_epoch_fails_closed(): void
+    {
+        $keypair = sodium_crypto_sign_keypair();
+        $secretKey = sodium_crypto_sign_secretkey($keypair);
+        $publicKey = sodium_crypto_sign_publickey($keypair);
+
+        $exporter = $this->makeExporter();
+        $snapshot = $exporter->exportPayload(
+            '01940000-0000-7000-8000-000000000001',
+            new Ref('acme', 'workspace', 'ws-1'),
+            11,
+            new DateTimeImmutable('2026-11-30T00:00:00Z'),
+            new DateTimeImmutable('2026-11-30T00:05:00Z'),
+            ['crm.deals' => ['outcome' => 'allow', 'reason' => 'allowed', 'rule_state' => 'limited', 'limit_minor' => '100', 'attributes' => []]],
+            [],
+            'kid-1',
+            $secretKey,
+        );
+
+        // Mutate 1 byte in canonical JCS payload ("100" -> "101").
+        $tamperedBytes = str_replace('"100"', '"101"', $snapshot->canonicalJson);
+        self::assertNotSame($snapshot->canonicalJson, $tamperedBytes);
+        self::assertFalse(SignedSnapshotExporter::verify($tamperedBytes, $publicKey, $snapshot->signature, $snapshot->merkleRoot));
+
+        // Mutate policy_epoch (11 -> 12).
+        $tamperedEpoch = str_replace('"policy_epoch":11', '"policy_epoch":12', $snapshot->canonicalJson);
+        self::assertNotSame($snapshot->canonicalJson, $tamperedEpoch);
+        self::assertFalse(SignedSnapshotExporter::verify($tamperedEpoch, $publicKey, $snapshot->signature, $snapshot->merkleRoot));
+
+        // Mutate 1 byte in signature.
+        $rawSig = base64_decode($snapshot->signature, true);
+        self::assertIsString($rawSig);
+        $flippedSig = $rawSig;
+        $flippedSig[0] = chr(ord($flippedSig[0]) ^ 0x01);
+        self::assertFalse(SignedSnapshotExporter::verify($snapshot->canonicalJson, $publicKey, base64_encode($flippedSig), $snapshot->merkleRoot));
+    }
+
+    public function test_unlimited_and_negative_sentinel_validation(): void
+    {
+        $eval = new FeatureEvaluation(RuleState::Unlimited, null, ['cap_unit' => 'seats']);
+        self::assertSame(['cap_unit' => 'seats'], $eval->attributes);
+        self::assertNull($eval->limitMinor);
+
+        $keypair = sodium_crypto_sign_keypair();
+        $exporter = $this->makeExporter();
+        $this->expectException(InvalidArgumentException::class);
+        $exporter->exportPayload(
+            '01940000-0000-7000-8000-000000000001',
+            new Ref('acme', 'workspace', 'ws-1'),
+            1,
+            new DateTimeImmutable('2026-11-30T00:00:00Z'),
+            new DateTimeImmutable('2026-11-30T00:05:00Z'),
+            ['api' => ['outcome' => 'allow', 'reason' => 'allowed', 'rule_state' => 'unlimited', 'limit_minor' => '-1', 'attributes' => []]],
+            [],
+            'kid-1',
+            sodium_crypto_sign_secretkey($keypair),
+        );
+    }
+
+    private function makeExporter(): SignedSnapshotExporter
+    {
+        $extensions = $this->createStub(Extensions::class);
+        $handlers = new HandlerRegistry($extensions);
+        $decide = new DecideAccess(
+            new UnavailableAuthorityVerifier,
+            new AuthorityHeads,
+            new CatalogStore(new CommandJournal, $handlers),
+            new ResolveCoverage($extensions),
+            $handlers,
+        );
+
+        return new SignedSnapshotExporter($decide);
+    }
+}

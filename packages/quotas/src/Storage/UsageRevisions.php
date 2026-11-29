@@ -255,6 +255,7 @@ final readonly class UsageRevisions
                 $free = match (true) {
                     $balance->granted === null => bcsub(self::NUMERIC_MAX, $balance->used, 0),
                     $settling => $held,
+                    $balance->mode === 'capacity' => MinorUnits::max('0', bcsub($balance->granted, bcadd($balance->held, $balance->used, 0), 0)),
                     $grant !== null && ! UsageStore::closed($grant, $at) => QuotaStore::free($grant),
                     default => '0',
                 };

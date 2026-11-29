@@ -80,14 +80,14 @@ final class FundingPostgresTest extends TestCase
         self::assertSame(0, Artisan::call('migrate', ['--database' => 'pgsql::direct', '--force' => true]), Artisan::output());
         $this->funding = $this->app->make(ConfigureFunding::class);
         $this->ledger = $this->app->make(GrantLedger::class);
-        $this->school = new Ref('edufy', 'school', 'school-a');
+        $this->school = new Ref('acme', 'school', 'school-a');
         $this->evidence = new Ref('commerce', 'evidence', 'signed-funding');
         $this->source = new Ref('commerce', 'source', 'funding-service');
         $this->calendar = new FundingCalendar(new Ref('commerce', 'calendar', 'utc-month'), 'v1', 'UTC');
         foreach ([self::SPACE, self::OTHER_SPACE] as $space) {
             $this->db->table('trf_spaces')->insert([
                 'id' => $space, 'seller_namespace' => 'commerce', 'seller_type' => 'organization',
-                'seller_external_id' => 'seller', 'environment' => 'test', 'namespace' => 'edufy', 'space_key' => $space,
+                'seller_external_id' => 'seller', 'environment' => 'test', 'namespace' => 'acme', 'space_key' => $space,
             ]);
         }
         $this->db->table('trf_assignments')->insert(['space_id' => self::SPACE, 'id' => self::ASSIGNMENT, 'assignment_key' => 'school-plan']);
@@ -110,7 +110,7 @@ final class FundingPostgresTest extends TestCase
         $pool = $this->pool('shared', $meter);
         $this->pool('school-tranche', $meter);
         $basis = new Ref('commerce', 'included-basis', 'agreement');
-        $otherSchool = new Ref('edufy', 'school', 'school-b');
+        $otherSchool = new Ref('acme', 'school', 'school-b');
         $common = new Ref('commerce', 'scope', 'all-schools');
         $november = self::at('2026-11-15T00:00:00Z');
         $december = self::at('2026-12-02T00:00:00Z');

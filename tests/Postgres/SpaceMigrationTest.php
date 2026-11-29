@@ -106,8 +106,8 @@ final class SpaceMigrationTest extends TestCase
                 'seller_type' => 'organization',
                 'seller_external_id' => 'seller-1',
                 'environment' => 'test',
-                'namespace' => 'edufy',
-                'space_key' => 'schools',
+                'namespace' => 'acme',
+                'space_key' => 'workspaces',
             ];
             self::assertTrue($spaces->insert($space));
             self::assertSame(0, $spaces->where('id', $space['id'])->value('policy_epoch'));

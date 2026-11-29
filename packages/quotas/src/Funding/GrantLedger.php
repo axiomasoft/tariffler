@@ -21,6 +21,7 @@ use Tariffler\Core\Enums\CommandResultCode;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Core\Storage\CommandJournal;
 use Tariffler\Quotas\Enums\PoolMode;
+use Tariffler\Quotas\Storage\LockOrder;
 use Tariffler\Quotas\Storage\QuotaStore;
 
 /**
@@ -30,6 +31,7 @@ use Tariffler\Quotas\Storage\QuotaStore;
  * @phpstan-import-type Window from QuotaStore
  *
  * @phpstan-type Issue array{occurrence: string, beneficiary_ref: string, agreement_revision: string, initial_minor: numeric-string, starts_at: string, expires_at: ?string, funding_evidence: string, schedule_ref: ?string, priority: int, replaced_grant_id: ?string, amendment_ref: ?string}
+ * @phpstan-type GrantFreeze stdClass&object{id: string, pool_id: string, grant_id: string, operation_key: string, amount_minor: numeric-string, state: string, reissued_grant_id: ?string}
  */
 final readonly class GrantLedger
 {
@@ -40,6 +42,12 @@ final readonly class GrantLedger
     public const string EXPIRE_GRANT = 'expire_grant';
 
     public const string TRANSFER_GRANT = 'transfer_grant';
+
+    public const string PREPARE_REFUND_FREEZE = 'prepare_refund_freeze';
+
+    public const string COMMIT_REFUND_VOID_REISSUE = 'commit_refund_void_reissue';
+
+    public const string RELEASE_REFUND_FREEZE = 'release_refund_freeze';
 
     public function __construct(private QuotaStore $store, private CommandJournal $journal) {}
 
@@ -178,6 +186,244 @@ final readonly class GrantLedger
         });
     }
 
+    public function prepareRefundFreeze(AdminProof $proof, string $poolId, string $amountMinor, string $reason, Ref $evidence): CommandReceipt
+    {
+        $input = self::refundFreezeInput($poolId, $amountMinor, $reason, $evidence);
+        $grantId = self::uuid($proof->resource);
+        $space = $proof->spaceId;
+        $pool = $input['pool_id'];
+
+        return $this->command($proof, self::PREPARE_REFUND_FREEZE, $input, function (PostgresConnection $db) use (
+            $proof, $space, $pool, $grantId, $input,
+        ): CommandEffect {
+            // D6 lock order: Level 1 (trf_spaces via command) -> Level 5 (trf_pool_balances) -> Level 7 (trf_grants) -> Level 8 (trf_grant_freezes).
+            $balance = $this->store->lockPools($db, $space, [$pool])[$pool] ?? null;
+            $grant = $balance === null ? null : $this->store->lockGrant($db, $space, $pool, $grantId);
+            if ($balance === null || $grant === null || $balance->mode !== PoolMode::FiniteGrants->value) {
+                return self::reject('grant_unavailable');
+            }
+            $existing = $this->lockGrantFreezes($db, $space, $grantId);
+            foreach ($existing as $row) {
+                if ($row->operation_key === $proof->operationKey) {
+                    return new CommandEffect(ref: $row->id, body: [
+                        'grant_id' => $grantId, 'pool_id' => $pool, 'amount_minor' => $row->amount_minor, 'state' => $row->state,
+                    ]);
+                }
+            }
+            $now = CommandJournal::now($db);
+            if ($grant->voided_at !== null || $now < new DateTimeImmutable($grant->starts_at)
+                || ($grant->expires_at !== null && $now >= new DateTimeImmutable($grant->expires_at))) {
+                return self::reject('grant_inactive');
+            }
+            $amount = $input['amount_minor'];
+            if (bccomp(QuotaStore::free($grant), $amount, 0) < 0) {
+                return self::reject('insufficient_grant_balance');
+            }
+            $freezeId = (string) Str::uuid();
+            $at = CatalogStore::timestamp($now);
+            $db->table('trf_grant_freezes')->insert([
+                'space_id' => $space, 'id' => $freezeId, 'pool_id' => $pool, 'grant_id' => $grantId,
+                'operation_key' => $proof->operationKey, 'amount_minor' => $amount, 'state' => 'frozen',
+                'reason' => $input['reason'], 'evidence_ref' => $input['evidence_ref'], 'source_ref' => $proof->source->key(),
+                'created_at' => $at,
+            ]);
+            $this->store->query($db, 'trf_grants', $space)->where('id', $grantId)
+                ->update(['frozen' => bcadd($grant->frozen, $amount, 0)]);
+            $this->store->query($db, 'trf_pool_balances', $space)->where('pool_id', $pool)
+                ->update(['frozen' => bcadd($balance->frozen, $amount, 0)]);
+            $this->store->movement($db, [
+                'space_id' => $space, 'pool_id' => $pool, 'grant_id' => $grantId,
+                'effect_key' => 'refund_freeze_prepare:'.$freezeId, 'kind' => 'refund_freeze_prepare',
+                'source_ref' => $proof->source->key(), 'delta_frozen' => $amount, 'effective_at' => $at,
+            ]);
+
+            return new CommandEffect(ref: $freezeId, body: [
+                'grant_id' => $grantId, 'pool_id' => $pool, 'amount_minor' => $amount, 'state' => 'frozen',
+            ]);
+        });
+    }
+
+    public function commitRefundVoidReissue(
+        AdminProof $proof, string $poolId, string $freezeId, ?string $reissueAmountMinor,
+        DateTimeImmutable $effectiveAt, string $reason, Ref $evidence,
+    ): CommandReceipt {
+        $input = self::commitRefundInput($poolId, $freezeId, $reissueAmountMinor, $effectiveAt, $reason, $evidence);
+        $grantId = self::uuid($proof->resource);
+        $space = $proof->spaceId;
+        $pool = $input['pool_id'];
+        $targetFreezeId = $input['freeze_id'];
+
+        return $this->command($proof, self::COMMIT_REFUND_VOID_REISSUE, $input, function (PostgresConnection $db) use (
+            $proof, $space, $pool, $grantId, $targetFreezeId, $effectiveAt, $input,
+        ): CommandEffect {
+            // D6 lock order: Level 1 -> Level 5 (trf_pool_balances) -> Level 7 (trf_grants) -> Level 8 (trf_grant_freezes).
+            $balance = $this->store->lockPools($db, $space, [$pool])[$pool] ?? null;
+            $grant = $balance === null ? null : $this->store->lockGrant($db, $space, $pool, $grantId);
+            $freezes = $grant === null ? [] : $this->lockGrantFreezes($db, $space, $grantId);
+            $freeze = $freezes[$targetFreezeId] ?? null;
+            if ($balance === null || $grant === null || $freeze === null) {
+                return self::reject('freeze_unavailable');
+            }
+            if ($freeze->state === 'committed') {
+                return new CommandEffect(ref: $freeze->id, body: [
+                    'grant_id' => $grantId, 'pool_id' => $pool, 'state' => 'committed',
+                    'reissued_grant_id' => $freeze->reissued_grant_id,
+                ]);
+            }
+            if ($freeze->state !== 'frozen') {
+                return self::reject('freeze_already_resolved');
+            }
+            if ($effectiveAt < new DateTimeImmutable($grant->starts_at)
+                || ($grant->expires_at !== null && $effectiveAt >= new DateTimeImmutable($grant->expires_at))) {
+                return self::reject('grant_inactive_at_void');
+            }
+
+            $remainingFree = QuotaStore::free($grant);
+            $reissue = $input['reissue_amount_minor'] ?? $remainingFree;
+            if (bccomp($reissue, $remainingFree, 0) > 0) {
+                return self::reject('reissue_exceeds_unused_balance');
+            }
+
+            $now = CommandJournal::now($db);
+            $nowTimestamp = CatalogStore::timestamp($now);
+            $frozenAmount = $freeze->amount_minor;
+            $voidTotal = bcadd($remainingFree, $frozenAmount, 0);
+            $source = $proof->source->key();
+            $newGrantFrozen = bcsub($grant->frozen, $frozenAmount, 0);
+            $newPoolFrozen = bcsub($balance->frozen, $frozenAmount, 0);
+            $newGrantExpired = bcadd($grant->expired, $voidTotal, 0);
+            $newPoolExpired = bcadd($balance->expired, $voidTotal, 0);
+
+            $grantUpdate = ['frozen' => $newGrantFrozen, 'expired' => $newGrantExpired];
+            if ($grant->voided_at === null) {
+                $grantUpdate += [
+                    'voided_at' => $input['effective_at'],
+                    'void_reason' => $input['reason'],
+                    'void_evidence_ref' => $input['evidence_ref'],
+                    'void_source_ref' => $source,
+                ];
+            }
+            $this->store->query($db, 'trf_grants', $space)->where('id', $grantId)->update($grantUpdate);
+
+            $this->store->movement($db, [
+                'space_id' => $space, 'pool_id' => $pool, 'grant_id' => $grantId,
+                'effect_key' => 'refund_freeze_commit:'.$targetFreezeId, 'kind' => 'refund_freeze_commit',
+                'source_ref' => $source, 'delta_frozen' => bcsub('0', $frozenAmount, 0),
+                'delta_expired' => $voidTotal, 'effective_at' => $input['effective_at'],
+            ]);
+
+            $reissuedGrantId = null;
+            $newPoolGranted = $balance->granted ?? throw new LogicException('A finite balance needs a granted quantity.');
+            if (bccomp($reissue, '0', 0) > 0) {
+                $newPoolGranted = bcadd($newPoolGranted, $reissue, 0);
+                if (strlen($newPoolGranted) > 38) {
+                    return self::reject('quantity_overflow');
+                }
+                $reissuedGrantId = (string) Str::uuid();
+                $amendmentRef = 'refund:'.$targetFreezeId;
+                $occurrenceKey = CanonicalJson::commandDigest([
+                    'pool_id' => $pool, 'beneficiary_ref' => $grant->beneficiary_ref, 'occurrence' => $amendmentRef,
+                    'replaced_grant_id' => $grantId, 'amendment_ref' => $amendmentRef,
+                ]);
+                $db->table('trf_grants')->insert([
+                    'id' => $reissuedGrantId, 'space_id' => $space, 'pool_id' => $pool, 'occurrence_key' => $occurrenceKey,
+                    'schedule_ref' => $grant->schedule_ref, 'replaced_grant_id' => $grantId, 'amendment_ref' => $amendmentRef,
+                    'beneficiary_ref' => $grant->beneficiary_ref, 'agreement_revision' => $grant->agreement_revision,
+                    'initial_minor' => $reissue, 'granted' => $reissue, 'priority' => $grant->priority,
+                    'starts_at' => $input['effective_at'], 'expires_at' => $grant->expires_at,
+                    'created_at' => $nowTimestamp, 'funding_evidence' => $input['evidence_ref'],
+                ]);
+                $this->store->movement($db, [
+                    'space_id' => $space, 'pool_id' => $pool, 'grant_id' => $reissuedGrantId,
+                    'effect_key' => 'grant_issue:'.$reissuedGrantId, 'kind' => 'grant_issue',
+                    'source_ref' => $source, 'delta_granted' => $reissue, 'effective_at' => $input['effective_at'],
+                ]);
+            }
+
+            $this->store->query($db, 'trf_pool_balances', $space)->where('pool_id', $pool)->update([
+                'granted' => $newPoolGranted,
+                'frozen' => $newPoolFrozen,
+                'expired' => $newPoolExpired,
+            ]);
+            $this->store->query($db, 'trf_grant_freezes', $space)->where('id', $targetFreezeId)->update([
+                'state' => 'committed',
+                'reissued_grant_id' => $reissuedGrantId,
+                'resolved_at' => $nowTimestamp,
+            ]);
+
+            return new CommandEffect(ref: $targetFreezeId, body: [
+                'grant_id' => $grantId, 'pool_id' => $pool, 'state' => 'committed',
+                'refunded_minor' => $frozenAmount, 'voided_minor' => $voidTotal,
+                'reissued_minor' => $reissue, 'reissued_grant_id' => $reissuedGrantId,
+            ]);
+        });
+    }
+
+    public function releaseRefundFreeze(AdminProof $proof, string $poolId, string $freezeId, string $reason, Ref $evidence): CommandReceipt
+    {
+        $input = self::releaseFreezeInput($poolId, $freezeId, $reason, $evidence);
+        $grantId = self::uuid($proof->resource);
+        $space = $proof->spaceId;
+        $pool = $input['pool_id'];
+        $targetFreezeId = $input['freeze_id'];
+
+        return $this->command($proof, self::RELEASE_REFUND_FREEZE, $input, function (PostgresConnection $db) use (
+            $proof, $space, $pool, $grantId, $targetFreezeId,
+        ): CommandEffect {
+            // D6 lock order: Level 1 -> Level 5 (trf_pool_balances) -> Level 7 (trf_grants) -> Level 8 (trf_grant_freezes).
+            $balance = $this->store->lockPools($db, $space, [$pool])[$pool] ?? null;
+            $grant = $balance === null ? null : $this->store->lockGrant($db, $space, $pool, $grantId);
+            $freezes = $grant === null ? [] : $this->lockGrantFreezes($db, $space, $grantId);
+            $freeze = $freezes[$targetFreezeId] ?? null;
+            if ($balance === null || $grant === null || $freeze === null) {
+                return self::reject('freeze_unavailable');
+            }
+            if ($freeze->state === 'released') {
+                return new CommandEffect(ref: $freeze->id, body: [
+                    'grant_id' => $grantId, 'pool_id' => $pool, 'amount_minor' => $freeze->amount_minor,
+                    'state' => 'released', 'free_minor' => QuotaStore::free($grant),
+                ]);
+            }
+            if ($freeze->state !== 'frozen') {
+                return self::reject('freeze_already_resolved');
+            }
+
+            $amount = $freeze->amount_minor;
+            $nowTimestamp = CatalogStore::timestamp(CommandJournal::now($db));
+            $newGrantFrozen = bcsub($grant->frozen, $amount, 0);
+            $this->store->query($db, 'trf_grants', $space)->where('id', $grantId)->update(['frozen' => $newGrantFrozen]);
+            $this->store->query($db, 'trf_pool_balances', $space)->where('pool_id', $pool)
+                ->update(['frozen' => bcsub($balance->frozen, $amount, 0)]);
+            $this->store->movement($db, [
+                'space_id' => $space, 'pool_id' => $pool, 'grant_id' => $grantId,
+                'effect_key' => 'refund_freeze_release:'.$targetFreezeId, 'kind' => 'refund_freeze_release',
+                'source_ref' => $proof->source->key(), 'delta_frozen' => bcsub('0', $amount, 0),
+                'effective_at' => $nowTimestamp,
+            ]);
+            $this->store->query($db, 'trf_grant_freezes', $space)->where('id', $targetFreezeId)->update([
+                'state' => 'released',
+                'resolved_at' => $nowTimestamp,
+            ]);
+
+            $grant->frozen = $newGrantFrozen;
+
+            return new CommandEffect(ref: $targetFreezeId, body: [
+                'grant_id' => $grantId, 'pool_id' => $pool, 'amount_minor' => $amount,
+                'state' => 'released', 'free_minor' => QuotaStore::free($grant),
+            ]);
+        });
+    }
+
+    /** @return array<string, GrantFreeze> */
+    private function lockGrantFreezes(PostgresConnection $db, string $space, string $grantId): array
+    {
+        /** @var list<string> $freezeIds */
+        $freezeIds = $this->store->query($db, 'trf_grant_freezes', $space)->where('grant_id', $grantId)->orderBy('id')->pluck('id')->all();
+
+        /** @var array<string, GrantFreeze> */
+        return LockOrder::lockByColumn($db, $space, 'trf_grant_freezes', 'id', $freezeIds, 'for no key update');
+    }
+
     /** @param list<string>|null $sourceGrantIds */
     public function transferGrant(
         AdminProof $proof, string $recipientPoolId, Ref $beneficiary, string $quantity, DateTimeImmutable $effectiveAt,
@@ -300,7 +546,7 @@ final readonly class GrantLedger
             $eligible = match ($mode) {
                 PoolMode::FiniteGrants => $this->eligible($db, $space, $pool, $at),
                 PoolMode::Unlimited => null,
-                PoolMode::Seats => bcsub($balance->granted ?? throw new LogicException('Missing seat capacity.'), bcadd($balance->held, $balance->used, 0), 0),
+                PoolMode::Seats, PoolMode::Capacity => bcsub($balance->granted ?? throw new LogicException('Missing pool capacity.'), bcadd($balance->held, $balance->used, 0), 0),
             };
             [$limit, $monthly, $windowId] = $bindingId === null
                 ? [null, null, null] : $this->monthly($db, $space, $pool, self::uuid($bindingId), $at);
@@ -478,6 +724,55 @@ final readonly class GrantLedger
         return [
             'recipient_pool_id' => self::uuid($recipientPoolId), 'beneficiary_ref' => $beneficiary->key(), 'quantity' => $quantity,
             'effective_at' => CatalogStore::timestamp($effectiveAt), 'source_grant_ids' => $ids,
+        ];
+    }
+
+    /** @return array{pool_id: string, amount_minor: numeric-string, reason: string, evidence_ref: string} */
+    public static function refundFreezeInput(string $poolId, string $amountMinor, string $reason, Ref $evidence): array
+    {
+        $amount = MinorUnits::validate($amountMinor);
+        if ($amount === '0' || $reason === '') {
+            throw new InvalidArgumentException('A refund freeze requires a positive amount and a reason.');
+        }
+
+        return [
+            'pool_id' => self::uuid($poolId),
+            'amount_minor' => $amount,
+            'reason' => $reason,
+            'evidence_ref' => $evidence->key(),
+        ];
+    }
+
+    /** @return array{pool_id: string, freeze_id: string, reissue_amount_minor: ?numeric-string, effective_at: string, reason: string, evidence_ref: string} */
+    public static function commitRefundInput(
+        string $poolId, string $freezeId, ?string $reissueAmountMinor, DateTimeImmutable $effectiveAt, string $reason, Ref $evidence,
+    ): array {
+        if ($reason === '') {
+            throw new InvalidArgumentException('Committing a refund void requires a reason.');
+        }
+
+        return [
+            'pool_id' => self::uuid($poolId),
+            'freeze_id' => self::uuid($freezeId),
+            'reissue_amount_minor' => $reissueAmountMinor === null ? null : MinorUnits::validate($reissueAmountMinor),
+            'effective_at' => CatalogStore::timestamp($effectiveAt),
+            'reason' => $reason,
+            'evidence_ref' => $evidence->key(),
+        ];
+    }
+
+    /** @return array{pool_id: string, freeze_id: string, reason: string, evidence_ref: string} */
+    public static function releaseFreezeInput(string $poolId, string $freezeId, string $reason, Ref $evidence): array
+    {
+        if ($reason === '') {
+            throw new InvalidArgumentException('Releasing a refund freeze requires a reason.');
+        }
+
+        return [
+            'pool_id' => self::uuid($poolId),
+            'freeze_id' => self::uuid($freezeId),
+            'reason' => $reason,
+            'evidence_ref' => $evidence->key(),
         ];
     }
 }

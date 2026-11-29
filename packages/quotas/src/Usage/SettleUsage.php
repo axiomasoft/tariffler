@@ -21,6 +21,7 @@ use Tariffler\Quotas\Contracts\BillingRouteSupport;
 use Tariffler\Quotas\Data\AllocationResult;
 use Tariffler\Quotas\Data\BillingRouteProof;
 use Tariffler\Quotas\Data\PreapprovedBasis;
+use Tariffler\Quotas\Data\PreparedCommit;
 use Tariffler\Quotas\Data\UsageFact;
 use Tariffler\Quotas\Enums\ReservationState;
 use Tariffler\Quotas\Funding\ConfigureFunding;
@@ -62,20 +63,39 @@ final readonly class SettleUsage
 
     public function settle(CommandIdentity $identity, AccessQuery $query, string $reservation, UsageFact $fact): AllocationResult
     {
-        self::validateFact($identity, $fact);
-        $reservation = UsageStore::uuid($reservation);
-        $proof = $this->store->authorizeRevision($this->verifier, $identity, $query, self::SETTLE, self::settleInput($query, $reservation, $fact));
-        if ($proof instanceof CommandReceipt) {
-            return new AllocationResult($proof);
+        $prepared = $this->prepareCommit($identity, $query, $reservation, $fact);
+        if ($prepared->receipt !== null) {
+            return new AllocationResult($prepared->receipt);
         }
+        $proof = $prepared->proof ?? throw new \LogicException('Prepared commit requires authority proof.');
         $space = $identity->space->externalId;
         $receipt = $this->store->runRevision(
             $identity, $query, $proof,
             fn (PostgresConnection $db) => $this->store->lockFact($db, $space, $fact->source, $fact->factId),
-            fn (PostgresConnection $db): CommandEffect => $this->settleLocked($db, $space, $query, $reservation, $fact),
+            fn (PostgresConnection $db): CommandEffect => $this->settleLocked($db, $space, $query, $prepared->reservationId, $fact),
         );
 
         return new AllocationResult($receipt);
+    }
+
+    public function prepareCommit(CommandIdentity $identity, AccessQuery $query, string $reservation, UsageFact $fact): PreparedCommit
+    {
+        return $this->store->prepareCommit($this->verifier, $identity, $query, $reservation, $fact);
+    }
+
+    public function executePreparedCommit(PostgresConnection $db, PreparedCommit $prepared): AllocationResult
+    {
+        return $this->store->executePreparedCommit(
+            $db,
+            $prepared,
+            fn (PostgresConnection $tx, PreparedCommit $item): CommandEffect => $this->settleLocked(
+                $tx,
+                $item->identity->space->externalId,
+                $item->query,
+                $item->reservationId,
+                $item->fact,
+            ),
+        );
     }
 
     private function settleLocked(PostgresConnection $db, string $space, AccessQuery $query, string $reservation, UsageFact $fact): CommandEffect

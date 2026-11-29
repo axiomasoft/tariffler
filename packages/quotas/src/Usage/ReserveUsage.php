@@ -22,6 +22,7 @@ use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Core\Storage\CommandJournal;
 use Tariffler\Quotas\Contracts\BillingRouteSupport;
 use Tariffler\Quotas\Data\BillingRouteProof;
+use Tariffler\Quotas\Data\PreparedReservation;
 use Tariffler\Quotas\Data\ReservationReceipt;
 use Tariffler\Quotas\Enums\PoolMode;
 use Tariffler\Quotas\Funding\ConfigureFunding;
@@ -65,31 +66,60 @@ final readonly class ReserveUsage
 
     public function reserve(CommandIdentity $identity, AccessQuery $query, string $meter, string $maximum): ReservationReceipt
     {
-        $meter = UsageStore::uuid($meter);
-        $maximum = MinorUnits::validate($maximum);
-        UsageStore::matchIdentity($identity, $query, self::ACTION, self::input($query, $meter, $maximum));
-        $direct = $this->store->outsideTransaction();
-        $proof = $this->verifier->verify($query, self::ACTION, $identity->operationKey);
-        if (($failure = $this->store->checkProof($direct, $identity, $query, $proof)) !== null) {
-            return UsageStore::refused($direct, $identity, $failure);
+        $prepared = $this->prepareReserve($identity, $query, $meter, $maximum);
+        if ($prepared->receipt !== null) {
+            return $prepared->receipt;
         }
-        if (($previous = $this->journal->lookup($identity)) !== null) {
-            return new ReservationReceipt($previous);
-        }
-
-        [$consentId, $capability] = $maximum === '0' ? [null, null] : $this->qualify($direct, $identity, $query, $proof, $meter);
-        $receipt = $this->journal->run($identity, function (PostgresConnection $db) use (
-            $identity, $query, $proof, $meter, $maximum, $consentId, $capability,
-        ): CommandEffect {
+        $proof = $prepared->proof ?? throw new \LogicException('Prepared reservation requires authority proof.');
+        $receipt = $this->journal->run($identity, function (PostgresConnection $db) use ($prepared, $proof): CommandEffect {
             try {
                 // A rejection rolls back any newly materialized budget windows while retaining the command outcome.
-                return $db->transaction(fn (): CommandEffect => $this->reserveLocked($db, $identity, $query, $proof, $meter, $maximum, $consentId, $capability));
+                return $db->transaction(fn (): CommandEffect => $this->reserveLocked(
+                    $db,
+                    $prepared->identity,
+                    $prepared->query,
+                    $proof,
+                    $prepared->meterId,
+                    $prepared->maximum,
+                    $prepared->consentId,
+                    $prepared->billingProof,
+                ));
             } catch (CatalogRejection $rejection) {
                 return UsageStore::reject($rejection->getMessage());
             }
         });
 
         return new ReservationReceipt($receipt);
+    }
+
+    public function prepareReserve(CommandIdentity $identity, AccessQuery $query, string $meter, string $maximum): PreparedReservation
+    {
+        return $this->store->prepareReserve(
+            $this->verifier,
+            $identity,
+            $query,
+            $meter,
+            $maximum,
+            fn (PostgresConnection $direct, CommandIdentity $id, AccessQuery $q, AuthorityProof $proof, string $meterId): array => $this->qualify($direct, $id, $q, $proof, $meterId),
+        );
+    }
+
+    public function executePreparedReserve(PostgresConnection $db, PreparedReservation $prepared): ReservationReceipt
+    {
+        return $this->store->executePreparedReserve($db, $prepared, function (PostgresConnection $tx, PreparedReservation $item): CommandEffect {
+            $proof = $item->proof ?? throw new \LogicException('Prepared reservation requires authority proof.');
+
+            return $this->reserveLocked(
+                $tx,
+                $item->identity,
+                $item->query,
+                $proof,
+                $item->meterId,
+                $item->maximum,
+                $item->consentId,
+                $item->billingProof,
+            );
+        });
     }
 
     /** @return array{?string, ?BillingRouteProof} */
@@ -131,7 +161,7 @@ final readonly class ReserveUsage
             }
         }
         $epoch = (int) $decision->policyEpoch;
-        $binding = $this->funding->bindingAt($db, $space, $decision, $meter, $at)['binding'];
+        $binding = $this->funding->bindingAt($db, $space, $decision, $meter, $at, coveragePath: $query->coveragePath)['binding'];
         $includedBasis = $decision->includedFunding;
         if ($binding === null || $includedBasis === null) {
             return UsageStore::reject('missing_pool_binding', DecisionOutcome::Unresolved);
@@ -144,16 +174,28 @@ final readonly class ReserveUsage
         $consent = $this->consent($db, $space, $decision, $meter, $at);
         $paidBasis = $decision->overageFunding;
         $windows = $this->store->lockWindows($db, $space, $paidBasis === null ? [$includedBasis] : [$includedBasis, $paidBasis], $at);
-        $balance = $this->quotas->lockPools($db, $space, [$binding->pool_id])[$binding->pool_id] ?? null;
-        if ($balance === null || $balance->mode === PoolMode::Seats->value) {
+        $poolIds = $this->funding->bindingPools($db, $space, $binding);
+        $balances = $this->quotas->lockPools($db, $space, $poolIds);
+        $primaryBalance = $balances[$binding->pool_id] ?? null;
+        if ($primaryBalance === null || $primaryBalance->mode === PoolMode::Seats->value) {
             return UsageStore::reject('pool_unavailable');
         }
         $limit = $binding->sublimit_minor === null ? null : array_values(
             $this->funding->materializeBindingWindows($db, $space, $epoch, $binding->id, [$at]),
         )[0];
-        $grants = $balance->mode === PoolMode::FiniteGrants->value
-            ? $this->quotas->activeGrants($db, $space, $binding->pool_id, CommandJournal::now($db), lock: true)
-            : [];
+        $hierarchy = $query->coveragePath === null
+            ? ['available' => null, 'windows' => [], 'bindings' => []]
+            : $this->funding->hierarchicalSublimits($db, $space, $decision, $meter, $at, $query->coveragePath);
+        $finitePoolIds = [];
+        foreach ($poolIds as $poolId) {
+            $bal = $balances[$poolId] ?? null;
+            if ($bal !== null && $bal->mode === PoolMode::FiniteGrants->value) {
+                $finitePoolIds[] = $poolId;
+            }
+        }
+        $grantsByPool = $finitePoolIds === []
+            ? []
+            : $this->quotas->activeGrantsForPools($db, $space, $finitePoolIds, CommandJournal::now($db), lock: true);
         $cap = null;
         if ($consent !== null && $capability !== null && $consent->id === $consentId && $consent->billing_route_version === $capability->version
             && $consent->unit === $meterRow->unit && $consent->mode === 'postpaid' && $capability->validUntil > CommandJournal::now($db)) {
@@ -165,20 +207,39 @@ final readonly class ReserveUsage
         if ($failure !== null) {
             throw new CatalogRejection($failure->value);
         }
-        if ($this->funding->bindingAt($db, $space, $decision, $meter, $now)['binding']?->id !== $binding->id) {
+        if ($this->funding->bindingAt($db, $space, $decision, $meter, $now, coveragePath: $query->coveragePath)['binding']?->id !== $binding->id) {
             throw new CatalogRejection('stale_coverage');
         }
         $target = MinorUnits::min($maximum, MinorUnits::validate($decision->limitMinor ?? $maximum));
         if ($limit !== null) {
             $target = MinorUnits::min($target, MinorUnits::validate($limit['available']));
         }
-        $parts = $this->includedParts($meter, $binding->pool_id, $limit['id'] ?? null, $target, $balance->mode, $grants, $now);
+        if ($hierarchy['available'] !== null) {
+            $target = MinorUnits::min($target, $hierarchy['available']);
+        }
+        $parts = $this->includedPartsForPools(
+            $meter,
+            $poolIds,
+            $balances,
+            $binding->pool_id,
+            $limit['id'] ?? null,
+            $target,
+            $grantsByPool,
+            $now,
+        );
         $included = '0';
+        $heldByPool = [];
         foreach ($parts as $part) {
             $included = bcadd($included, $part['included_max'], 0);
+            if ($part['pool_id'] !== null) {
+                $heldByPool[$part['pool_id']] = bcadd($heldByPool[$part['pool_id']] ?? '0', $part['included_max'], 0);
+            }
         }
-        if ($balance->mode === PoolMode::Unlimited->value && strlen(bcadd($balance->held, $included, 0)) > 38) {
-            throw new CatalogRejection('quantity_overflow');
+        foreach ($heldByPool as $poolId => $poolDelta) {
+            $bal = $balances[$poolId] ?? null;
+            if ($bal !== null && $bal->mode === PoolMode::Unlimited->value && strlen(bcadd($bal->held, $poolDelta, 0)) > 38) {
+                throw new CatalogRejection('quantity_overflow');
+            }
         }
         $billable = bcsub($maximum, $included, 0);
         if ($billable !== '0') {
@@ -255,29 +316,62 @@ final readonly class ReserveUsage
     }
 
     /**
-     * @param  list<Grant>  $grants
+     * @param  list<string>  $poolIds
+     * @param  array<string, stdClass&object{pool_id: string, mode: string, granted: ?numeric-string, held: numeric-string, used: numeric-string}>  $balances
+     * @param  array<string, list<Grant>>  $grantsByPool
      * @param  numeric-string  $target
      * @return list<Part>
      */
-    private function includedParts(
-        string $meter, string $pool, ?string $window, string $target, string $mode, array $grants, DateTimeImmutable $now,
+    private function includedPartsForPools(
+        string $meter,
+        array $poolIds,
+        array $balances,
+        string $primaryPoolId,
+        ?string $window,
+        string $target,
+        array $grantsByPool,
+        DateTimeImmutable $now,
     ): array {
-        if ($mode === PoolMode::Unlimited->value) {
-            return $target === '0' ? [] : [self::part($meter, $pool, null, $window, null, $target, '0')];
-        }
         $parts = [];
-        foreach ($grants as $grant) {
-            if ($target === '0') {
+        $remaining = $target;
+        foreach ($poolIds as $poolId) {
+            if ($remaining === '0') {
                 break;
             }
-            if (($grant->expires_at !== null && new DateTimeImmutable($grant->expires_at) <= $now)
-                || ($grant->voided_at !== null && new DateTimeImmutable($grant->voided_at) <= $now)) {
+            $balance = $balances[$poolId] ?? null;
+            if ($balance === null || $balance->mode === PoolMode::Seats->value) {
                 continue;
             }
-            $take = MinorUnits::min($target, QuotaStore::free($grant));
-            if ($take !== '0') {
-                $parts[] = self::part($meter, $pool, $grant->id, $window, null, $take, '0');
-                $target = bcsub($target, $take, 0);
+            $windowId = $poolId === $primaryPoolId ? $window : null;
+            if ($balance->mode === PoolMode::Unlimited->value) {
+                $parts[] = self::part($meter, $poolId, null, $windowId, null, $remaining, '0');
+                $remaining = '0';
+
+                break;
+            }
+            if ($balance->mode === PoolMode::Capacity->value) {
+                $free = MinorUnits::max('0', bcsub($balance->granted ?? '0', bcadd($balance->held, $balance->used, 0), 0));
+                $take = MinorUnits::min($remaining, $free);
+                if ($take !== '0') {
+                    $parts[] = self::part($meter, $poolId, null, $windowId, null, $take, '0');
+                    $remaining = bcsub($remaining, $take, 0);
+                }
+
+                continue;
+            }
+            foreach ($grantsByPool[$poolId] ?? [] as $grant) {
+                if ($remaining === '0') {
+                    break;
+                }
+                if (($grant->expires_at !== null && new DateTimeImmutable($grant->expires_at) <= $now)
+                    || ($grant->voided_at !== null && new DateTimeImmutable($grant->voided_at) <= $now)) {
+                    continue;
+                }
+                $take = MinorUnits::min($remaining, QuotaStore::free($grant));
+                if ($take !== '0') {
+                    $parts[] = self::part($meter, $poolId, $grant->id, $windowId, null, $take, '0');
+                    $remaining = bcsub($remaining, $take, 0);
+                }
             }
         }
 

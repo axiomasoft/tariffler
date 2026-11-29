@@ -30,8 +30,14 @@ use Tariffler\Core\Enums\DecisionOutcome;
 use Tariffler\Core\Enums\DecisionReason;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Core\Storage\CommandJournal;
+use Tariffler\Quotas\Data\AllocationResult;
+use Tariffler\Quotas\Data\BillingRouteProof;
+use Tariffler\Quotas\Data\PreparedCommit;
+use Tariffler\Quotas\Data\PreparedReservation;
 use Tariffler\Quotas\Data\ReservationReceipt;
+use Tariffler\Quotas\Data\UsageFact;
 use Tariffler\Quotas\Enums\ReservationState;
+use Tariffler\Quotas\Funding\MinorUnits;
 
 /**
  * @internal
@@ -47,7 +53,7 @@ use Tariffler\Quotas\Enums\ReservationState;
  *     starts_at: string, ends_at: string, status: string, basis_refs: string, required_inputs: string,
  *     seller_ref: ?string, environment: ?string, billium_source_ref: ?string, generation: int, dirty: bool,
  *     sealed_out_through: ?numeric-string, input_watermark_at: ?string, series_revision_digest: ?string, out_through?: ?numeric-string}
- * @phpstan-type Snapshot stdClass&object{id: string, space_id: string, query: object{beneficiary: stdClass, context: ?string, feature: string, seller: ?stdClass, environment: ?string},
+ * @phpstan-type Snapshot stdClass&object{id: string, space_id: string, query: object{beneficiary: stdClass, context: ?string, feature: string, seller: ?stdClass, environment: ?string, coverage_path?: ?string},
  *     coverage: stdClass&object{included_basis?: ?stdClass}, admitted_until: string, meter: object{id: string, unit: string}, binding_id: string,
  *     included_max: numeric-string, billable_max: numeric-string, consent?: object{id: string, billing_route_version: string, cap_minor: numeric-string,
  *     overage_basis_ref: stdClass, payer_ref: stdClass}, consent_window_limit?: numeric-string, commercial_mapping?: stdClass, commercial_window_id?: string,
@@ -73,6 +79,137 @@ final readonly class UsageStore
         }
 
         return $direct;
+    }
+
+    /**
+     * Phase 1 (Tx0): verify authority, check idempotency, and qualify billing routes outside any transaction.
+     *
+     * @param  (Closure(PostgresConnection, CommandIdentity, AccessQuery, AuthorityProof, string): array{?string, ?BillingRouteProof})|null  $qualify
+     */
+    public function prepareReserve(
+        AuthorityVerifier $verifier,
+        CommandIdentity $identity,
+        AccessQuery $query,
+        string $meter,
+        string $maximum,
+        ?Closure $qualify = null,
+    ): PreparedReservation {
+        $meter = self::uuid($meter);
+        $maximum = MinorUnits::validate($maximum);
+        self::matchIdentity($identity, $query, 'reserve_usage', self::context($query) + ['meter_id' => $meter, 'maximum' => $maximum]);
+        $direct = $this->outsideTransaction();
+        $proof = $verifier->verify($query, 'reserve_usage', $identity->operationKey);
+        if (($failure = $this->checkProof($direct, $identity, $query, $proof)) !== null) {
+            return new PreparedReservation($identity, $query, $meter, $maximum, receipt: self::refused($direct, $identity, $failure));
+        }
+        if (($previous = $this->journal->lookup($identity)) !== null) {
+            return new PreparedReservation($identity, $query, $meter, $maximum, $proof, receipt: new ReservationReceipt($previous));
+        }
+        [$consentId, $capability] = ($maximum === '0' || $qualify === null)
+            ? [null, null]
+            : $qualify($direct, $identity, $query, $proof, $meter);
+
+        return new PreparedReservation($identity, $query, $meter, $maximum, $proof, $consentId, $capability);
+    }
+
+    /**
+     * Phase 2 (Host TX): atomically hold quota inside the caller's active PostgreSQL transaction.
+     *
+     * @param  Closure(PostgresConnection, PreparedReservation): CommandEffect  $reserveLocked
+     */
+    public function executePreparedReserve(
+        PostgresConnection $db,
+        PreparedReservation $prepared,
+        Closure $reserveLocked,
+    ): ReservationReceipt {
+        if ($db->transactionLevel() === 0) {
+            throw new LogicException('Prepared reservation execution requires an active host transaction.');
+        }
+        if ($prepared->receipt !== null) {
+            return $prepared->receipt;
+        }
+        $receipt = $this->journal->runInTransaction($db, $prepared->identity, function (PostgresConnection $tx) use ($prepared, $reserveLocked): CommandEffect {
+            try {
+                return $tx->transaction(fn (): CommandEffect => $reserveLocked($tx, $prepared));
+            } catch (CatalogRejection $rejection) {
+                return self::reject($rejection->getMessage());
+            }
+        });
+
+        return new ReservationReceipt($receipt);
+    }
+
+    /**
+     * Phase 1 (Tx0): authorize settlement outside any host transaction.
+     */
+    public function prepareCommit(
+        AuthorityVerifier $verifier,
+        CommandIdentity $identity,
+        AccessQuery $query,
+        string $reservationId,
+        UsageFact $fact,
+    ): PreparedCommit {
+        if ($fact->revision !== 1 || $fact->source->key() !== $identity->source->key()) {
+            throw new InvalidArgumentException('Initial usage requires revision one from the command source.');
+        }
+        $reservationId = self::uuid($reservationId);
+        $proof = $this->authorizeRevision(
+            $verifier,
+            $identity,
+            $query,
+            'settle_usage',
+            self::context($query) + ['reservation_id' => $reservationId, 'fact' => $fact->input()],
+        );
+        if ($proof instanceof CommandReceipt) {
+            return new PreparedCommit($identity, $query, $reservationId, $fact, receipt: $proof);
+        }
+        if (($previous = $this->journal->lookup($identity)) !== null) {
+            return new PreparedCommit($identity, $query, $reservationId, $fact, $proof, receipt: $previous);
+        }
+
+        return new PreparedCommit($identity, $query, $reservationId, $fact, $proof);
+    }
+
+    /**
+     * Phase 2 (Host TX): settle reservation usage atomically inside the caller's active PostgreSQL transaction.
+     *
+     * @param  Closure(PostgresConnection, PreparedCommit): CommandEffect  $commitLocked
+     */
+    public function executePreparedCommit(
+        PostgresConnection $db,
+        PreparedCommit $prepared,
+        Closure $commitLocked,
+    ): AllocationResult {
+        if ($db->transactionLevel() === 0) {
+            throw new LogicException('Prepared commit execution requires an active host transaction.');
+        }
+        if ($prepared->receipt !== null) {
+            return new AllocationResult($prepared->receipt);
+        }
+        $proof = $prepared->proof ?? throw new LogicException('Prepared commit requires authority proof.');
+        $space = $prepared->identity->space->externalId;
+        $receipt = $this->journal->runInTransaction($db, $prepared->identity, function (PostgresConnection $tx) use ($prepared, $proof, $space, $commitLocked): CommandEffect {
+            try {
+                return $tx->transaction(function () use ($tx, $prepared, $proof, $space, $commitLocked): CommandEffect {
+                    $this->lockFact($tx, $space, $prepared->fact->source, $prepared->fact->factId);
+                    $this->quotas->policyEpoch($tx, $space, lock: true);
+                    $failure = $this->checkProof($tx, $prepared->identity, $prepared->query, $proof, lock: true);
+                    if ($failure !== null) {
+                        throw new CatalogRejection($failure->value);
+                    }
+                    $result = $commitLocked($tx, $prepared);
+                    if (($failure = $this->checkProof($tx, $prepared->identity, $prepared->query, $proof)) !== null) {
+                        throw new CatalogRejection($failure->value);
+                    }
+
+                    return $result;
+                });
+            } catch (CatalogRejection $rejection) {
+                return self::reject($rejection->getMessage());
+            }
+        });
+
+        return new AllocationResult($receipt);
     }
 
     public static function uuid(string $id): string
@@ -102,14 +239,14 @@ final readonly class UsageStore
             'actor' => $query->actor, 'beneficiary' => $query->beneficiary, 'feature' => $query->featureKey,
             'context' => $query->serviceContext, 'seller' => $query->seller, 'environment' => $query->environment,
             'effective_at' => $query->effectiveAt === null ? null : CatalogStore::timestamp($query->effectiveAt),
-        ];
+        ] + ($query->coveragePath === null ? [] : ['coverage_path' => $query->coveragePath]);
     }
 
     public static function currentQuery(AccessQuery $query): AccessQuery
     {
         return new AccessQuery(
             $query->space, $query->actor, $query->beneficiary, $query->featureKey, $query->serviceContext,
-            seller: $query->seller, environment: $query->environment,
+            seller: $query->seller, environment: $query->environment, coveragePath: $query->coveragePath,
         );
     }
 
@@ -121,7 +258,8 @@ final readonly class UsageStore
         return CanonicalJson::encode($query->beneficiary) === CanonicalJson::encode($original->beneficiary)
             && $query->serviceContext === $original->context && $query->featureKey === $original->feature
             && CanonicalJson::encode($query->seller) === CanonicalJson::encode($original->seller)
-            && $query->environment === $original->environment;
+            && $query->environment === $original->environment
+            && $query->coveragePath === ($original->coverage_path ?? null);
     }
 
     /** @param array<string, mixed> $input */
@@ -511,13 +649,7 @@ final readonly class UsageStore
      */
     private function lockResource(PostgresConnection $db, string $space, string $table, array $ids): array
     {
-        if ($ids === []) {
-            return [];
-        }
-        /** @var list<stdClass&object{id: string}> $rows */
-        $rows = $this->table($db, $table, $space)->whereIn('id', $ids)->orderBy('id')->lock('for no key update')->get()->all();
-
-        return array_column($rows, null, 'id');
+        return LockOrder::lockByColumn($db, $space, $table, 'id', $ids, 'for no key update');
     }
 
     /**

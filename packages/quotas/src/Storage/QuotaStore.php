@@ -18,12 +18,12 @@ use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Quotas\Funding\FundingCalendar;
 
 /**
- * @phpstan-type Balance stdClass&object{pool_id: string, meter_id: string, mode: string, granted: ?numeric-string, held: numeric-string, used: numeric-string, expired: numeric-string}
- * @phpstan-type Grant stdClass&object{id: string, pool_id: string, granted: numeric-string, held: numeric-string, used: numeric-string, expired: numeric-string, priority: int, starts_at: string, expires_at: ?string, voided_at: ?string, void_source_ref: ?string, schedule_ref: ?string, funding_evidence: string, agreement_revision: string}
- * @phpstan-type Binding stdClass&object{id: string, binding_key: string, revision: int, pool_id: string, meter_id: string, sublimit_key: ?string, sublimit_minor: ?numeric-string, sublimit_calendar_ref: ?string, sublimit_calendar_version: ?string, sublimit_calendar_rules: ?string}
+ * @phpstan-type Balance stdClass&object{pool_id: string, meter_id: string, mode: string, granted: ?numeric-string, held: numeric-string, used: numeric-string, expired: numeric-string, frozen: numeric-string}
+ * @phpstan-type Grant stdClass&object{id: string, pool_id: string, granted: numeric-string, held: numeric-string, used: numeric-string, expired: numeric-string, frozen: numeric-string, priority: int, starts_at: string, expires_at: ?string, voided_at: ?string, void_source_ref: ?string, schedule_ref: ?string, funding_evidence: string, agreement_revision: string, beneficiary_ref: string}
+ * @phpstan-type Binding stdClass&object{id: string, binding_key: string, revision: int, pool_id: string, meter_id: string, coverage_selector: string, scope_ref: string, sublimit_key: ?string, sublimit_minor: ?numeric-string, sublimit_calendar_ref: ?string, sublimit_calendar_version: ?string, sublimit_calendar_rules: ?string}
  * @phpstan-type Consent stdClass&object{id: string, consent_key: string, revision: int, bucket_key: string, overage_basis_ref: string, payer_ref: string, meter_id: string, cap_minor: numeric-string, calendar_ref: string, calendar_version: string, calendar_rules: string, price_ref: ?string, billing_route_version: ?string, unit: string, mode: string, agreement_ref: string, agreement_revision: string, component_ref: string, signer_ref: string, evidence_ref: string, evidence_digest: string, valid: string}
  * @phpstan-type Window stdClass&object{id: string, period_key: string, starts_at: string, ends_at: string, held: numeric-string, used: numeric-string}
- * @phpstan-type Table 'trf_meters'|'trf_pools'|'trf_pool_balances'|'trf_pool_bindings'|'trf_consents'|'trf_grants'|'trf_binding_windows'|'trf_consent_windows'|'trf_movements'|'trf_spaces'|'trf_assignments'
+ * @phpstan-type Table 'trf_meters'|'trf_pools'|'trf_pool_balances'|'trf_pool_bindings'|'trf_pool_binding_pools'|'trf_consents'|'trf_grants'|'trf_grant_freezes'|'trf_binding_windows'|'trf_consent_windows'|'trf_movements'|'trf_spaces'|'trf_assignments'
  */
 final class QuotaStore
 {
@@ -84,9 +84,14 @@ final class QuotaStore
      */
     public function lockPools(PostgresConnection $database, string $space, array $poolIds): array
     {
+        $sorted = LockOrder::sortIds($poolIds);
+        if ($sorted === []) {
+            return [];
+        }
+
         /** @var array<string, Balance> */
         return $this->query($database, 'trf_pool_balances', $space)
-            ->whereIn('pool_id', $poolIds)->orderBy('pool_id')->lock('for no key update')->get()->keyBy('pool_id')->all();
+            ->whereIn('pool_id', $sorted)->orderBy('pool_id')->lock('for no key update')->get()->keyBy('pool_id')->all();
     }
 
     /** @return Balance|null */
@@ -134,12 +139,50 @@ final class QuotaStore
     }
 
     /**
+     * Lock and return active grants across multiple pools in D6 physical order (ORDER BY id ASC),
+     * then return them grouped by pool_id in contract depletion order.
+     *
+     * @param  list<string>  $poolIds
+     * @return array<string, list<Grant>>
+     */
+    public function activeGrantsForPools(
+        PostgresConnection $database,
+        string $space,
+        array $poolIds,
+        DateTimeImmutable $at,
+        bool $lock = false,
+    ): array {
+        $sortedPools = LockOrder::sortIds($poolIds);
+        if ($sortedPools === []) {
+            return [];
+        }
+        $timestamp = CatalogStore::timestamp($at);
+        $query = $this->query($database, 'trf_grants', $space)
+            ->whereIn('pool_id', $sortedPools)
+            ->where('starts_at', '<=', $timestamp)
+            ->where(fn (Builder $q) => $q->whereNull('expires_at')->orWhere('expires_at', '>', $timestamp))
+            ->where(fn (Builder $q) => $q->whereNull('voided_at')->orWhere('voided_at', '>', $timestamp));
+        if ($lock) {
+            (clone $query)->orderBy('id')->lock('for no key update')->get(['id']);
+        }
+
+        /** @var list<Grant> $rows */
+        $rows = $query->orderBy('priority')->orderByRaw('expires_at ASC NULLS LAST')->orderBy('created_at')->orderBy('id')->get()->all();
+        $grouped = [];
+        foreach ($rows as $row) {
+            $grouped[$row->pool_id][] = $row;
+        }
+
+        return $grouped;
+    }
+
+    /**
      * @param  Grant  $grant
      * @return numeric-string
      */
     public static function free(stdClass $grant): string
     {
-        $committed = bcadd(bcadd($grant->held, $grant->used, 0), $grant->expired, 0);
+        $committed = bcadd(bcadd(bcadd($grant->held, $grant->used, 0), $grant->expired, 0), $grant->frozen ?? '0', 0);
 
         return bcsub($grant->granted, $committed, 0);
     }
@@ -155,7 +198,7 @@ final class QuotaStore
 
     /**
      * @param array{space_id: string, effect_key: string, kind: string, source_ref: string, pool_id: string, grant_id?: string,
-     *     transfer_ref?: string, delta_granted?: string, delta_expired?: string, effective_at: string} $row
+     *     transfer_ref?: string, delta_granted?: string, delta_expired?: string, delta_frozen?: string, effective_at: string} $row
      */
     public function movement(PostgresConnection $database, array $row): void
     {
@@ -182,15 +225,20 @@ final class QuotaStore
     public static function calendar(?string $ref, ?string $version, ?string $rules): FundingCalendar
     {
         $reference = Ref::fromKey($ref) ?? throw new LogicException('Missing calendar reference.');
-        /** @var stdClass&object{timezone: string, anchor_day: int, anchor_time: string, dst_policy: string} $rules */
+        /** @var stdClass&object{timezone: string, anchor_day: int, anchor_time: string, dst_policy: string, cadence?: string, anchor_month?: int} $rules */
         $rules = CanonicalJson::decodeStoredObject($rules ?? throw new LogicException('Missing calendar rules.'));
         if ($rules->dst_policy !== FundingCalendar::DST_POLICY) {
             throw new LogicException('Unsupported funding calendar DST policy.');
         }
 
         return new FundingCalendar(
-            $reference, $version ?? throw new LogicException('Missing calendar version.'),
-            $rules->timezone, $rules->anchor_day, $rules->anchor_time,
+            $reference,
+            $version ?? throw new LogicException('Missing calendar version.'),
+            $rules->timezone,
+            $rules->anchor_day,
+            $rules->anchor_time,
+            $rules->cadence ?? 'monthly',
+            $rules->anchor_month ?? 1,
         );
     }
 
