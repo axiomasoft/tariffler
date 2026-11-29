@@ -140,8 +140,7 @@ def options(reviewer):
         "limits": {"corrections": 1, "review_rounds": 2},
         "fallback_routes": [],
         "rules": ["Исполняй только указанный пункт, проверки в тестовой среде. Публикацию, выпуск и реальные переключения выполняет владелец.",
-                  "Исполнитель отвечает за исправления. Отдельный review-only запуск проверяет весь диапазон пункта.",
-                  "Чеклист качества Sol: (1) учитывай DB table prefix во всех raw SQL/FK и триггерах; (2) в триггерах черновика инкрементируй draft_revision при любом изменении, влияющем на публикацию (включая base_version_id и термы); (3) не допускай потери точности больших целых при JSON decode/canonicalize (используй JSON_BIGINT_AS_STRING или явную проверку диапазона до расчёта digest); (4) привязывай digest в proof к фактическому входу команды и записывай source_ref из источника команды; (5) в tearDown тестов не откатывай чужие миграции."],
+                  "Исполнитель отвечает за исправления. Отдельный review-only запуск проверяет весь диапазон пункта."],
     }
 
 
@@ -269,11 +268,7 @@ def do_launch(args, task, table, repo, directory):
             raise ValueError("Complete the primary E7.3 review before requesting Grok")
         if feedback_file and not transferred:
             last_review = history["launches"][-1] if history["launches"] else {}
-            head_matches = last_review.get("head") == head
-            if not head_matches and getattr(args, "allow_extra", False) and last_review.get("head"):
-                git(repo, "merge-base", "--is-ancestor", last_review["head"], head)
-                head_matches = True
-            if last_review.get("role") != "review" or not head_matches:
+            if last_review.get("role") != "review" or last_review["head"] != head:
                 raise ValueError("Feedback must belong to the last review of the current candidate")
             expected = artifacts(Path(last_review["repo"]), last_review) / "review-receipt.json"
             if Path(feedback_file).resolve() != expected.resolve():
@@ -284,11 +279,10 @@ def do_launch(args, task, table, repo, directory):
                 feedback_file = expected
             cmd(["orch.py", "validate", "review-receipt", str(expected)], repo)
             feedback = read(expected)
-            if feedback["run"] != last_review["run"] or feedback["candidate"]["head"] != last_review["head"]:
+            if feedback["run"] != last_review["run"] or feedback["candidate"]["head"] != head:
                 raise ValueError("Feedback does not match the current candidate")
-        if args.feedback and not getattr(args, "allow_extra", False) and sum(
-                r["role"] == "implement" and r.get("brief_digest") == brief_digest
-                for r in history["launches"]) >= 3:
+        if args.feedback and sum(r["role"] == "implement" and r.get("brief_digest") == brief_digest
+                                 for r in history["launches"]) >= 3:
             raise ValueError("Correction already reviewed or in progress; report remaining findings to the owner")
         if history["launches"]:
             last = history["launches"][-1]
@@ -421,7 +415,6 @@ def main():
         if name != "accept":
             p.add_argument("--start", action="store_true", help="start SKM; default only previews routes")
             p.add_argument("--feedback", type=Path)
-            p.add_argument("--allow-extra", action="store_true", help="allow owner-authorized extra correction round")
             p.add_argument("--extra-grok", action="store_true")
         else:
             p.add_argument("--receipt", required=True)
