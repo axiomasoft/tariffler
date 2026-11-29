@@ -6,6 +6,7 @@ namespace Tariffler\Quotas\Delivery;
 
 use DateTimeImmutable;
 use Illuminate\Database\PostgresConnection;
+use Illuminate\Database\Query\Builder;
 use InvalidArgumentException;
 use Tariffler\Core\Catalog\CatalogRejection;
 use Tariffler\Core\Data\CanonicalJson;
@@ -55,20 +56,36 @@ final readonly class RecordSourceInput
         $row = [
             'space_id' => $space, 'id' => $window, 'export_partition' => $exportPartition, 'period_ref' => $periodRef,
             'starts_at' => CatalogStore::timestamp($startsAt), 'ends_at' => CatalogStore::timestamp($endsAt),
-            'basis_refs' => CanonicalJson::encode($basisKeys), 'required_inputs' => CanonicalJson::encode((object) $sources),
+            'basis_refs' => CanonicalJson::encode($basisKeys),
             'seller_ref' => $seller?->key(), 'environment' => $environment, 'billium_source_ref' => $billiumSource?->key(),
+        ];
+        $registration = [
+            'required_inputs' => CanonicalJson::encode((object) $sources),
             'input_watermark_at' => CatalogStore::timestamp($minimumWatermark),
         ];
 
-        $this->store->transaction(function (PostgresConnection $db) use ($space, $window, $row, $sources): void {
-            if ($db->table('trf_stream_windows')->insertOrIgnore($row) === 0) {
-                $query = $this->store->table($db, 'trf_stream_windows', $space);
+        $this->store->transaction(function (PostgresConnection $db) use ($space, $window, $row, $registration, $sources): void {
+            // Serialize registrations even when the export partition has no windows yet.
+            $db->table('trf_spaces')->where('id', $space)->lock('for no key update')->first(['id']);
+            $windows = $this->store->table($db, 'trf_stream_windows', $space);
+            if ((clone $windows)->where('export_partition', $row['export_partition'])
+                ->whereRaw('billium_source_ref IS DISTINCT FROM ?::jsonb', [$row['billium_source_ref']])->exists()) {
+                throw new CatalogRejection('export_partition_source_conflict');
+            }
+
+            if ($db->table('trf_stream_windows')->insertOrIgnore($row + $registration) === 0) {
+                $gate = $this->store->lockWindow($db, $space, $window);
                 // PostgreSQL compares timestamps and JSONB by value.
-                if (! $query->where($row)->exists()) {
+                if ((clone $windows)->where($row + $registration)->exists()) {
+                    return;
+                }
+                $legacy = $windows->where($row)->where('required_inputs', '[]')
+                    ->whereNull('input_watermark_at')->whereNull('sealed_out_through')->where('status', 'open');
+                if ($gate === null || $this->store->table($db, 'trf_window_work', $space)->where('stream_window_id', $window)->exists()
+                    || $this->store->table($db, 'trf_decision_snapshots', $space)->whereJsonContains('body->windows', [['id' => $window]])->exists()
+                    || $legacy->update($registration) !== 1) {
                     throw new CatalogRejection('window_registration_conflict');
                 }
-
-                return;
             }
             foreach ($sources as $partition => $source) {
                 if ($db->table('trf_window_sources')->insertOrIgnore([
@@ -102,6 +119,7 @@ final readonly class RecordSourceInput
     /**
      * Store the supplier's complete range for one generation. An empty range has null bounds and the digest of [].
      * Later generations attest the full observed range, including previously sealed positions.
+     * The next generation's range may grow until its manifest is issued.
      */
     public function attest(
         string $space, string $window, string $partition, Ref $source, int $generation, ?string $firstSeq, ?string $lastSeq,
@@ -135,13 +153,20 @@ final readonly class RecordSourceInput
             if ((clone $query)->where($row)->exists()) {
                 return false;
             }
+            $nextGeneration = $gate->sealed_out_through === null ? 1 : $gate->generation + 1;
             if ($query->exists()) {
-                throw new CatalogRejection('source_attestation_conflict');
-            }
-            if ($generation !== ($gate->sealed_out_through === null ? 1 : $gate->generation + 1)) {
+                if ($generation !== $nextGeneration || $row['last_seq'] === null || $query->where('watermark', '<=', $row['watermark'])
+                    ->where(fn (Builder $range) => $range->whereNull('last_seq')->orWhere(fn (Builder $extension) => $extension
+                        ->where('first_seq', $row['first_seq'])->where('last_seq', '<', $row['last_seq'])))
+                    ->update($row) !== 1) {
+                    throw new CatalogRejection('source_attestation_conflict');
+                }
+            } elseif ($generation !== $nextGeneration) {
                 throw new CatalogRejection('source_attestation_generation');
+            } else {
+                $db->table('trf_source_attestations')->insert(['space_id' => $space] + $key + $row);
             }
-            $db->table('trf_source_attestations')->insert(['space_id' => $space] + $key + $row);
+            $this->store->table($db, 'trf_stream_windows', $space)->where('id', $window)->where('status', 'sealed')->update(['status' => 'open']);
 
             return true;
         });

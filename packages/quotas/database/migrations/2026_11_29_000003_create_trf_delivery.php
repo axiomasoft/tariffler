@@ -134,10 +134,32 @@ return new class extends Migration
             )
             SQL);
 
-        foreach (['window_sources', 'source_inputs', 'source_attestations', 'outbox', 'window_manifests'] as $table) {
+        foreach (['window_sources', 'source_inputs', 'outbox', 'window_manifests'] as $table) {
             $this->sql("CREATE TRIGGER {trf_{$table}_immutable} BEFORE UPDATE OR DELETE OR TRUNCATE ON {trf_{$table}}
                 FOR EACH STATEMENT EXECUTE FUNCTION {trf_usage_append_only}()");
         }
+
+        $this->sql(<<<'SQL'
+            CREATE FUNCTION {trf_guard_source_attestation_update}() RETURNS trigger LANGUAGE plpgsql AS $$
+            DECLARE published_generation integer;
+            BEGIN
+                SELECT CASE WHEN sealed_out_through IS NOT NULL THEN generation ELSE 0 END INTO STRICT published_generation
+                    FROM {trf_stream_windows} WHERE space_id = OLD.space_id AND id = OLD.window_id FOR NO KEY UPDATE;
+                IF OLD.generation <> published_generation + 1
+                    OR ROW(OLD.space_id, OLD.window_id, OLD.input_partition, OLD.generation, OLD.source_ref)
+                        IS DISTINCT FROM ROW(NEW.space_id, NEW.window_id, NEW.input_partition, NEW.generation, NEW.source_ref)
+                    OR NEW.last_seq IS NULL OR NEW.watermark < OLD.watermark
+                    OR (OLD.last_seq IS NOT NULL AND (NEW.first_seq IS DISTINCT FROM OLD.first_seq OR NEW.last_seq <= OLD.last_seq)) THEN
+                    RAISE EXCEPTION 'Only a pending source attestation can extend its range' USING ERRCODE = '55000';
+                END IF;
+                RETURN NEW;
+            END;
+            $$
+            SQL,
+            'CREATE TRIGGER {trf_source_attestations_extend} BEFORE UPDATE ON {trf_source_attestations}
+                FOR EACH ROW EXECUTE FUNCTION {trf_guard_source_attestation_update}()',
+            'CREATE TRIGGER {trf_source_attestations_immutable} BEFORE DELETE OR TRUNCATE ON {trf_source_attestations}
+                FOR EACH STATEMENT EXECUTE FUNCTION {trf_usage_append_only}()');
     }
 
     public function down(): void
@@ -150,6 +172,7 @@ return new class extends Migration
             DROP TABLE {trf_window_manifests}, {trf_outbox}, {trf_outbox_sequences}, {trf_source_attestations}, {trf_source_inputs},
                 {trf_window_sources}
             SQL,
+            'DROP FUNCTION {trf_guard_source_attestation_update}()',
             'ALTER TABLE {trf_stream_windows} DROP COLUMN sealed_out_through, DROP COLUMN input_watermark_at');
     }
 

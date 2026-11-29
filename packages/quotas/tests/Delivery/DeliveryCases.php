@@ -10,6 +10,7 @@ use RuntimeException;
 use Tariffler\Core\Catalog\CatalogRejection;
 use Tariffler\Core\Database\CentralConnection;
 use Tariffler\Core\Enums\CommandResultCode;
+use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Core\Storage\CommandJournal;
 use Tariffler\Quotas\Console\SweepReservations;
 use Tariffler\Quotas\Contracts\BillableFeed;
@@ -264,6 +265,116 @@ trait DeliveryCases
         $manifest = $seal->seal(Fixture::SPACE, self::OLD_WINDOW)->manifest;
         self::assertNotNull($manifest);
         self::assertStringContainsString('"first_seq":"9007199254740993"', $manifest->payload);
+    }
+
+    public function test_delivery_extends_pending_attestation_after_an_interval_correction_while_waiting_for_ack(): void
+    {
+        $this->seedFunding('300', '200', deliveryWindow: self::OLD_WINDOW);
+        $source = Fixture::ref('source', 'worker');
+        $hold = $this->revisionReserve('A', 'paid-work', '500', ['200', '300']);
+        $at = CommandJournal::now($this->db);
+        $one = $this->sourcePosition('1', 'paid');
+        $fact = $this->revisionFact($at, 'paid-fact', '500', 'paid-work', $hold, positions: [$one]);
+        $original = $this->revisionSettle('A', $hold, $fact, 'settle-paid');
+        $this->assertSplit(['200', '300', '0'], $original);
+
+        $inputs = $this->app->make(RecordSourceInput::class);
+        $watermark = $this->start->modify('+3 days');
+        $pairs = [[$one->sequence, $one->digest]];
+        self::assertTrue($inputs->attest(Fixture::SPACE, self::OLD_WINDOW, $one->partition, $source, 1, '1', '1', '1',
+            DeliveryDigest::pairs($pairs), $watermark));
+        $acks = new FixtureAcknowledgements;
+        $this->app->instance(DeliveryEvidence::class, $acks);
+        $seal = $this->app->make(SealWindow::class);
+        self::assertSame('delivery_ack_missing', $seal->seal(Fixture::SPACE, self::OLD_WINDOW)->reason);
+
+        $two = $this->sourcePosition('2', 'corrected-interval');
+        $correctedAt = $at->modify('+2 seconds');
+        $corrected = $this->revisionFact($correctedAt, 'paid-fact', '500', 'paid-work', $hold, 2, $original->digest, positions: [$two]);
+        $this->assertSplit(['200', '300', '0'], $this->revisionCorrect('A', $corrected, 'correct-interval'));
+        $feed = $this->app->make(BillableFeed::class);
+        [$window] = $feed->listWindows(Fixture::SPACE);
+        [$line] = $feed->readAfter($window, limit: 1);
+        $replacement = $feed->readAfter($window, $line->outSeq);
+        self::assertCount(1, $replacement);
+        [$replacement] = $replacement;
+        self::assertSame([$line->factId, '2', '2', '300'], [$replacement->factId, $replacement->outSeq, $replacement->exportRevision, $replacement->quantity]);
+        $body = json_decode($replacement->payload, true, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
+        self::assertSame(CatalogStore::timestamp($correctedAt), $body['from']);
+        self::assertSame(CatalogStore::timestamp($corrected->until), $body['until']);
+
+        $acks->positions = [[$line->outSeq, $line->digest], [$replacement->outSeq, $replacement->digest]];
+        self::assertSame('source_input_gap', $seal->seal(Fixture::SPACE, $window->id)->reason);
+        $pairs[] = [$two->sequence, $two->digest];
+        $extension = [Fixture::SPACE, $window->id, $one->partition, $source, 1, '1', '2', '2', DeliveryDigest::pairs($pairs), $watermark];
+        self::assertTrue($inputs->attest(...$extension));
+        self::assertFalse($inputs->attest(...$extension));
+        $manifest = $seal->seal(Fixture::SPACE, $window->id)->manifest;
+        self::assertNotNull($manifest);
+        self::assertSame([1, '2'], [$manifest->generation, $manifest->outThrough]);
+        self::assertStringContainsString('"input_count":"2"', $manifest->payload);
+        self::assertFalse($inputs->attest(...$extension));
+        $this->assertUsageSqlState('55000', fn () => $this->db->table('trf_source_attestations')->where('window_id', $window->id)
+            ->update(['last_seq' => '3', 'count' => '3']));
+    }
+
+    public function test_delivery_next_attestation_reopens_a_legacy_empty_window_before_its_input_arrives(): void
+    {
+        $this->seedFunding('300', '200');
+        $end = $this->start->modify('+1 day');
+        $this->db->table('trf_stream_windows')->insert([
+            'space_id' => Fixture::SPACE, 'id' => self::EMPTY_WINDOW, 'export_partition' => 'legacy', 'period_ref' => 'empty-period',
+            'starts_at' => CatalogStore::timestamp($this->start), 'ends_at' => CatalogStore::timestamp($end), 'basis_refs' => '[]',
+        ]);
+        $source = Fixture::ref('source', 'worker');
+        $seal = $this->app->make(SealWindow::class);
+        self::assertSame('required_inputs_unregistered', $seal->seal(Fixture::SPACE, self::EMPTY_WINDOW)->reason);
+        $inputs = $this->app->make(RecordSourceInput::class);
+        $registration = [Fixture::SPACE, self::EMPTY_WINDOW, 'legacy', 'empty-period', $this->start, $end, [], ['legacy/input' => $source]];
+        $inputs->registerWindow(...$registration);
+        $inputs->registerWindow(...$registration);
+        self::assertTrue($inputs->attest(Fixture::SPACE, self::EMPTY_WINDOW, 'legacy/input', $source, 1, null, null, '0',
+            DeliveryDigest::pairs([]), $end));
+        $first = $seal->seal(Fixture::SPACE, self::EMPTY_WINDOW)->manifest;
+        self::assertNotNull($first);
+        self::assertTrue($first->zeroBillable);
+
+        $position = new SourcePosition(self::EMPTY_WINDOW, 'legacy/input', '1', hash('sha256', 'late-no-usage'));
+        self::assertTrue($inputs->attest(Fixture::SPACE, self::EMPTY_WINDOW, $position->partition, $source, 2, '1', '1', '1',
+            DeliveryDigest::pairs([[$position->sequence, $position->digest]]), $end));
+        $feed = $this->app->make(BillableFeed::class);
+        $windows = array_column($feed->listWindows(Fixture::SPACE), null, 'id');
+        self::assertSame(['open', 1], [$windows[self::EMPTY_WINDOW]->status, $windows[self::EMPTY_WINDOW]->generation]);
+        $refused = $seal->seal(Fixture::SPACE, self::EMPTY_WINDOW);
+        self::assertNull($refused->manifest);
+        self::assertSame('source_input_gap', $refused->reason);
+        self::assertTrue($inputs->recordNoUsage(Fixture::SPACE, $source, $position, 'provider-no-effect'));
+        $second = $seal->seal(Fixture::SPACE, self::EMPTY_WINDOW)->manifest;
+        self::assertNotNull($second);
+        self::assertSame([2, $first->digest, true], [$second->generation, $second->priorDigest, $second->zeroBillable]);
+    }
+
+    public function test_delivery_export_partition_keeps_its_billium_source_across_periods(): void
+    {
+        $this->seedFunding('300', '200', deliveryWindow: self::OLD_WINDOW);
+        $inputs = $this->app->make(RecordSourceInput::class);
+        $args = [Fixture::SPACE, self::EMPTY_WINDOW, 'M1', 'next-period', $this->start->modify('+3 days'), $this->start->modify('+4 days'),
+            [], ['worker/next-period' => Fixture::ref('source', 'worker')]];
+        $inputs->registerWindow(...$args, billiumSource: Fixture::ref('source', 'billium'));
+
+        $args[1] = '00000000-0000-4000-8000-0000000000a3';
+        $args[3] = 'conflicting-period';
+        $args[7] = ['worker/conflicting-period' => Fixture::ref('source', 'worker')];
+        try {
+            $inputs->registerWindow(...$args, billiumSource: Fixture::ref('source', 'other-billium'));
+            self::fail('The same export partition needs the same Billium source across periods.');
+        } catch (CatalogRejection $rejection) {
+            self::assertSame('export_partition_source_conflict', $rejection->getMessage());
+        }
+        $feed = $this->app->make(BillableFeed::class);
+        $windows = $feed->listWindows(Fixture::SPACE);
+        self::assertSame([self::OLD_WINDOW, self::EMPTY_WINDOW], array_column($windows, 'id'));
+        self::assertEquals([Fixture::ref('source', 'billium'), Fixture::ref('source', 'billium')], array_column($windows, 'billiumSource'));
     }
 
     private function sourcePosition(string $sequence, string $payload): SourcePosition

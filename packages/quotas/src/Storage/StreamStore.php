@@ -231,12 +231,12 @@ final readonly class StreamStore
             return;
         }
         if ($previous !== null) {
-            /** @var stdClass&object{usage_fact_id: string} $prior */
+            /** @var stdClass&object{usage_fact_id: string, from: string, until: string} $prior */
             $prior = CanonicalJson::decodeStoredObject($previous->payload);
             if ($prior->usage_fact_id !== $fact->factId || $previous->window_id !== $windowId) {
                 throw new CatalogRejection('billable_line_conflict');
             }
-            if ($previous->quantity === $quantity) {
+            if ($previous->quantity === $quantity && $prior->from === $interval['from'] && $prior->until === $interval['until']) {
                 return;
             }
         }
