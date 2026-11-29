@@ -75,7 +75,7 @@ trait UsageRevisionCases
         self::assertSame('M1', $result->originalBasis?->externalId);
         self::assertSame('token-v1', $result->commercialMapping['priceRef']['external_id']);
         self::assertSame('M1', $result->commercialMapping['billingAccountRef']['external_id']);
-        self::assertTrue($this->db->table('trf_stream_windows')->where('period_ref', 'period')->value('dirty'));
+        self::assertSame('open', $this->db->table('trf_stream_windows')->where('period_ref', 'period')->value('status'));
         $replayed = $this->revisionCorrect('B', $fact, 'correct-B-new-key');
         self::assertTrue($replayed->replayed);
         self::assertSame($result->revisionId, $replayed->revisionId);
@@ -337,11 +337,11 @@ trait UsageRevisionCases
 
     private function revisionFact(
         DateTimeImmutable $at, string $id, string $quantity, ?string $work = null, ?ReservationReceipt $hold = null,
-        int $revision = 1, ?string $predecessor = null, bool $final = true,
+        int $revision = 1, ?string $predecessor = null, bool $final = true, array $positions = [],
     ): UsageFact {
         return new UsageFact(Fixture::ref('source', 'worker'), $id, $hold?->attempt, $this->meter, 'token', $quantity, $at,
             $at->modify('+1 millisecond'), Fixture::ref('evidence', 'provider-final'), ['tokens' => $quantity],
-            $work, $revision, $predecessor, $hold?->snapshotId, $final);
+            $work, $revision, $predecessor, $hold?->snapshotId, $final, $positions);
     }
 
     private function revisionSettle(string $school, ReservationReceipt $hold, UsageFact $fact, string $key): AllocationResult

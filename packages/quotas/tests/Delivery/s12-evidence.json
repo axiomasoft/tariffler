@@ -1,0 +1,191 @@
+{
+    "scenario": "S12",
+    "refusals": {
+        "unknown_work": "open_window_work",
+        "missing_input": "source_input_gap",
+        "missing_ack": "delivery_ack_missing",
+        "missing_replacement_ack": "delivery_ack_missing"
+    },
+    "empty_manifest": {
+        "digest": "a1a05d3255b6bd4f08dd7c0035c2f6e24b0eadc0cdf690889317d7f80282b4cd",
+        "payload": {
+            "billium_source_ref": null,
+            "bills_count": "0",
+            "effective_revisions_digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "environment": null,
+            "export_partition": "empty",
+            "generation": 1,
+            "input_count": "0",
+            "inputs": [
+                {
+                    "count": "0",
+                    "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                    "first_seq": null,
+                    "input_partition": "secondary/empty",
+                    "last_seq": null,
+                    "repair_ref": null,
+                    "source_ref": {
+                        "external_id": "secondary",
+                        "namespace": "fixture",
+                        "type": "source"
+                    },
+                    "watermark": "2026-12-02T11:39:39.687465Z"
+                },
+                {
+                    "count": "0",
+                    "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                    "first_seq": null,
+                    "input_partition": "worker/empty",
+                    "last_seq": null,
+                    "repair_ref": null,
+                    "source_ref": {
+                        "external_id": "worker",
+                        "namespace": "fixture",
+                        "type": "source"
+                    },
+                    "watermark": "2026-12-02T11:39:39.687465Z"
+                }
+            ],
+            "out_through": "0",
+            "outbox_digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "period_ref": "empty-period",
+            "prior_digest": null,
+            "schema": "tariffler.window-manifest.v1",
+            "seller_ref": null,
+            "space_id": "e3200000-0000-4000-8000-000000000001",
+            "watermark": "2026-12-02T11:39:39.687465Z",
+            "window_end": "2026-12-02T11:39:39.687465Z",
+            "window_id": "00000000-0000-4000-8000-0000000000a2",
+            "window_start": "2026-12-01T11:39:39.687465Z",
+            "zero_billable": true
+        }
+    },
+    "old_window_generations": [
+        {
+            "digest": "8be90a810f1e9cd41ec7df7a335a7b45478ab22d6d6abe032a31ef25bcba9311",
+            "payload": {
+                "billium_source_ref": {
+                    "external_id": "billium",
+                    "namespace": "fixture",
+                    "type": "source"
+                },
+                "bills_count": "1",
+                "effective_revisions_digest": "5d16024314f76eec627924d35d68529bd5e14990415b5616ae26be60fef98c7a",
+                "environment": "test",
+                "export_partition": "M1",
+                "generation": 1,
+                "input_count": "3",
+                "inputs": [
+                    {
+                        "count": "3",
+                        "digest": "3231f4a5740a95454cf87441eb385ccb829f52075fc1868e747179faa15900cc",
+                        "first_seq": "1",
+                        "input_partition": "worker/period",
+                        "last_seq": "3",
+                        "repair_ref": {
+                            "external_id": "replay-position-2",
+                            "namespace": "fixture",
+                            "type": "repair"
+                        },
+                        "source_ref": {
+                            "external_id": "worker",
+                            "namespace": "fixture",
+                            "type": "source"
+                        },
+                        "watermark": "2026-12-01T11:39:39.687465Z"
+                    }
+                ],
+                "out_through": "1",
+                "outbox_digest": "b613b86aede0fed1c9c44a00b9c57fa23a61b22dbc02f20cdeae2c4d2c60e101",
+                "period_ref": "period",
+                "prior_digest": null,
+                "schema": "tariffler.window-manifest.v1",
+                "seller_ref": {
+                    "external_id": "seller",
+                    "namespace": "fixture",
+                    "type": "seller"
+                },
+                "space_id": "e3200000-0000-4000-8000-000000000001",
+                "watermark": "2026-12-01T11:39:39.687465Z",
+                "window_end": "2026-12-01T11:39:39.687465Z",
+                "window_id": "00000000-0000-4000-8000-000000000001",
+                "window_start": "2026-11-28T11:39:39.687465Z",
+                "zero_billable": false
+            }
+        },
+        {
+            "digest": "981f45e76d7c167ef1d78b36eb2f558c47854b43d7c5dd79b4b7ff5eb1bfacd3",
+            "payload": {
+                "billium_source_ref": {
+                    "external_id": "billium",
+                    "namespace": "fixture",
+                    "type": "source"
+                },
+                "bills_count": "1",
+                "effective_revisions_digest": "238a0a66fa09c02e3a1933676b5a7706c927e848d7cf76aa033caa2301c38749",
+                "environment": "test",
+                "export_partition": "M1",
+                "generation": 2,
+                "input_count": "4",
+                "inputs": [
+                    {
+                        "count": "4",
+                        "digest": "83d678bdec83ab82128db7cb8b7edfadd5b36b0026f580a8479b7b7a0b890fd4",
+                        "first_seq": "1",
+                        "input_partition": "worker/period",
+                        "last_seq": "4",
+                        "repair_ref": null,
+                        "source_ref": {
+                            "external_id": "worker",
+                            "namespace": "fixture",
+                            "type": "source"
+                        },
+                        "watermark": "2026-12-01T11:39:39.687465Z"
+                    }
+                ],
+                "out_through": "2",
+                "outbox_digest": "ab0c015b224cb333dfd024930a0c3bc30c276b4ecc85b68968c8638c63aab7ce",
+                "period_ref": "period",
+                "prior_digest": "8be90a810f1e9cd41ec7df7a335a7b45478ab22d6d6abe032a31ef25bcba9311",
+                "schema": "tariffler.window-manifest.v1",
+                "seller_ref": {
+                    "external_id": "seller",
+                    "namespace": "fixture",
+                    "type": "seller"
+                },
+                "space_id": "e3200000-0000-4000-8000-000000000001",
+                "watermark": "2026-12-01T11:39:39.687465Z",
+                "window_end": "2026-12-01T11:39:39.687465Z",
+                "window_id": "00000000-0000-4000-8000-000000000001",
+                "window_start": "2026-11-28T11:39:39.687465Z",
+                "zero_billable": false
+            }
+        }
+    ],
+    "cursor_restored": {
+        "window": "00000000-0000-4000-8000-000000000001",
+        "position": "1"
+    },
+    "next_position": "2",
+    "receipt_recovery": {
+        "revision_id": "6ffb345b-20e1-4604-832a-5b0a390efcb3",
+        "replayed": true,
+        "different_payload": "idempotency_conflict"
+    },
+    "outbox_revisions": [
+        {
+            "fact_id": "6c6b8828dcdae30d758e123211241cae295484a18aceac34ef71dc25b2b41aa8",
+            "position": "1",
+            "revision": "1",
+            "quantity": "300",
+            "digest": "ec2701319f3200bceffa43a5f74614a673a157aabefcb4ae2b68004bfd43c7eb"
+        },
+        {
+            "fact_id": "6c6b8828dcdae30d758e123211241cae295484a18aceac34ef71dc25b2b41aa8",
+            "position": "2",
+            "revision": "2",
+            "quantity": "0",
+            "digest": "09c0a2c7055914fd6a7db268bb1038214ebfb635b1cd04260d3b4f597212fd45"
+        }
+    ]
+}

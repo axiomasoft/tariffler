@@ -31,6 +31,7 @@ use Tariffler\Core\Storage\CommandJournal;
 use Tariffler\Core\TarifflerServiceProvider;
 use Tariffler\Quotas\Console\SweepReservations;
 use Tariffler\Quotas\Data\ReservationReceipt;
+use Tariffler\Quotas\Delivery\RecordSourceInput;
 use Tariffler\Quotas\Enums\PoolMode;
 use Tariffler\Quotas\Enums\ReservationState;
 use Tariffler\Quotas\Funding\ConfigureFunding;
@@ -38,6 +39,7 @@ use Tariffler\Quotas\Funding\FundingCalendar;
 use Tariffler\Quotas\Funding\GrantLedger;
 use Tariffler\Quotas\QuotasServiceProvider;
 use Tariffler\Quotas\Tests\Concurrency\ReservationHarness as Fixture;
+use Tariffler\Quotas\Tests\Delivery\DeliveryCases;
 use Tariffler\Quotas\Tests\Revisions\UsageRevisionCases;
 use Tariffler\Quotas\Usage\DispatchReservation;
 use Tariffler\Quotas\Usage\ReadUsage;
@@ -45,10 +47,11 @@ use Tariffler\Quotas\Usage\ReserveUsage;
 
 require_once __DIR__.'/ReservationHarness.php';
 require_once __DIR__.'/../Revisions/UsageRevisionCases.php';
+require_once __DIR__.'/../Delivery/DeliveryCases.php';
 
 abstract class ReservationConcurrencyCases extends TestCase
 {
-    use UsageRevisionCases;
+    use DeliveryCases, UsageRevisionCases;
 
     private PostgresConnection $db;
 
@@ -315,7 +318,7 @@ abstract class ReservationConcurrencyCases extends TestCase
         $this->assertOrder($result['locks'], ['trf_stream_windows', 'trf_reservations']);
     }
 
-    private function seedFunding(string $cap, string $initial, bool $separatePools = false): void
+    private function seedFunding(string $cap, string $initial, bool $separatePools = false, ?string $deliveryWindow = null): void
     {
         $this->db->table('trf_spaces')->insert([
             'id' => Fixture::SPACE, 'seller_namespace' => 'fixture', 'seller_type' => 'seller',
@@ -375,6 +378,15 @@ abstract class ReservationConcurrencyCases extends TestCase
             Fixture::ref('price', 'token-v1'), 'v1'];
         $result = $funding->setConsent($this->proof(ConfigureFunding::SET_CONSENT, 'M1', 'consent', ConfigureFunding::consentInput(...$consent)), 0, ...$consent);
         self::assertSame(CommandResultCode::Succeeded, $result->resultCode);
+        if ($deliveryWindow !== null) {
+            $this->app->make(RecordSourceInput::class)->registerWindow(
+                Fixture::SPACE, $deliveryWindow, 'M1', 'period', $this->start, $this->start->modify('+3 days'),
+                [$basis], ['worker/period' => Fixture::ref('source', 'worker')],
+                Fixture::ref('seller', 'seller'), 'test', Fixture::ref('source', 'billium'),
+            );
+
+            return;
+        }
         $this->db->table('trf_stream_windows')->insert([
             'space_id' => Fixture::SPACE, 'id' => (string) Str::uuid(), 'export_partition' => 'M1', 'period_ref' => 'period',
             'starts_at' => CatalogStore::timestamp($this->start), 'ends_at' => CatalogStore::timestamp($this->start->modify('+3 days')),

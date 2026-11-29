@@ -25,6 +25,7 @@ use Tariffler\Quotas\Data\UsageFact;
 use Tariffler\Quotas\Enums\ReservationState;
 use Tariffler\Quotas\Funding\ConfigureFunding;
 use Tariffler\Quotas\Storage\QuotaStore;
+use Tariffler\Quotas\Storage\StreamStore;
 use Tariffler\Quotas\Storage\UsageRevisions;
 use Tariffler\Quotas\Storage\UsageStore;
 
@@ -35,6 +36,8 @@ final readonly class SettleUsage
 
     public const string RECORD = 'record_usage';
 
+    private StreamStore $streams;
+
     public function __construct(
         private UsageStore $store,
         private UsageRevisions $revisions,
@@ -43,7 +46,10 @@ final readonly class SettleUsage
         private QuotaStore $quotas,
         private ConfigureFunding $funding,
         private ?BillingRouteSupport $billing = null,
-    ) {}
+        ?StreamStore $streams = null,
+    ) {
+        $this->streams = $streams ?? new StreamStore($store);
+    }
 
     /** @return array<string, mixed> */
     public static function settleInput(AccessQuery $query, string $reservation, UsageFact $fact): array
@@ -102,7 +108,7 @@ final readonly class SettleUsage
         $parts = $this->store->parts($db, $space, $reservation);
         $result = $this->revisions->write($db, $space, $fact, $snapshot, $digest, $parts, $reservation);
         $this->store->cas($db, $row, ReservationState::Settled);
-        $this->store->markWindowsDirty($db, $space, $windows, onlySealed: true);
+        $this->streams->recordRevision($db, $space, $windows, $fact, $snapshot, $result);
 
         return $result;
     }
@@ -194,6 +200,7 @@ final readonly class SettleUsage
             'included_max' => '0', 'billable_max' => $basis->billableMax,
             'approval' => (object) (array) $basis,
             'consent' => UsageStore::consentSnapshot($consent), 'consent_window_limit' => $cap['limit'],
+            'commercial_window_id' => $window->id,
             'commercial_mapping' => UsageStore::commercialMapping($consent, $window, $capability->commercialMapping, $query->beneficiary),
             'windows' => $windows, 'record_part' => (object) [
                 'id' => null, 'pool_id' => null, 'grant_id' => null, 'binding_window_id' => null, 'consent_window_id' => $cap['id'],
@@ -204,7 +211,7 @@ final readonly class SettleUsage
         $part = $snapshot->record_part ?? throw new \LogicException('Record snapshot has no original consent part.');
         $result = $this->revisions->write($db, $space, $fact, $snapshot,
             UsageRevisions::digest($fact, $snapshot, approval: (array) $basis), [$part]);
-        $this->store->markWindowsDirty($db, $space, $windows, onlySealed: true);
+        $this->streams->recordRevision($db, $space, $windows, $fact, $snapshot, $result);
 
         return $result;
     }

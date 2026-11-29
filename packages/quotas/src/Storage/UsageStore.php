@@ -43,11 +43,15 @@ use Tariffler\Quotas\Enums\ReservationState;
  * @phpstan-type Reservation stdClass&object{id: string, space_id: string, source_ref: string, operation_key: string, work_ref: string, snapshot_id: string, state: string, lease_until: string, fence: int, state_version: int, dispatch_attempt: ?string}
  * @phpstan-type Part array{meter_id: string, pool_id: ?string, grant_id: ?string, binding_window_id: ?string, consent_window_id: ?string, included_max: numeric-string, billable_max: numeric-string}
  * @phpstan-type StoredPart stdClass&object{id: ?string, pool_id: ?string, grant_id: ?string, binding_window_id: ?string, consent_window_id: ?string, included_max: numeric-string, billable_max: numeric-string}
- * @phpstan-type Window stdClass&object{id: string, export_partition: string, period_ref: string, starts_at: string, ends_at: string, status: string, basis_refs: string}
+ * @phpstan-type Window stdClass&object{space_id: string, id: string, export_partition: string, period_ref: string,
+ *     starts_at: string, ends_at: string, status: string, basis_refs: string, required_inputs: string,
+ *     seller_ref: ?string, environment: ?string, billium_source_ref: ?string, generation: int, dirty: bool,
+ *     sealed_out_through: ?numeric-string, input_watermark_at: ?string, out_through?: ?numeric-string}
  * @phpstan-type Snapshot stdClass&object{id: string, space_id: string, query: object{beneficiary: stdClass, context: ?string, feature: string, seller: ?stdClass, environment: ?string},
  *     coverage: stdClass&object{included_basis?: ?stdClass}, admitted_until: string, meter: object{id: string, unit: string}, binding_id: string,
  *     included_max: numeric-string, billable_max: numeric-string, consent?: object{id: string, billing_route_version: string, cap_minor: numeric-string,
- *     overage_basis_ref: stdClass, payer_ref: stdClass}, consent_window_limit?: numeric-string, commercial_mapping?: stdClass, period_ref: string, original_basis_ref: string,
+ *     overage_basis_ref: stdClass, payer_ref: stdClass}, consent_window_limit?: numeric-string, commercial_mapping?: stdClass, commercial_window_id?: string,
+ *     period_ref: string, original_basis_ref: string,
  *     windows: list<object{id: string, starts_at: string, ends_at: string}>, record_part?: StoredPart, allocator_version: string}
  * @phpstan-type LockedParts array{pools: array<string, Balance>, bindings: array<string, object{limit_minor: numeric-string, held: numeric-string, used: numeric-string}>,
  *     grants: array<string, Grant>, consents: array<string, object{cap_minor: numeric-string, held: numeric-string, used: numeric-string}>}
@@ -319,10 +323,10 @@ final readonly class UsageStore
     }
 
     /** @param list<Window> $windows */
-    public function markWindowsDirty(PostgresConnection $db, string $space, array $windows, bool $onlySealed = false): void
+    public function reopenWindows(PostgresConnection $db, string $space, array $windows): void
     {
-        $ids = array_column($onlySealed ? array_filter($windows, static fn (stdClass $window): bool => $window->status === 'sealed') : $windows, 'id');
-        $this->table($db, 'trf_stream_windows', $space)->whereIn('id', $ids)->where('dirty', false)->update(['dirty' => true]);
+        $this->table($db, 'trf_stream_windows', $space)->whereIn('id', array_column($windows, 'id'))
+            ->where('status', 'sealed')->update(['status' => 'open']);
     }
 
     /** @return Reservation|null */

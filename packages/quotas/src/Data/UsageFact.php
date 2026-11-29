@@ -24,7 +24,13 @@ final readonly class UsageFact
 
     public ?string $snapshotId;
 
-    /** @param array<string, mixed> $breakdown */
+    /** @var list<SourcePosition> */
+    public array $positions;
+
+    /**
+     * @param  array<string, mixed>  $breakdown
+     * @param  list<SourcePosition>  $positions  The supplier position in each registered input window.
+     */
     public function __construct(
         public Ref $source,
         string $factId,
@@ -41,6 +47,7 @@ final readonly class UsageFact
         public ?string $predecessorDigest = null,
         ?string $snapshotId = null,
         public bool $final = true,
+        array $positions = [],
     ) {
         if ($factId === '' || $attempt === '' || $workRef === '' || $meter === '' || $unit === '' || $from >= $until) {
             throw new InvalidArgumentException('Usage facts require an identity, meter, unit and nonempty interval.');
@@ -56,6 +63,15 @@ final readonly class UsageFact
         $this->meter = Ref::normalizeId($meter);
         $this->workRef = Ref::normalizeId($workRef);
         $this->snapshotId = $snapshotId === null ? null : UsageStore::uuid($snapshotId);
+        $byWindow = [];
+        foreach ($positions as $position) {
+            if (isset($byWindow[$position->windowId])) {
+                throw new InvalidArgumentException('A fact may carry one source position per window.');
+            }
+            $byWindow[$position->windowId] = $position;
+        }
+        ksort($byWindow, SORT_STRING);
+        $this->positions = array_values($byWindow);
     }
 
     /** @return array<string, mixed> */
@@ -67,6 +83,8 @@ final readonly class UsageFact
             'from' => CatalogStore::timestamp($this->from), 'until' => CatalogStore::timestamp($this->until),
             'evidence' => $this->evidence, 'breakdown' => (object) $this->breakdown, 'final' => $this->final,
             'revision' => (string) $this->revision, 'predecessor_digest' => $this->predecessorDigest, 'snapshot_id' => $this->snapshotId,
-        ];
+        ] + ($this->positions === [] ? [] : [
+            'source_positions' => array_map(static fn (SourcePosition $position): array => $position->input(), $this->positions),
+        ]);
     }
 }

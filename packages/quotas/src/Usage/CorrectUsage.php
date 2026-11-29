@@ -15,6 +15,7 @@ use Tariffler\Core\Data\CommandReceipt;
 use Tariffler\Core\Data\Ref;
 use Tariffler\Quotas\Data\AllocationResult;
 use Tariffler\Quotas\Data\UsageFact;
+use Tariffler\Quotas\Storage\StreamStore;
 use Tariffler\Quotas\Storage\UsageRevisions;
 use Tariffler\Quotas\Storage\UsageStore;
 
@@ -22,7 +23,16 @@ final readonly class CorrectUsage
 {
     public const string ACTION = 'correct_usage';
 
-    public function __construct(private UsageStore $store, private UsageRevisions $revisions, private AuthorityVerifier $verifier) {}
+    private StreamStore $streams;
+
+    public function __construct(
+        private UsageStore $store,
+        private UsageRevisions $revisions,
+        private AuthorityVerifier $verifier,
+        ?StreamStore $streams = null,
+    ) {
+        $this->streams = $streams ?? new StreamStore($store);
+    }
 
     /** @return array<string, mixed> */
     public static function input(AccessQuery $query, UsageFact $replacement, Ref $reason): array
@@ -85,7 +95,7 @@ final readonly class CorrectUsage
             ? (isset($snapshot->record_part) ? [$snapshot->record_part] : [])
             : $this->store->parts($db, $space, $head->reservation_id);
         $result = $this->revisions->write($db, $space, $fact, $snapshot, $digest, $parts, $head->reservation_id, $head, $reason);
-        $this->store->markWindowsDirty($db, $space, $windows);
+        $this->streams->recordRevision($db, $space, $windows, $fact, $snapshot, $result, $head->id);
 
         return $result;
     }

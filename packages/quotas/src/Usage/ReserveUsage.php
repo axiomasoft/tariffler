@@ -203,7 +203,7 @@ final readonly class ReserveUsage
         }
         $admittedUntil = $now->modify('+'.self::ADMISSION_SECONDS.' seconds');
         foreach ($windows as $window) {
-            if ($window->status !== 'open') {
+            if ($window->status !== 'open' || $window->sealed_out_through !== null) {
                 throw new CatalogRejection('stream_window_sealed');
             }
             if ($now < new DateTimeImmutable($window->starts_at)) {
@@ -230,6 +230,7 @@ final readonly class ReserveUsage
         if ($billable !== '0') {
             $snapshot['consent'] = UsageStore::consentSnapshot($consent);
             $snapshot['consent_window_limit'] = $cap['limit'];
+            $snapshot['commercial_window_id'] = $originalWindow->id;
             $snapshot['commercial_mapping'] = UsageStore::commercialMapping($consent, $originalWindow, $capability->commercialMapping, $query->beneficiary);
             $snapshot['billing_route_valid_until'] = CatalogStore::timestamp($capability->validUntil);
         }

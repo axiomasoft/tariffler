@@ -113,7 +113,7 @@ final readonly class ResolveAllocation
             'evidence_digest' => $evidence->digest, 'reviewer_ref' => $evidence->controller->actor->key(),
         ]);
         $db->table('trf_resolutions')->insert($row);
-        $this->store->markWindowsDirty($db, $space, $windows);
+        $this->store->reopenWindows($db, $space, $windows);
 
         /** @var string $resolutionId */
         $resolutionId = $row['id'];
