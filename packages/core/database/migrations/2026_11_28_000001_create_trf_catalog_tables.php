@@ -29,6 +29,18 @@ return new class extends Migration
         }
 
         $this->runSql($database, <<<'SQL'
+            CREATE FUNCTION {trf_ref_key}(ref_value jsonb) RETURNS text
+                LANGUAGE sql IMMUTABLE STRICT
+                RETURN CASE WHEN jsonb_typeof(ref_value -> 'namespace') = 'string' AND ref_value ->> 'namespace' <> ''
+                    AND jsonb_typeof(ref_value -> 'type') = 'string' AND ref_value ->> 'type' <> ''
+                    AND jsonb_typeof(ref_value -> 'external_id') = 'string' AND ref_value ->> 'external_id' <> ''
+                    THEN jsonb_object(
+                        ARRAY['namespace', 'type', 'external_id'],
+                        ARRAY[ref_value ->> 'namespace', ref_value ->> 'type', ref_value ->> 'external_id']
+                    )::text
+                END;
+            SQL,
+            <<<'SQL'
             CREATE TABLE {trf_commands} (
                 space_id uuid NOT NULL REFERENCES {trf_spaces} (id) ON DELETE RESTRICT,
                 source_ref jsonb NOT NULL,
@@ -170,7 +182,7 @@ return new class extends Migration
                 revision integer NOT NULL CHECK (revision > 0),
                 segment integer NOT NULL CHECK (segment > 0),
                 subject_ref jsonb NOT NULL,
-                subject_key text GENERATED ALWAYS AS (subject_ref::text) STORED NOT NULL,
+                subject_key text GENERATED ALWAYS AS ({trf_ref_key}(subject_ref)) STORED NOT NULL,
                 service_context text,
                 context_key text GENERATED ALWAYS AS (coalesce(service_context, '')) STORED NOT NULL,
                 slot text NOT NULL,
@@ -209,7 +221,7 @@ return new class extends Migration
                 revision integer NOT NULL CHECK (revision > 0),
                 segment integer NOT NULL CHECK (segment > 0),
                 target_ref jsonb NOT NULL,
-                target_key text GENERATED ALWAYS AS (target_ref::text) STORED NOT NULL,
+                target_key text GENERATED ALWAYS AS ({trf_ref_key}(target_ref)) STORED NOT NULL,
                 service_context text,
                 context_key text GENERATED ALWAYS AS (coalesce(service_context, '')) STORED NOT NULL,
                 feature_id uuid NOT NULL,
@@ -396,7 +408,7 @@ return new class extends Migration
             SQL,
             <<<'SQL'
             DROP FUNCTION {trf_lock_override_feature}(), {trf_guard_feature_definition}(), {trf_guard_plan_truncate}(),
-                {trf_guard_plan_term}(), {trf_guard_plan_version}();
+                {trf_guard_plan_term}(), {trf_guard_plan_version}(), {trf_ref_key}(jsonb);
             SQL);
     }
 

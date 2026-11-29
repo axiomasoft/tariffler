@@ -130,6 +130,7 @@ final class CatalogPostgresTest extends TestCase
             ]), Artisan::output());
             self::assertFalse($this->database->scalar('SELECT to_regclass(?) IS NOT NULL', [self::PREFIX.'trf_plan_versions']));
             self::assertFalse($this->database->scalar('SELECT to_regprocedure(?) IS NOT NULL', [self::PREFIX.'trf_guard_plan_term()']));
+            self::assertFalse($this->database->scalar('SELECT to_regprocedure(?) IS NOT NULL', [self::PREFIX.'trf_ref_key(jsonb)']));
         } finally {
             $this->dropSchema($isolated);
             $this->useCatalogSchema($this->schema);
@@ -396,6 +397,15 @@ final class CatalogPostgresTest extends TestCase
         self::assertSame(1, $this->publish($v1, 'v1')->policyEpoch);
         self::assertSame(2, $this->publish($v2, 'v2')->policyEpoch);
         $before = $this->assign('school-A', $v1, '2026-04-01', '2026-05-01', 0, 'contract-1');
+        $initialSegments = $this->database->table('trf_assignment_revisions')->where('assignment_id', $before->resultRef);
+        $this->assertSqlState('23502', fn () => $initialSegments->update([
+            'subject_ref' => $this->database->raw("jsonb_set(subject_ref, '{external_id}', '42'::jsonb)"),
+        ]));
+        $initialSegments->update([
+            'subject_ref' => $this->database->raw(<<<'SQL'
+                subject_ref || '{"display_name":"School A"}'::jsonb
+                SQL),
+        ]);
         $after = $this->assign('school-A', $v2, '2026-04-10', '2026-04-20', 1, 'contract-2');
         self::assertSame(3, $before->policyEpoch);
         self::assertSame(4, $after->policyEpoch);
@@ -404,7 +414,9 @@ final class CatalogPostgresTest extends TestCase
         self::assertSame(4, $this->store->epochAt(self::SPACE, $after->recordedAt));
         self::assertSame(3, $this->store->epochAt(self::SPACE, $after->recordedAt->modify('-1 microsecond')));
 
-        $old = $this->assignmentsAt('2026-04-15', 3)[0];
+        $oldRows = $this->assignmentsAt('2026-04-15', 3);
+        self::assertCount(1, $oldRows);
+        $old = $oldRows[0];
         self::assertSame($v1, $old->plan_version_id);
         self::assertSame('[3,4)', $old->known);
         foreach (['2026-04-09' => $v1, '2026-04-10' => $v2, '2026-04-15' => $v2, '2026-04-20' => $v1] as $date => $version) {
@@ -418,7 +430,7 @@ final class CatalogPostgresTest extends TestCase
         }
         self::assertSame([], $this->assignmentsAt('2026-05-01', 4));
         self::assertSame('stale_revision', $this->assign('school-A', $v2, '2026-04-11', '2026-04-12', 1, 'stale')->rejection);
-        self::assertSame('overlapping_segments', $this->assign('overlap', $v2, '2026-04-09', '2026-04-11', 0, 'overlap')->rejection);
+        self::assertSame('overlapping_segments', $this->assign('overlap', $v2, '2026-04-09', '2026-04-10', 0, 'overlap')->rejection);
         self::assertSame(1, $this->database->table('trf_assignments')->count());
         self::assertSame(4, $this->spaceEpoch());
         self::assertSame(5, $this->assign('parallel', $v1, '2026-04-09', '2026-04-11', 0, 'parallel', 'secondary')->policyEpoch);
@@ -443,6 +455,15 @@ final class CatalogPostgresTest extends TestCase
         )->rejection);
         $before = $this->block('school-block', $journal, '2026-04-01', null, 0, 'block-1');
         self::assertSame(1, $before->policyEpoch);
+        $originalBlock = $this->database->table('trf_overrides')->where('id', $before->resultRef);
+        $this->assertSqlState('23502', fn () => $originalBlock->update([
+            'target_ref' => $this->database->raw("target_ref - 'external_id'"),
+        ]));
+        $originalBlock->update([
+            'target_ref' => $this->database->raw(<<<'SQL'
+                target_ref || '{"display_name":"School A"}'::jsonb
+                SQL),
+        ]);
         self::assertSame(0, $this->database->table('trf_assignments')->count());
         self::assertSame([], $this->store->localBlocksAt(self::SPACE, $this->subject, 'lesson', 'journal', $when, 0));
         $original = $this->store->localBlocksAt(self::SPACE, $this->subject, 'lesson', 'journal', $when, 1);
@@ -715,6 +736,31 @@ final class CatalogPostgresTest extends TestCase
         $this->assertSqlState('23505', fn () => $this->database->table('trf_commands')->insert(array_replace($entry, [
             'operation_key' => 'duplicate-epoch',
         ])));
+    }
+
+    public function test_policy_time_round_trips_under_sql_dmy_datestyle(): void
+    {
+        $previous = new DateTimeImmutable('2080-05-06T12:00:00.123456Z');
+        $expected = $previous->modify('+1 microsecond');
+        $version = $this->draft(1, self::V1);
+
+        $this->database->transaction(function () use ($previous, $expected, $version): void {
+            $this->database->statement("SET LOCAL DateStyle TO 'SQL, DMY'");
+            $this->database->statement("SET LOCAL TIME ZONE 'Asia/Tokyo'");
+            $this->database->table('trf_spaces')->where('id', self::SPACE)->update([
+                'last_policy_recorded_at' => CatalogStore::timestamp($previous),
+            ]);
+
+            $published = $this->publish($version, 'publish-with-sql-dmy');
+
+            self::assertSame(1, $published->policyEpoch, $published->rejection ?? '');
+            self::assertEquals($expected, $published->recordedAt);
+            self::assertSame('UTC', $published->recordedAt->getTimezone()->getName());
+            self::assertSame(0, $this->store->epochAt(self::SPACE, $previous));
+            self::assertSame(1, $this->store->epochAt(self::SPACE, $expected));
+            self::assertTrue($this->database->table('trf_plan_versions')->where('id', $version)
+                ->where('published_at', CatalogStore::timestamp($expected))->exists());
+        });
     }
 
     private function createSchema(): string

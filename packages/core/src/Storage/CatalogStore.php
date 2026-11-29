@@ -37,6 +37,8 @@ use Tariffler\Core\Enums\RuleState;
  */
 final class CatalogStore
 {
+    private const string SQL_UTC_TIMESTAMP_FORMAT = 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"';
+
     /** @internal */
     public function connection(): PostgresConnection
     {
@@ -136,7 +138,11 @@ final class CatalogStore
                 }
 
                 /** @var string $now */
-                $now = $database->scalar('SELECT clock_timestamp()::text', [], false);
+                $now = $database->scalar(
+                    "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', ?)",
+                    [self::SQL_UTC_TIMESTAMP_FORMAT],
+                    false,
+                );
                 if ($adminProof->spaceId !== $spaceId || $adminProof->action !== $action || $adminProof->resource !== $resource
                     || $adminProof->operationKey !== $operationKey || ! hash_equals($digest, $adminProof->inputDigest)
                     || $adminProof->validUntil <= new DateTimeImmutable($now)) {
@@ -150,8 +156,8 @@ final class CatalogStore
                     UPDATE $spaces SET policy_epoch = policy_epoch + 1,
                         last_policy_recorded_at = greatest(clock_timestamp(), last_policy_recorded_at + interval '1 microsecond')
                     WHERE id = ?
-                    RETURNING policy_epoch, last_policy_recorded_at::text AS recorded_at
-                    SQL, [$spaceId], false);
+                    RETURNING policy_epoch, to_char(last_policy_recorded_at AT TIME ZONE 'UTC', ?) AS recorded_at
+                    SQL, [$spaceId, self::SQL_UTC_TIMESTAMP_FORMAT], false);
                 $epoch = $position->policy_epoch;
                 $recordedAt = $position->recorded_at;
                 $resultRef = $write($database, $epoch, $recordedAt);
