@@ -8,8 +8,12 @@ use Closure;
 use DateTimeImmutable;
 use Illuminate\Contracts\Container\Container;
 use Illuminate\Database\PostgresConnection;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use RuntimeException;
 use Tariffler\Core\Access\DecideAccess;
 use Tariffler\Core\Access\ExplainAccess;
+use Tariffler\Core\Catalog\CatalogRejection;
 use Tariffler\Core\Data\AccessQuery;
 use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\Ref;
@@ -20,22 +24,35 @@ use Tariffler\Quotas\Console\SweepReservations;
 use Tariffler\Quotas\Contracts\BillableFeed;
 use Tariffler\Quotas\Contracts\DeliveryEvidence;
 use Tariffler\Quotas\Data\AllocationResult;
+use Tariffler\Quotas\Data\BillableLine;
 use Tariffler\Quotas\Data\BillableWindow;
 use Tariffler\Quotas\Data\DeliveryAcknowledgement;
+use Tariffler\Quotas\Data\GaugeSample;
+use Tariffler\Quotas\Data\GaugeSeries;
+use Tariffler\Quotas\Data\PreapprovedBasis;
 use Tariffler\Quotas\Data\ReservationReceipt;
 use Tariffler\Quotas\Data\ResolutionEvidence;
 use Tariffler\Quotas\Data\SourcePosition;
+use Tariffler\Quotas\Data\UsageFact;
+use Tariffler\Quotas\Data\WindowManifest;
 use Tariffler\Quotas\Delivery\DeliveryDigest;
 use Tariffler\Quotas\Delivery\RecordSourceInput;
 use Tariffler\Quotas\Delivery\SealWindow;
+use Tariffler\Quotas\Enums\GaugeMetric;
+use Tariffler\Quotas\Enums\GaugeSampleState;
+use Tariffler\Quotas\Enums\MeterAggregation;
+use Tariffler\Quotas\Enums\PoolMode;
 use Tariffler\Quotas\Enums\ReservationState;
 use Tariffler\Quotas\Enums\ResolutionDisposition;
 use Tariffler\Quotas\Funding\GrantLedger;
 use Tariffler\Quotas\Funding\GrantSchedule;
+use Tariffler\Quotas\Meters\SeatOccupancy;
+use Tariffler\Quotas\Meters\StorageGauge;
 use Tariffler\Quotas\Storage\QuotaStore;
 use Tariffler\Quotas\Storage\VerifyProjections;
 use Tariffler\Quotas\Usage\ReadUsage;
 use Tariffler\Quotas\Usage\ResolveAllocation;
+use Tariffler\Quotas\Usage\SettleUsage;
 use Tariffler\Sponsorship\Coverage\CoverageEdge;
 use Tariffler\Sponsorship\Coverage\CoveragePeriod;
 use Tariffler\Sponsorship\Coverage\CoverageRelationship;
@@ -86,7 +103,8 @@ final readonly class QuotaScenarios
         Check::same('local_block', $f->reserve('B', 'blocked', '1')->reason, 'Local veto precedes coverage');
         Check::same($current, $f->db->table('trf_reservations')->where('space_id', $f->space)->count(), 'Local veto creates no hold');
 
-        return ['reason' => $first->reason->value, 'scope' => $school->externalId, 'split' => ['10', '0', '0'], 'tie' => $tied->reason->value];
+        return ['reason' => $first->reason->value, 'scope' => $school->externalId, 'split' => ['10', '0', '0'], 'tie' => $tied->reason->value,
+            'source_window' => (new SourceWindowScenario($this->app, $this->sandbox))->run()];
     }
 
     public function shared(): array
@@ -278,7 +296,11 @@ final readonly class QuotaScenarios
         Check::same([], $this->app->make(VerifyProjections::class)->verify($f->space), 'Annual replay');
 
         return ['occurrences' => $rows->count(), 'boundary_available' => [$old['available'], $new['available']],
-            'basis_before_after' => [$v1->externalId, $v2->externalId]];
+            'basis_before_after' => [$v1->externalId, $v2->externalId], 'funding_confirmation' => $schedule,
+            'grants' => array_map(static fn (array $month, object $row): array => [
+                'occurrence' => $month['occurrence_key'], 'grant_id' => $row->id, 'agreement_revision' => $row->agreement_revision,
+                'quantity' => $row->initial_minor, 'starts_at' => $row->starts_at, 'expires_at' => $row->expires_at,
+            ], $months, $rows->all())];
     }
 
     public function tranche(): array
@@ -516,5 +538,422 @@ final class QuotaAcknowledgements implements DeliveryEvidence
     public function acknowledged(BillableWindow $window, string $through): DeliveryAcknowledgement
     {
         return new DeliveryAcknowledgement((string) count($this->positions), DeliveryDigest::pairs($this->positions));
+    }
+}
+
+// The installed consumer copies this file along with the quota fixture and sandbox.
+final readonly class SourceWindowScenario
+{
+    private Check $f;
+
+    private RecordSourceInput $inputs;
+
+    private SealWindow $seal;
+
+    private QuotaAcknowledgements $acks;
+
+    public function __construct(private Container $app, private QuotaSandbox $sandbox)
+    {
+        $this->f = new Check($app, $sandbox);
+        $this->inputs = $app->make(RecordSourceInput::class);
+        $this->acks = new QuotaAcknowledgements;
+        $app->instance(DeliveryEvidence::class, $this->acks);
+        $this->seal = $app->make(SealWindow::class);
+    }
+
+    public function run(): array
+    {
+        $f = $this->f;
+        $start = $f->clock->now();
+        $boundary = $start->modify('+1 minute');
+        $end = $boundary->modify('+3 minutes');
+        $ai = Fixture::ref('source', 'ai-receipts');
+        $idle = Fixture::ref('source', 'idle');
+        $commerce = Fixture::ref('source', 'accepted-work');
+        $storage = Fixture::ref('source', 'storage');
+        $seats = Fixture::ref('source', 'school-seats');
+        $school = $f->query('B')->beneficiary;
+        $tokenBasis = Fixture::ref('basis', 'included-tokens');
+        $assignment = $f->assign('e44', $school, basis: $tokenBasis, payer: $school);
+        $pool = $f->pool('e44-tokens');
+        $f->bind('B', $assignment, $tokenBasis, 'direct', $pool, '1600');
+        $f->consent($tokenBasis, $school, '0');
+        Check::result($f->grant($pool, 'e44-tokens', [
+            'e44-november', Fixture::ref('owner', 'e44-tokens'), 'v1', '1600', $f->start,
+            $f->start->modify('+1 month'), Fixture::ref('evidence', 'november-funding'),
+        ]));
+
+        $secondMeter = $f->meter('tutor.seconds', 'second', MeterAggregation::Additive);
+        $lessonBasis = Fixture::ref('basis', 'lesson-order');
+        $approval = new PreapprovedBasis($f->consent($lessonBasis, Fixture::ref('payer', 'lesson'), '2700', 'lesson-v1',
+            $secondMeter, 'second', 'tutor.seconds'), '2700', true, false);
+        $byteMeter = $f->meter('storage', 'byte', MeterAggregation::StorageGauge);
+        $storageBasis = Fixture::ref('basis', 'storage-original');
+        $storageApproval = new PreapprovedBasis($f->consent($storageBasis, Fixture::ref('payer', 'storage-original'),
+            '99999999999999', 'storage-v1', $byteMeter, 'byte', 'storage'), '99999999999999', true, false);
+        $series = new GaugeSeries(Fixture::ref('series', 'storage'), $byteMeter, $storage, $storageBasis, GaugeMetric::TimeWeightedAverage);
+
+        $covered = $this->window('covered', $start, $boundary, [$tokenBasis], ['ai/covered' => $ai]);
+        $empty = $this->window('empty', $start, $boundary, [], ['idle/empty' => $idle]);
+        $main = $this->window('mixed', $boundary, $end, [$tokenBasis, $lessonBasis, $storageBasis],
+            ['ai/main' => $ai, 'idle/main' => $idle, 'orders/main' => $commerce, 'seats/main' => $seats, 'storage/main' => $storage], [$series]);
+        $opening = $this->describe($this->find($main));
+
+        $coveredHold = $this->dispatchToken('invocation-1');
+        $f->advance('+1 minute');
+        [$pending] = ($this->app->make(SweepReservations::class))();
+        Check::same([$coveredHold->reservationId, ReservationState::PendingReconciliation],
+            [$pending->reservationId, $pending->state], 'Missing final provider receipt retains the reservation');
+        Check::same('800', $f->db->table('trf_pool_balances')->where('pool_id', $pool)->value('held'), 'Unfinished stream holds tokens');
+        $blocked = [$this->blocked($covered, 0, 'open_window_work')];
+        $first = $this->settleTokens($ai, $coveredHold, 'invocation-1', $covered, 'ai/covered', $start, 'provider-receipt-1');
+        $this->attest($covered, 'ai/covered', $ai, 1, $boundary, [$first['position']]);
+        $coveredManifest = $this->manifest($covered);
+        Check::same(['1', true, '0', []], [
+            $coveredManifest['payload']['input_count'], $coveredManifest['payload']['zero_billable'],
+            $coveredManifest['payload']['bills_count'], $this->feed()->readAfter($this->find($covered)),
+        ], 'One covered token receipt and no billable line');
+
+        $blocked[] = $this->blocked($empty, 0, 'source_attestation_missing', 'idle/empty');
+        $this->attest($empty, 'idle/empty', $idle, 1, $boundary);
+        $emptyManifest = $this->manifest($empty);
+        Check::same([1, '0', true, []], [
+            $emptyManifest['payload']['generation'], $emptyManifest['payload']['input_count'],
+            $emptyManifest['payload']['zero_billable'], $this->feed()->readAfter($this->find($empty)),
+        ], 'Zero inputs require explicit source evidence');
+
+        $second = $this->settleTokens($ai, $this->dispatchToken('invocation-2'), 'invocation-2', $main, 'ai/main', $boundary, 'provider-receipt-2');
+        Check::same('1600', $f->db->table('trf_pool_balances')->where('pool_id', $pool)->value('used'), 'Two independent physical attempts');
+        $this->attest($main, 'ai/main', $ai, 1, $end, [$second['position']]);
+        $this->attest($main, 'idle/main', $idle, 1, $end);
+
+        [$lesson, $fixed] = $this->acceptedWork($main, $commerce, $secondMeter, $approval, $pool, $boundary);
+        $this->attest($main, 'orders/main', $commerce, 1, $end, [$lesson['position'], $fixed['position']]);
+        [$seatAcquired, $seatReleased, $nextSeat] = $this->seatPositions($main, $seats);
+        $this->attest($main, 'seats/main', $seats, 1, $end, [$seatAcquired]);
+
+        $gauge = $this->app->make(StorageGauge::class);
+        $samples = [];
+        foreach (['10737418240', '32212254720', '5368709120'] as $index => $bytes) {
+            $sample = new GaugeSample($series->series, 'sample-'.$index, 1, $boundary->modify('+'.$index.' minutes'),
+                GaugeSampleState::Active, $bytes, $main, 'storage/main', (string) ($index + 1));
+            Check::same(true, $gauge->recordGauge($f->space, $storage, $sample), 'Initial gauge sample');
+            $samples[] = $sample;
+        }
+        $samplePositions = array_column($samples, 'position');
+        $this->attest($main, 'storage/main', $storage, 1, $end, $samplePositions);
+        $f->advance('+3 minutes');
+        $blocked[] = $this->blocked($main, 0, 'window_dirty');
+        $initialGauge = $this->aggregate($gauge, $main, $series, $storageApproval, 'gauge-1');
+        $measure = $this->measurement($initialGauge);
+        Check::same(['2899102924800.000000', '16106127360', '32212254720', '5368709120'], array_values($measure), 'Gauge integral, average, peak and latest');
+
+        $repair = Fixture::ref('repair', 'seat-release-redelivery');
+        $this->noUsage($seats, $nextSeat, 'seat-acquired');
+        $seatPositions = [$seatAcquired, $seatReleased, $nextSeat];
+        $this->attest($main, 'seats/main', $seats, 1, $end, $seatPositions, $repair);
+        $lines = $this->feed()->readAfter($this->find($main));
+        Check::same([['1', '2700', 'second'], ['2', '16106127360', 'byte']], array_map(static fn (BillableLine $line): array => [
+            $line->outSeq, $line->quantity, CanonicalJson::decodeStoredObject($line->payload)->unit,
+        ], $lines), 'Continuous outbox contains only the lesson and gauge');
+        $this->acknowledge($lines);
+        $blocked[] = $this->blocked($main, 0, 'source_input_gap', 'seats/main');
+        $this->noUsage($seats, $seatReleased, 'seat-released');
+        $this->acks->positions = [];
+        $blocked[] = $this->blocked($main, 0, 'delivery_ack_missing');
+        $this->acknowledge($lines);
+        $firstManifest = $this->manifest($main);
+        Check::same([1, '9', '2', '2'], [
+            $firstManifest['payload']['generation'], $firstManifest['payload']['input_count'],
+            $firstManifest['payload']['bills_count'], $firstManifest['payload']['out_through'],
+        ], 'First complete mixed window');
+
+        $late = new GaugeSample($series->series, $samples[1]->sampleKey, 2, $samples[1]->eventAt, GaugeSampleState::Active,
+            '16106127360', $main, 'storage/main', '4', $samples[1]->position->digest);
+        Check::same(true, $gauge->recordGauge($f->space, $storage, $late), 'Apply late sample correction');
+        Check::same(false, $gauge->recordGauge($f->space, $storage, $late), 'Replay late sample correction');
+        $reopened = $this->describe($this->find($main));
+        $blocked[] = $this->blocked($main, 1, 'window_dirty');
+        foreach ([
+            'ai/main' => [$ai, [$second['position']]], 'idle/main' => [$idle, []],
+            'orders/main' => [$commerce, [$lesson['position'], $fixed['position']]],
+            'seats/main' => [$seats, $seatPositions], 'storage/main' => [$storage, [...$samplePositions, $late->position]],
+        ] as $partition => [$source, $positions]) {
+            $this->attest($main, $partition, $source, 2, $end, $positions,
+                $partition === 'storage/main' ? Fixture::ref('repair', 'late-storage-sample') : null);
+        }
+        $corrected = $this->aggregate($gauge, $main, $series, $storageApproval, 'gauge-2');
+        Check::same(['1932735283200.000000', '10737418240', '16106127360', '5368709120'],
+            array_values($this->measurement($corrected)), 'Corrected gauge integral, average, peak and latest');
+        $replay = $this->aggregate($gauge, $main, $series, $storageApproval, 'gauge-2');
+        Check::same([$corrected->revisionId, true], [$replay->revisionId, $replay->replayed], 'Replay one logical gauge revision');
+        $cursor = $lines[1]->outSeq;
+        [$replacement] = $this->feed()->readAfter($this->find($main), $cursor, 1);
+        $lastPage = [self::lineEvidence($replacement)];
+        Check::same($lastPage, array_map(self::lineEvidence(...), $this->feed()->readAfter($this->find($main), $cursor, 1)), 'Repeat the last feed page');
+        Check::same([], $this->feed()->readAfter($this->find($main), $replacement->outSeq, 1), 'Exactly one replacement page');
+        $this->checkReplacement($lines[1], $replacement);
+        $blocked[] = $this->blocked($main, 1, 'delivery_ack_missing');
+        $this->acknowledge([...$lines, $replacement]);
+        $secondManifest = $this->manifest($main);
+        Check::same([2, $firstManifest['digest'], '10', '2', '3'], [
+            $secondManifest['payload']['generation'], $secondManifest['payload']['prior_digest'],
+            $secondManifest['payload']['input_count'], $secondManifest['payload']['bills_count'], $secondManifest['payload']['out_through'],
+        ], 'Reseal links the prior digest with the same two logical lines');
+
+        $beforeRestart = $this->feed();
+        $this->app->forgetInstance(BillableFeed::class);
+        DB::purge('pgsql::direct');
+        DB::purge('pgsql');
+        $this->sandbox->sync($f->clock);
+        Check::same(false, $beforeRestart === $this->feed(), 'Restart feed service and connections');
+        $afterRestart = $this->find($main);
+        Check::same($lastPage, array_map(self::lineEvidence(...), $this->feed()->readAfter($afterRestart, $cursor, 1)), 'Read the same page from a fresh feed');
+        $point = $this->feed()->readLine(['spaceId' => $f->space, 'outboxId' => $replacement->outboxId]);
+        Check::same($lastPage[0], $point === null ? null : self::lineEvidence($point), 'Restarted point read');
+        Check::same([$firstManifest['digest'], $secondManifest['digest']],
+            [$this->feed()->manifest($afterRestart, 1)?->digest, $this->feed()->manifest($afterRestart, 2)?->digest], 'Both generations survive restart');
+        Check::same([], $this->app->make(VerifyProjections::class)->verify($f->space), 'Quota effects replay after the correction');
+
+        return [
+            'opened' => $opening, 'reopened' => $reopened, 'closed' => $this->describe($afterRestart), 'seal_blocks' => $blocked,
+            'E4.1' => ['case' => 'inclusive-cache', 'pending_reservation' => $pending->reservationId, 'receipts' => [$first, $second]],
+            'E4.3' => ['case' => 'two-acts', 'lesson' => $lesson, 'fixed' => $fixed],
+            'gauge' => ['initial' => $measure, 'corrected' => $this->measurement($corrected), 'revision_id' => $corrected->revisionId],
+            'input_ledger' => $this->ledger(),
+            'manifests' => ['covered' => $coveredManifest, 'empty' => $emptyManifest, 'mixed' => [$firstManifest, $secondManifest]],
+            'outbox' => array_map(self::lineEvidence(...), $this->feed()->readAfter($afterRestart)),
+        ];
+    }
+
+    private function dispatchToken(string $work): ReservationReceipt
+    {
+        $hold = $this->f->reserve('B', $work, '800');
+        Check::same(['800', '0'], [$hold->includedMax, $hold->billableMax], 'Token reservation is fully covered');
+        $sent = $this->f->dispatch('B', $work, $hold);
+        Check::same(true, $sent->dispatchAuthorized, 'Dispatch '.$work);
+
+        return $sent;
+    }
+
+    private function settleTokens(Ref $source, ReservationReceipt $hold, string $work, string $window, string $partition,
+        DateTimeImmutable $from, string $receipt): array
+    {
+        $raw = ['input_total' => '600', 'cache_read_included' => '100', 'output' => '200'];
+        $breakdown = ['ordinary_input' => bcsub($raw['input_total'], $raw['cache_read_included']), 'cached_input' => $raw['cache_read_included'], 'output' => $raw['output']];
+        $quantity = bcadd($raw['input_total'], $raw['output']);
+        $evidence = ['invocation' => $work, 'attempt' => $hold->attempt, 'receipt' => $receipt, 'final' => true, 'provider_counts' => $raw];
+        $position = $this->position($window, $partition, '1', $evidence);
+        $fact = new UsageFact($source, $receipt, $hold->attempt, $this->f->meter, 'token', $quantity, $from, $from->modify('+1 second'),
+            Fixture::ref('receipt', $receipt), $breakdown, $work, snapshotId: $hold->snapshotId, positions: [$position]);
+        $result = $this->f->settle('B', $hold, $fact);
+        Check::result($result->command);
+        Check::same(['800', '0', '0'], [$result->included, $result->billable, $result->unresolved], 'Covered provider receipt');
+        $replay = $this->f->settle('B', $hold, $fact, 'redeliver-'.$receipt);
+        Check::same([true, $result->revisionId], [$replay->replayed, $replay->revisionId], 'Duplicate provider receipt');
+        $stored = $this->f->db->table('trf_usage_revisions')->where('id', $result->revisionId)->sole(['quantity', 'physical_breakdown']);
+        Check::same('800', $stored->quantity, 'Stored token quantity');
+        Check::same(CanonicalJson::encode($breakdown), CanonicalJson::encode(CanonicalJson::decodeStoredObject($stored->physical_breakdown)),
+            'Stored physical breakdown');
+
+        return $evidence + ['physical' => $stored->quantity, 'included' => $result->included, 'billable' => $result->billable,
+            'breakdown' => $breakdown, 'fact_id' => $result->factId, 'revision_id' => $result->revisionId, 'position' => $position];
+    }
+
+    private function acceptedWork(string $window, Ref $source, string $meter, PreapprovedBasis $approval, string $schoolPool, DateTimeImmutable $at): array
+    {
+        $f = $this->f;
+        $movements = $f->db->table('trf_movements')->where('pool_id', $schoolPool);
+        $before = $movements->count();
+        $lesson = ['order' => 'lesson-order', 'act' => 'act-1', 'minutes' => '45', 'basis' => 'lesson-order', 'meter' => 'tutor.seconds@v1'];
+        $position = $this->position($window, 'orders/main', '1', $lesson);
+        $seconds = bcmul($lesson['minutes'], '60');
+        $fact = new UsageFact($source, $lesson['act'], null, $meter, 'second', $seconds, $at, $at->modify('+1 second'),
+            Fixture::ref('acceptance', $lesson['act']), workRef: $lesson['order'], positions: [$position]);
+        $query = $f->query('B');
+        $service = $this->app->make(SettleUsage::class);
+        $payload = SettleUsage::recordInput($query, $approval, $fact);
+        $result = $service->record($f->identity($query, SettleUsage::RECORD, 'accept-lesson', $payload, $source), $query, $approval, $fact);
+        Check::result($result->command);
+        Check::same(['0', '2700', '0', 'lesson-order'], [$result->included, $result->billable, $result->unresolved,
+            $result->originalBasis?->externalId], 'Accepted lesson on its own postpaid agreement');
+        $replay = $service->record($f->identity($query, SettleUsage::RECORD, 'redeliver-lesson', $payload, $source), $query, $approval, $fact);
+        Check::same([true, $result->revisionId], [$replay->replayed, $replay->revisionId], 'Duplicate lesson act');
+        $fixed = ['order' => 'report-order', 'act' => 'act-2', 'basis' => 'report-order', 'component' => 'fixed', 'occurrence' => 'accepted-report-1'];
+        $report = $this->position($window, 'orders/main', '2', $fixed);
+        Check::same(1, $f->db->table('trf_source_inputs')->where('window_id', $window)->where('input_partition', 'orders/main')->count(),
+            'No report outcome before its act');
+        $this->noUsage($source, $report, 'fixed-occurrence-'.$fixed['occurrence']);
+        try {
+            $this->inputs->recordNoUsage($f->space, $source, $report, 'different-fixed-occurrence');
+            throw new RuntimeException('The collector accepted a conflicting outcome at the same source position.');
+        } catch (CatalogRejection $error) {
+            Check::same('source_position_conflict', $error->getMessage(), 'Reject conflicting fixed outcome');
+        }
+        Check::same($before, $movements->count(), 'Neither accepted work debits the school pool');
+
+        return [
+            $lesson + ['seconds' => $seconds, 'revision_id' => $result->revisionId, 'position' => $position],
+            $fixed + ['position' => $report],
+        ];
+    }
+
+    /** @return array{SourcePosition, SourcePosition, SourcePosition} */
+    private function seatPositions(string $window, Ref $source): array
+    {
+        $f = $this->f;
+        $meter = $f->meter('seats', 'seat', MeterAggregation::SeatOccupancy);
+        $pool = $f->pool('e44-seats', $meter, PoolMode::Seats, '1');
+        $a = $f->query('A');
+        $b = $f->query('B');
+        $service = $this->app->make(SeatOccupancy::class);
+        $acquire = fn (AccessQuery $query, string $key) => $service->acquireSeat(
+            $f->identity($query, SeatOccupancy::ACQUIRE, $key, SeatOccupancy::input($query, $pool), $source), $query, $pool,
+        );
+        $seat = Check::result($acquire($a, 'seat-1'));
+        Check::same('seat_capacity_exhausted', $acquire($b, 'full')->resultBody['reason'], 'Capacity is enforced');
+        $release = $f->identity($a, SeatOccupancy::RELEASE, 'release-1', SeatOccupancy::input($a, $pool, $seat), $source);
+        Check::same($seat, Check::result($service->releaseSeat($release, $a, $pool, $seat)), 'Release the occupied seat');
+        Check::same(true, $service->releaseSeat($release, $a, $pool, $seat)->replayed, 'Replay release');
+        $second = Check::result($acquire($b, 'seat-2'));
+        Check::same(false, $seat === $second, 'Release makes capacity available to a different holder');
+        $first = $this->position($window, 'seats/main', '1', ['seat' => $seat, 'action' => 'acquire']);
+        $this->noUsage($source, $first, 'seat-acquired');
+
+        return [$first, $this->position($window, 'seats/main', '2', ['seat' => $seat, 'action' => 'release']),
+            $this->position($window, 'seats/main', '3', ['seat' => $second, 'action' => 'acquire'])];
+    }
+
+    private function aggregate(StorageGauge $gauge, string $window, GaugeSeries $series, PreapprovedBasis $approval, string $key): AllocationResult
+    {
+        $query = $this->f->query('B');
+        $identity = $this->f->identity($query, StorageGauge::AGGREGATE, $key, StorageGauge::aggregateInput($query, $window, $series->series, $approval), $series->source);
+        $result = $gauge->aggregate($identity, $query, $window, $series->series, $approval);
+        Check::result($result->command);
+
+        return $result;
+    }
+
+    private function measurement(AllocationResult $result): array
+    {
+        $body = $result->command->resultBody;
+
+        return ['byte_seconds' => $body['byte_seconds'], 'time_weighted_avg' => $body['time_weighted_avg'], 'peak' => $body['peak'], 'latest' => $body['latest']];
+    }
+
+    private function checkReplacement(BillableLine $original, BillableLine $replacement): void
+    {
+        $before = CanonicalJson::decodeStoredObject($original->payload);
+        $after = CanonicalJson::decodeStoredObject($replacement->payload);
+        Check::same([$original->lineKey, $original->factId, $original->mappingRef, $original->source->key(), '2', '10737418240', $original->digest], [
+            $replacement->lineKey, $replacement->factId, $replacement->mappingRef, $replacement->source->key(),
+            $replacement->exportRevision, $replacement->quantity, $after->predecessor_digest,
+        ], 'Late bytes replace the same export identity');
+        foreach (['commercial_basis', 'commercial_mapping', 'usage_fact_id', 'from', 'until', 'unit'] as $key) {
+            Check::same(CanonicalJson::encode($before->$key), CanonicalJson::encode($after->$key), 'Original gauge attribution '.$key);
+        }
+    }
+
+    private function window(string $period, DateTimeImmutable $from, DateTimeImmutable $until, array $bases, array $sources, array $series = []): string
+    {
+        $id = (string) Str::uuid();
+        $this->inputs->registerWindow($this->f->space, $id, 'e44', $period, $from, $until, $bases, $sources,
+            Fixture::ref('seller', 'e44'), 'test', Fixture::ref('source', 'e44-feed'), gaugeSeries: $series);
+
+        return $id;
+    }
+
+    private function position(string $window, string $partition, string $sequence, array $receipt): SourcePosition
+    {
+        return new SourcePosition($window, $partition, $sequence, CanonicalJson::commandDigest($receipt));
+    }
+
+    private function noUsage(Ref $source, SourcePosition $position, string $reason): void
+    {
+        Check::same(true, $this->inputs->recordNoUsage($this->f->space, $source, $position, $reason), 'Record '.$reason);
+        Check::same(false, $this->inputs->recordNoUsage($this->f->space, $source, $position, $reason), 'Replay '.$reason);
+    }
+
+    /** @param list<SourcePosition> $positions */
+    private function attest(string $window, string $partition, Ref $source, int $generation, DateTimeImmutable $watermark,
+        array $positions = [], ?Ref $repair = null): void
+    {
+        $pairs = array_map(static fn (SourcePosition $p): array => [$p->sequence, $p->digest], $positions);
+        $args = [$this->f->space, $window, $partition, $source, $generation, $pairs[0][0] ?? null,
+            $pairs[array_key_last($pairs)][0] ?? null, (string) count($pairs), DeliveryDigest::pairs($pairs), $watermark, $repair];
+        Check::same(true, $this->inputs->attest(...$args), 'Attest '.$partition);
+        Check::same(false, $this->inputs->attest(...$args), 'Replay attestation '.$partition);
+    }
+
+    /** @param list<BillableLine> $lines */
+    private function acknowledge(array $lines): void
+    {
+        $this->acks->positions = array_map(static fn (BillableLine $line): array => [$line->outSeq, $line->digest], $lines);
+    }
+
+    private function blocked(string $window, int $generation, string $reason, ?string $partition = null): array
+    {
+        $result = $this->seal->seal($this->f->space, $window);
+        $state = $this->find($window);
+        Check::same([$reason, $partition, null, $generation, 'open'], [
+            $result->reason, $result->partition, $result->manifest, $state->generation, $state->status,
+        ], 'Seal block '.$reason);
+        Check::same(null, $this->feed()->manifest($state, $generation + 1), 'Blocked seal writes no manifest');
+
+        return $this->describe($state) + ['reason' => $result->reason, 'input_partition' => $result->partition];
+    }
+
+    private function manifest(string $window): array
+    {
+        $result = $this->seal->seal($this->f->space, $window);
+        Check::same(null, $result->reason, 'Seal '.$window);
+        $state = $this->find($window);
+        $manifest = $this->feed()->manifest($state, $state->generation);
+        Check::same(true, $manifest instanceof WindowManifest, 'Read sealed manifest');
+        Check::same($result->manifest?->digest, $manifest->digest, 'Sealer and public feed agree');
+        Check::same(hash('sha256', $manifest->payload), $manifest->digest, 'Manifest payload digest');
+
+        $payload = json_decode($manifest->payload, true, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
+        foreach ($payload['inputs'] as $input) {
+            $rows = $this->f->db->table('trf_source_inputs')->where('window_id', $window)
+                ->where('input_partition', $input['input_partition'])->orderBy('source_seq')->get(['source_seq', 'input_digest']);
+            $pairs = $rows->map(static fn (object $row): array => [$row->source_seq, $row->input_digest])->all();
+            Check::same([(string) count($pairs), $pairs[0][0] ?? null, $pairs[array_key_last($pairs)][0] ?? null, DeliveryDigest::pairs($pairs)],
+                [$input['count'], $input['first_seq'], $input['last_seq'], $input['digest']], 'Manifest confirms the input ledger '.$input['input_partition']);
+        }
+
+        return ['digest' => $manifest->digest, 'payload' => $payload];
+    }
+
+    private function feed(): BillableFeed
+    {
+        return $this->app->make(BillableFeed::class);
+    }
+
+    private static function lineEvidence(BillableLine $line): array
+    {
+        return ['id' => $line->outboxId, 'digest' => $line->digest,
+            'payload' => json_decode($line->payload, true, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING)];
+    }
+
+    private function find(string $id): BillableWindow
+    {
+        $windows = array_column($this->feed()->listWindows($this->f->space), null, 'id');
+
+        return $windows[$id];
+    }
+
+    private function describe(BillableWindow $window): array
+    {
+        return ['id' => $window->id, 'period' => $window->periodRef, 'status' => $window->status,
+            'generation' => $window->generation, 'out_through' => $window->outThrough];
+    }
+
+    private function ledger(): array
+    {
+        return $this->sandbox->connection()->table('trf_source_inputs')->where('space_id', $this->f->space)
+            ->orderBy('input_partition')->orderBy('source_seq')
+            ->get(['window_id', 'input_partition', 'source_seq', 'source_ref', 'input_digest', 'fact_revision_id', 'gauge_sample_id', 'outcome'])
+            ->map(static fn (object $row): array => (array) $row)->all();
     }
 }

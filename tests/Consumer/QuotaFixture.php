@@ -33,6 +33,7 @@ use Tariffler\Quotas\Data\ReservationReceipt;
 use Tariffler\Quotas\Data\SourcePosition;
 use Tariffler\Quotas\Data\UsageFact;
 use Tariffler\Quotas\Delivery\RecordSourceInput;
+use Tariffler\Quotas\Enums\MeterAggregation;
 use Tariffler\Quotas\Enums\PoolMode;
 use Tariffler\Quotas\Funding\ConfigureFunding;
 use Tariffler\Quotas\Funding\FundingCalendar;
@@ -63,7 +64,7 @@ final class QuotaFixture implements BillingRouteSupport
 
     public readonly PostgresConnection $db;
 
-    /** @var array<string, array{payer: Ref, price: Ref}> */
+    /** @var array<string, array{payer: Ref, price: Ref, meter: string, unit: string}> */
     private array $routes = [];
 
     private readonly Ref $source;
@@ -168,9 +169,9 @@ final class QuotaFixture implements BillingRouteSupport
         self::same(null, $result->rejection, 'Set local block');
     }
 
-    public function pool(string $label): string
+    public function pool(string $label, ?string $meter = null, PoolMode $mode = PoolMode::FiniteGrants, ?string $capacity = null): string
     {
-        $args = [Fixture::ref('owner', $label), $this->meter, PoolMode::FiniteGrants, $this->calendar];
+        $args = [Fixture::ref('owner', $label), $meter ?? $this->meter, $mode, $this->calendar, $capacity];
         $key = "pool-$label";
 
         return self::result($this->app->make(ConfigureFunding::class)->registerPool(
@@ -195,15 +196,30 @@ final class QuotaFixture implements BillingRouteSupport
         ));
     }
 
-    public function consent(Ref $basis, Ref $payer, string $cap, string $price = 'token-v1'): void
+    public function meter(string $key, string $unit, MeterAggregation $aggregation): string
+    {
+        $id = (string) Str::uuid();
+        $this->db->table('trf_meters')->insert([
+            'space_id' => $this->space, 'id' => $id, 'meter_key' => $key, 'version' => 'v1', 'unit' => $unit,
+            'scale' => 0, 'aggregation' => $aggregation->value, 'dimension_schema' => '{}', 'handler_id' => $key,
+            'handler_version' => 'v1', 'digest' => hash('sha256', $key.'@v1'),
+        ]);
+
+        return $id;
+    }
+
+    public function consent(Ref $basis, Ref $payer, string $cap, string $price = 'token-v1', ?string $meter = null,
+        string $unit = 'token', string $component = 'overage'): string
     {
         $priceRef = Fixture::ref('price', $price);
-        $this->routes[$basis->key()] = ['payer' => $payer, 'price' => $priceRef];
+        $meter ??= $this->meter;
+        $this->routes[$basis->key()] = ['payer' => $payer, 'price' => $priceRef, 'meter' => $meter, 'unit' => $unit];
         $args = ['cap-'.$payer->externalId, $basis, $payer, $payer, Fixture::ref('agreement', $basis->externalId),
-            'v1', Fixture::ref('component', 'overage'), $this->meter, 'token', $cap, $this->calendar,
+            'v1', Fixture::ref('component', $component), $meter, $unit, $cap, $this->calendar,
             'postpaid', $this->evidence, hash('sha256', $this->evidence->key()), $this->start, null, $priceRef, 'v1'];
         $key = 'consent-'.$payer->externalId;
-        self::result($this->app->make(ConfigureFunding::class)->setConsent(
+
+        return self::result($this->app->make(ConfigureFunding::class)->setConsent(
             $this->proof(ConfigureFunding::SET_CONSENT, $key, $key, ConfigureFunding::consentInput(...$args)), 0, ...$args,
         ));
     }
@@ -211,7 +227,7 @@ final class QuotaFixture implements BillingRouteSupport
     public function qualify(Ref $basis, string $meter, string $unit, Ref $priceRef): ?BillingRouteProof
     {
         $route = $this->routes[$basis->key()] ?? null;
-        if ($route === null || $meter !== $this->meter || $unit !== 'token' || $priceRef->key() !== $route['price']->key()) {
+        if ($route === null || $meter !== $route['meter'] || $unit !== $route['unit'] || $priceRef->key() !== $route['price']->key()) {
             return null;
         }
         self::same(0, $this->db->transactionLevel(), 'Billing qualification on writer');
@@ -267,7 +283,7 @@ final class QuotaFixture implements BillingRouteSupport
     {
         $query = $this->query($school);
         $identity = $this->identity($query, SettleUsage::SETTLE, $key ?? 'settle-'.$fact->factId,
-            SettleUsage::settleInput($query, $hold->reservationId, $fact));
+            SettleUsage::settleInput($query, $hold->reservationId, $fact), $fact->source);
 
         return $this->app->make(SettleUsage::class)->settle($identity, $query, $hold->reservationId, $fact);
     }
@@ -281,9 +297,9 @@ final class QuotaFixture implements BillingRouteSupport
         return $this->app->make(CorrectUsage::class)->correct($identity, $query, $fact, $reason);
     }
 
-    public function identity(AccessQuery $query, string $action, string $work, array $input): CommandIdentity
+    public function identity(AccessQuery $query, string $action, string $work, array $input, ?Ref $source = null): CommandIdentity
     {
-        $identity = CommandIdentity::fromPayload($query->space, $this->source, $action, $work, $input);
+        $identity = CommandIdentity::fromPayload($query->space, $source ?? $this->source, $action, $work, $input);
         $this->authority->bind($identity, $query);
 
         return $identity;

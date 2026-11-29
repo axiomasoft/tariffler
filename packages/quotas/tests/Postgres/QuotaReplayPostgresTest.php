@@ -165,10 +165,14 @@ final class QuotaReplayPostgresTest extends TestCase
         self::assertSame([], $verify->verify($space));
     }
 
-    public function test_annual_issuance_and_each_replacement_use_the_original_basis(): void
+    public function test_source_windows_annual_issuance_and_replacements(): void
     {
         $scenarios = new QuotaScenarios($this->app, $this->sandbox, true);
-        self::assertSame('B', $scenarios->direct()['scope']);
+        $direct = $scenarios->direct();
+        self::assertSame('B', $direct['scope']);
+        $windows = $direct['source_window']['manifests'];
+        self::assertSame(['1', '0'], [$windows['covered']['payload']['input_count'], $windows['empty']['payload']['input_count']]);
+        self::assertSame($windows['mixed'][0]['digest'], $windows['mixed'][1]['payload']['prior_digest']);
         self::assertSame(12, $scenarios->annual()['occurrences']);
         self::assertSame(['100', '0', '50'], $scenarios->replacements()['original_lot_spent']);
     }

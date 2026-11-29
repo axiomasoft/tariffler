@@ -1,0 +1,1065 @@
+{
+  "slice": "E4.4",
+  "mode": "autonomous_contract_fixtures",
+  "profile": "core+quotas",
+  "command": "bash scripts/with-postgres.sh bash scripts/consumer.sh quotas",
+  "packages": {
+    "axiomasoft/tariffler": {
+      "classes": {
+        "Tariffler\\Core\\Access\\DecideAccess": "vendor/axiomasoft/tariffler/packages/core/src/Access/DecideAccess.php"
+      },
+      "vendor": "vendor/axiomasoft/tariffler",
+      "version": "0.1.0"
+    },
+    "axiomasoft/tariffler-quotas": {
+      "classes": {
+        "Tariffler\\Quotas\\Usage\\ReserveUsage": "vendor/axiomasoft/tariffler-quotas/packages/quotas/src/Usage/ReserveUsage.php",
+        "Tariffler\\Quotas\\Usage\\SettleUsage": "vendor/axiomasoft/tariffler-quotas/packages/quotas/src/Usage/SettleUsage.php"
+      },
+      "vendor": "vendor/axiomasoft/tariffler-quotas",
+      "version": "0.1.0"
+    }
+  },
+  "source_window": {
+    "opened": {
+      "id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+      "period": "mixed",
+      "status": "open",
+      "generation": 0,
+      "out_through": "0"
+    },
+    "reopened": {
+      "id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+      "period": "mixed",
+      "status": "open",
+      "generation": 1,
+      "out_through": "2"
+    },
+    "closed": {
+      "id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+      "period": "mixed",
+      "status": "sealed",
+      "generation": 2,
+      "out_through": "3"
+    },
+    "seal_blocks": [
+      {
+        "id": "029a8839-42d2-4330-947a-ad81d19d53e1",
+        "period": "covered",
+        "status": "open",
+        "generation": 0,
+        "out_through": "0",
+        "reason": "open_window_work",
+        "input_partition": null
+      },
+      {
+        "id": "9e735bc4-9350-45c4-921f-919238cefe46",
+        "period": "empty",
+        "status": "open",
+        "generation": 0,
+        "out_through": "0",
+        "reason": "source_attestation_missing",
+        "input_partition": "idle/empty"
+      },
+      {
+        "id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+        "period": "mixed",
+        "status": "open",
+        "generation": 0,
+        "out_through": "1",
+        "reason": "window_dirty",
+        "input_partition": null
+      },
+      {
+        "id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+        "period": "mixed",
+        "status": "open",
+        "generation": 0,
+        "out_through": "2",
+        "reason": "source_input_gap",
+        "input_partition": "seats/main"
+      },
+      {
+        "id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+        "period": "mixed",
+        "status": "open",
+        "generation": 0,
+        "out_through": "2",
+        "reason": "delivery_ack_missing",
+        "input_partition": null
+      },
+      {
+        "id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+        "period": "mixed",
+        "status": "open",
+        "generation": 1,
+        "out_through": "2",
+        "reason": "window_dirty",
+        "input_partition": null
+      },
+      {
+        "id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+        "period": "mixed",
+        "status": "open",
+        "generation": 1,
+        "out_through": "3",
+        "reason": "delivery_ack_missing",
+        "input_partition": null
+      }
+    ],
+    "E4.1": {
+      "case": "inclusive-cache",
+      "pending_reservation": "5c81ade9-f1d4-491c-9457-38226f90c98f",
+      "receipts": [
+        {
+          "invocation": "invocation-1",
+          "attempt": "attempt-invocation-1",
+          "receipt": "provider-receipt-1",
+          "final": true,
+          "provider_counts": {
+            "input_total": "600",
+            "cache_read_included": "100",
+            "output": "200"
+          },
+          "physical": "800",
+          "included": "800",
+          "billable": "0",
+          "breakdown": {
+            "ordinary_input": "500",
+            "cached_input": "100",
+            "output": "200"
+          },
+          "fact_id": "provider-receipt-1",
+          "revision_id": "949aed4a-4bd8-4eb5-9c54-5b0b1a91607f",
+          "position": {
+            "windowId": "029a8839-42d2-4330-947a-ad81d19d53e1",
+            "partition": "ai/covered",
+            "sequence": "1",
+            "digest": "d99d5e7bc41eb322b69ffbfd84bfd76f42142205801fc1f39b9046b3dd90a69c"
+          }
+        },
+        {
+          "invocation": "invocation-2",
+          "attempt": "attempt-invocation-2",
+          "receipt": "provider-receipt-2",
+          "final": true,
+          "provider_counts": {
+            "input_total": "600",
+            "cache_read_included": "100",
+            "output": "200"
+          },
+          "physical": "800",
+          "included": "800",
+          "billable": "0",
+          "breakdown": {
+            "ordinary_input": "500",
+            "cached_input": "100",
+            "output": "200"
+          },
+          "fact_id": "provider-receipt-2",
+          "revision_id": "13089ca3-95a0-468c-a22d-556f309035c3",
+          "position": {
+            "windowId": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+            "partition": "ai/main",
+            "sequence": "1",
+            "digest": "76e7ab6d68b2c4e0ed7fbb5adfcbc665bd9c5a248195bc333559e13ffb126a01"
+          }
+        }
+      ]
+    },
+    "E4.3": {
+      "case": "two-acts",
+      "lesson": {
+        "order": "lesson-order",
+        "act": "act-1",
+        "minutes": "45",
+        "basis": "lesson-order",
+        "meter": "tutor.seconds@v1",
+        "seconds": "2700",
+        "revision_id": "1bcb9dcd-f8dd-4fbf-8a28-51a03c929b98",
+        "position": {
+          "windowId": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+          "partition": "orders/main",
+          "sequence": "1",
+          "digest": "4d6eb07dc2a73de142c5d3b964514ebeaf8723ef26c84b63bc7776da64ae168f"
+        }
+      },
+      "fixed": {
+        "order": "report-order",
+        "act": "act-2",
+        "basis": "report-order",
+        "component": "fixed",
+        "occurrence": "accepted-report-1",
+        "position": {
+          "windowId": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+          "partition": "orders/main",
+          "sequence": "2",
+          "digest": "bf23d009f0ec71194ad4cd619d5a814df4f4635aa3c89c7562932cacad02c13e"
+        }
+      }
+    },
+    "gauge": {
+      "initial": {
+        "byte_seconds": "2899102924800.000000",
+        "time_weighted_avg": "16106127360",
+        "peak": "32212254720",
+        "latest": "5368709120"
+      },
+      "corrected": {
+        "byte_seconds": "1932735283200.000000",
+        "time_weighted_avg": "10737418240",
+        "peak": "16106127360",
+        "latest": "5368709120"
+      },
+      "revision_id": "e7e6086e-f706-4614-9326-5245dfc48a3a"
+    },
+    "input_ledger": [
+      {
+        "window_id": "029a8839-42d2-4330-947a-ad81d19d53e1",
+        "input_partition": "ai/covered",
+        "source_seq": "1",
+        "source_ref": {
+          "type": "source",
+          "namespace": "fixture",
+          "external_id": "ai-receipts"
+        },
+        "input_digest": "d99d5e7bc41eb322b69ffbfd84bfd76f42142205801fc1f39b9046b3dd90a69c",
+        "fact_revision_id": "949aed4a-4bd8-4eb5-9c54-5b0b1a91607f",
+        "gauge_sample_id": null,
+        "outcome": "usage"
+      },
+      {
+        "window_id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+        "input_partition": "ai/main",
+        "source_seq": "1",
+        "source_ref": {
+          "type": "source",
+          "namespace": "fixture",
+          "external_id": "ai-receipts"
+        },
+        "input_digest": "76e7ab6d68b2c4e0ed7fbb5adfcbc665bd9c5a248195bc333559e13ffb126a01",
+        "fact_revision_id": "13089ca3-95a0-468c-a22d-556f309035c3",
+        "gauge_sample_id": null,
+        "outcome": "usage"
+      },
+      {
+        "window_id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+        "input_partition": "orders/main",
+        "source_seq": "1",
+        "source_ref": {
+          "type": "source",
+          "namespace": "fixture",
+          "external_id": "accepted-work"
+        },
+        "input_digest": "4d6eb07dc2a73de142c5d3b964514ebeaf8723ef26c84b63bc7776da64ae168f",
+        "fact_revision_id": "1bcb9dcd-f8dd-4fbf-8a28-51a03c929b98",
+        "gauge_sample_id": null,
+        "outcome": "usage"
+      },
+      {
+        "window_id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+        "input_partition": "orders/main",
+        "source_seq": "2",
+        "source_ref": {
+          "type": "source",
+          "namespace": "fixture",
+          "external_id": "accepted-work"
+        },
+        "input_digest": "bf23d009f0ec71194ad4cd619d5a814df4f4635aa3c89c7562932cacad02c13e",
+        "fact_revision_id": null,
+        "gauge_sample_id": null,
+        "outcome": "no_usage:fixed-occurrence-accepted-report-1"
+      },
+      {
+        "window_id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+        "input_partition": "seats/main",
+        "source_seq": "1",
+        "source_ref": {
+          "type": "source",
+          "namespace": "fixture",
+          "external_id": "school-seats"
+        },
+        "input_digest": "86931b24f88dd6ec9d60be31c6312af77210f96568e3486ea79ab35eeaf3f9b3",
+        "fact_revision_id": null,
+        "gauge_sample_id": null,
+        "outcome": "no_usage:seat-acquired"
+      },
+      {
+        "window_id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+        "input_partition": "seats/main",
+        "source_seq": "2",
+        "source_ref": {
+          "type": "source",
+          "namespace": "fixture",
+          "external_id": "school-seats"
+        },
+        "input_digest": "a0bcf05ae65e186b8d6dc16a45cfc8256940496995c5497f8fbc4874823b99df",
+        "fact_revision_id": null,
+        "gauge_sample_id": null,
+        "outcome": "no_usage:seat-released"
+      },
+      {
+        "window_id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+        "input_partition": "seats/main",
+        "source_seq": "3",
+        "source_ref": {
+          "type": "source",
+          "namespace": "fixture",
+          "external_id": "school-seats"
+        },
+        "input_digest": "6d3d0f9568fec0c8b7c2cea70e348aa355fcc4adb8b23de209a73949c50d39a6",
+        "fact_revision_id": null,
+        "gauge_sample_id": null,
+        "outcome": "no_usage:seat-acquired"
+      },
+      {
+        "window_id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+        "input_partition": "storage/main",
+        "source_seq": "1",
+        "source_ref": {
+          "type": "source",
+          "namespace": "fixture",
+          "external_id": "storage"
+        },
+        "input_digest": "aaa7d26c42721d773913d51d784a6bc362995f4481c608c59ab4abe62526060c",
+        "fact_revision_id": null,
+        "gauge_sample_id": "7e1f83f8-4958-478a-a3b2-65cce1df342a",
+        "outcome": "gauge"
+      },
+      {
+        "window_id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+        "input_partition": "storage/main",
+        "source_seq": "2",
+        "source_ref": {
+          "type": "source",
+          "namespace": "fixture",
+          "external_id": "storage"
+        },
+        "input_digest": "25ff60c3fd92fd5a4758c8c479b58e0e0b2df83456df5ab870ebbed7942af091",
+        "fact_revision_id": null,
+        "gauge_sample_id": "bfccf9c8-1688-43ec-83ca-51c3502c20af",
+        "outcome": "gauge"
+      },
+      {
+        "window_id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+        "input_partition": "storage/main",
+        "source_seq": "3",
+        "source_ref": {
+          "type": "source",
+          "namespace": "fixture",
+          "external_id": "storage"
+        },
+        "input_digest": "fe659473d5cb60ca65aaf634d7ef83b797ce330cc8601eaa0a0d4499e7c5d6ac",
+        "fact_revision_id": null,
+        "gauge_sample_id": "8d2def75-dc79-4fb2-b552-25fa54f7e927",
+        "outcome": "gauge"
+      },
+      {
+        "window_id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+        "input_partition": "storage/main",
+        "source_seq": "4",
+        "source_ref": {
+          "type": "source",
+          "namespace": "fixture",
+          "external_id": "storage"
+        },
+        "input_digest": "2164bc2e184049e0be822d06ddb1e5225a31841ff0815a2ea9c81e487d4141ff",
+        "fact_revision_id": null,
+        "gauge_sample_id": "d479765f-588a-4dcb-ab7a-911fd4e51936",
+        "outcome": "gauge"
+      }
+    ],
+    "manifests": {
+      "covered": {
+        "digest": "3b242cce0f7b2c8e33c5125647427fa5d32804dd2e2452901ee8695c860710d8",
+        "payload": {
+          "billium_source_ref": {
+            "external_id": "e44-feed",
+            "namespace": "fixture",
+            "type": "source"
+          },
+          "bills_count": "0",
+          "effective_revisions_digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "environment": "test",
+          "export_partition": "e44",
+          "generation": 1,
+          "input_count": "1",
+          "inputs": [
+            {
+              "count": "1",
+              "digest": "7ce6e76b259e5c990603b2a0e21bc4a44701a5e68727dd4ba2755883b5595eba",
+              "first_seq": "1",
+              "input_partition": "ai/covered",
+              "last_seq": "1",
+              "repair_ref": null,
+              "source_ref": {
+                "external_id": "ai-receipts",
+                "namespace": "fixture",
+                "type": "source"
+              },
+              "watermark": "2026-11-30T23:46:00.000000Z"
+            }
+          ],
+          "out_through": "0",
+          "outbox_digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "period_ref": "covered",
+          "prior_digest": null,
+          "schema": "tariffler.window-manifest.v1",
+          "seller_ref": {
+            "external_id": "e44",
+            "namespace": "fixture",
+            "type": "seller"
+          },
+          "space_id": "3a5a2c88-7c1f-4969-b520-f4625c72de39",
+          "watermark": "2026-11-30T23:46:00.000000Z",
+          "window_end": "2026-11-30T23:46:00.000000Z",
+          "window_id": "029a8839-42d2-4330-947a-ad81d19d53e1",
+          "window_start": "2026-11-30T23:45:00.000000Z",
+          "zero_billable": true
+        }
+      },
+      "empty": {
+        "digest": "acce8bd4cc04d8186e88274af4a1975c0cef516b0462b28ed01c1bbf728a8c3f",
+        "payload": {
+          "billium_source_ref": {
+            "external_id": "e44-feed",
+            "namespace": "fixture",
+            "type": "source"
+          },
+          "bills_count": "0",
+          "effective_revisions_digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "environment": "test",
+          "export_partition": "e44",
+          "generation": 1,
+          "input_count": "0",
+          "inputs": [
+            {
+              "count": "0",
+              "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+              "first_seq": null,
+              "input_partition": "idle/empty",
+              "last_seq": null,
+              "repair_ref": null,
+              "source_ref": {
+                "external_id": "idle",
+                "namespace": "fixture",
+                "type": "source"
+              },
+              "watermark": "2026-11-30T23:46:00.000000Z"
+            }
+          ],
+          "out_through": "0",
+          "outbox_digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "period_ref": "empty",
+          "prior_digest": null,
+          "schema": "tariffler.window-manifest.v1",
+          "seller_ref": {
+            "external_id": "e44",
+            "namespace": "fixture",
+            "type": "seller"
+          },
+          "space_id": "3a5a2c88-7c1f-4969-b520-f4625c72de39",
+          "watermark": "2026-11-30T23:46:00.000000Z",
+          "window_end": "2026-11-30T23:46:00.000000Z",
+          "window_id": "9e735bc4-9350-45c4-921f-919238cefe46",
+          "window_start": "2026-11-30T23:45:00.000000Z",
+          "zero_billable": true
+        }
+      },
+      "mixed": [
+        {
+          "digest": "33e1c8d08e9da5db9fcd2376a531bc485602b974cdbbeacbe6c88ff2d81e67c2",
+          "payload": {
+            "billium_source_ref": {
+              "external_id": "e44-feed",
+              "namespace": "fixture",
+              "type": "source"
+            },
+            "bills_count": "2",
+            "effective_revisions_digest": "4180acb9cfd72556d60e49c6eb27f5bee5327dac5b4ffa0e6da011a8f67996f1",
+            "environment": "test",
+            "export_partition": "e44",
+            "generation": 1,
+            "input_count": "9",
+            "inputs": [
+              {
+                "count": "1",
+                "digest": "b6f4b5b3014ea1872ffeb695d87cade93b9bc4052e51449a5f9156d31f618c93",
+                "first_seq": "1",
+                "input_partition": "ai/main",
+                "last_seq": "1",
+                "repair_ref": null,
+                "source_ref": {
+                  "external_id": "ai-receipts",
+                  "namespace": "fixture",
+                  "type": "source"
+                },
+                "watermark": "2026-11-30T23:49:00.000000Z"
+              },
+              {
+                "count": "0",
+                "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                "first_seq": null,
+                "input_partition": "idle/main",
+                "last_seq": null,
+                "repair_ref": null,
+                "source_ref": {
+                  "external_id": "idle",
+                  "namespace": "fixture",
+                  "type": "source"
+                },
+                "watermark": "2026-11-30T23:49:00.000000Z"
+              },
+              {
+                "count": "2",
+                "digest": "c3d34db67b67316b9907c01e830a5ffc8bebc30048be1fd5a33eda25c1e4b42e",
+                "first_seq": "1",
+                "input_partition": "orders/main",
+                "last_seq": "2",
+                "repair_ref": null,
+                "source_ref": {
+                  "external_id": "accepted-work",
+                  "namespace": "fixture",
+                  "type": "source"
+                },
+                "watermark": "2026-11-30T23:49:00.000000Z"
+              },
+              {
+                "count": "3",
+                "digest": "0ada1ab500b94f9d867a5655c3919654efdb7a5c96392c9d8bf4fd96390bfe09",
+                "first_seq": "1",
+                "input_partition": "seats/main",
+                "last_seq": "3",
+                "repair_ref": {
+                  "external_id": "seat-release-redelivery",
+                  "namespace": "fixture",
+                  "type": "repair"
+                },
+                "source_ref": {
+                  "external_id": "school-seats",
+                  "namespace": "fixture",
+                  "type": "source"
+                },
+                "watermark": "2026-11-30T23:49:00.000000Z"
+              },
+              {
+                "count": "3",
+                "digest": "4dee45a7d575e9129322535dc9918d09d5371233f05a04387564e6b00c9b7de9",
+                "first_seq": "1",
+                "input_partition": "storage/main",
+                "last_seq": "3",
+                "repair_ref": null,
+                "source_ref": {
+                  "external_id": "storage",
+                  "namespace": "fixture",
+                  "type": "source"
+                },
+                "watermark": "2026-11-30T23:49:00.000000Z"
+              }
+            ],
+            "out_through": "2",
+            "outbox_digest": "b406b907ad077a1083a96f6d99cd3c4807d00da8efde14edba111f10ab30b088",
+            "period_ref": "mixed",
+            "prior_digest": null,
+            "schema": "tariffler.window-manifest.v1",
+            "seller_ref": {
+              "external_id": "e44",
+              "namespace": "fixture",
+              "type": "seller"
+            },
+            "series_revision_digest": "65b9bbc5cf5b0181aede1970a68e0f1791699bd459e653771ce0fbbf52b79829",
+            "space_id": "3a5a2c88-7c1f-4969-b520-f4625c72de39",
+            "watermark": "2026-11-30T23:49:00.000000Z",
+            "window_end": "2026-11-30T23:49:00.000000Z",
+            "window_id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+            "window_start": "2026-11-30T23:46:00.000000Z",
+            "zero_billable": false
+          }
+        },
+        {
+          "digest": "2b3159b32c29a4434c0bd5e81be529e8c55733833f0381e935ab6ee888b41786",
+          "payload": {
+            "billium_source_ref": {
+              "external_id": "e44-feed",
+              "namespace": "fixture",
+              "type": "source"
+            },
+            "bills_count": "2",
+            "effective_revisions_digest": "bf3eceaec7f2678390d52f8cb53bf438e5f61eb164d26a1ddb222a75ec8bfa70",
+            "environment": "test",
+            "export_partition": "e44",
+            "generation": 2,
+            "input_count": "10",
+            "inputs": [
+              {
+                "count": "1",
+                "digest": "b6f4b5b3014ea1872ffeb695d87cade93b9bc4052e51449a5f9156d31f618c93",
+                "first_seq": "1",
+                "input_partition": "ai/main",
+                "last_seq": "1",
+                "repair_ref": null,
+                "source_ref": {
+                  "external_id": "ai-receipts",
+                  "namespace": "fixture",
+                  "type": "source"
+                },
+                "watermark": "2026-11-30T23:49:00.000000Z"
+              },
+              {
+                "count": "0",
+                "digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+                "first_seq": null,
+                "input_partition": "idle/main",
+                "last_seq": null,
+                "repair_ref": null,
+                "source_ref": {
+                  "external_id": "idle",
+                  "namespace": "fixture",
+                  "type": "source"
+                },
+                "watermark": "2026-11-30T23:49:00.000000Z"
+              },
+              {
+                "count": "2",
+                "digest": "c3d34db67b67316b9907c01e830a5ffc8bebc30048be1fd5a33eda25c1e4b42e",
+                "first_seq": "1",
+                "input_partition": "orders/main",
+                "last_seq": "2",
+                "repair_ref": null,
+                "source_ref": {
+                  "external_id": "accepted-work",
+                  "namespace": "fixture",
+                  "type": "source"
+                },
+                "watermark": "2026-11-30T23:49:00.000000Z"
+              },
+              {
+                "count": "3",
+                "digest": "0ada1ab500b94f9d867a5655c3919654efdb7a5c96392c9d8bf4fd96390bfe09",
+                "first_seq": "1",
+                "input_partition": "seats/main",
+                "last_seq": "3",
+                "repair_ref": null,
+                "source_ref": {
+                  "external_id": "school-seats",
+                  "namespace": "fixture",
+                  "type": "source"
+                },
+                "watermark": "2026-11-30T23:49:00.000000Z"
+              },
+              {
+                "count": "4",
+                "digest": "450b34b661d1c72a0cd926cce7b2e89438102e42a2eb68ba6fe698c6cc1afc41",
+                "first_seq": "1",
+                "input_partition": "storage/main",
+                "last_seq": "4",
+                "repair_ref": {
+                  "external_id": "late-storage-sample",
+                  "namespace": "fixture",
+                  "type": "repair"
+                },
+                "source_ref": {
+                  "external_id": "storage",
+                  "namespace": "fixture",
+                  "type": "source"
+                },
+                "watermark": "2026-11-30T23:49:00.000000Z"
+              }
+            ],
+            "out_through": "3",
+            "outbox_digest": "33f20648294a8f2df27e018e37550f9be2c318e933503861dd4a70186303219d",
+            "period_ref": "mixed",
+            "prior_digest": "33e1c8d08e9da5db9fcd2376a531bc485602b974cdbbeacbe6c88ff2d81e67c2",
+            "schema": "tariffler.window-manifest.v1",
+            "seller_ref": {
+              "external_id": "e44",
+              "namespace": "fixture",
+              "type": "seller"
+            },
+            "series_revision_digest": "70d7ed2ebfa7f347447109116850d0860e82ebb7d5b0b513fc489422c7ab5902",
+            "space_id": "3a5a2c88-7c1f-4969-b520-f4625c72de39",
+            "watermark": "2026-11-30T23:49:00.000000Z",
+            "window_end": "2026-11-30T23:49:00.000000Z",
+            "window_id": "42ae028b-12eb-48d9-8a0b-ca972f31b248",
+            "window_start": "2026-11-30T23:46:00.000000Z",
+            "zero_billable": false
+          }
+        }
+      ]
+    },
+    "outbox": [
+      {
+        "id": "fc5433b1-bcb5-4617-9b2c-e54625505c97",
+        "digest": "c4146a0eefce94647279212c2143b48aeb41a9aafd4ebc646f1ad49325d709cb",
+        "payload": {
+          "category": {
+            "external_id": "tutor.seconds",
+            "namespace": "fixture",
+            "type": "component"
+          },
+          "commercial_basis": {
+            "external_id": "lesson-order",
+            "namespace": "fixture",
+            "type": "basis"
+          },
+          "commercial_mapping": {
+            "agreementRef": {
+              "external_id": "lesson-order",
+              "namespace": "fixture",
+              "type": "agreement"
+            },
+            "agreementRevision": "v1",
+            "billingAccountRef": {
+              "external_id": "lesson",
+              "namespace": "fixture",
+              "type": "account"
+            },
+            "componentRef": {
+              "external_id": "tutor.seconds",
+              "namespace": "fixture",
+              "type": "component"
+            },
+            "consentValid": "[\"2026-11-01 00:00:00+00\",)",
+            "customerRef": {
+              "external_id": "lesson",
+              "namespace": "fixture",
+              "type": "payer"
+            },
+            "mappingRef": {
+              "external_id": "lesson-order",
+              "namespace": "fixture",
+              "type": "mapping"
+            },
+            "periodEnd": "2026-11-30 23:49:00+00",
+            "periodRef": "mixed",
+            "periodStart": "2026-11-30 23:46:00+00",
+            "priceRef": {
+              "external_id": "lesson-v1",
+              "namespace": "fixture",
+              "type": "price"
+            },
+            "routeVersion": "v1",
+            "subjectRef": {
+              "external_id": "B",
+              "namespace": "fixture",
+              "type": "school"
+            }
+          },
+          "evidence_ref": {
+            "external_id": "act-1",
+            "namespace": "fixture",
+            "type": "acceptance"
+          },
+          "export_revision": "1",
+          "fact_id": "944bd0b4ae757f8767f14391ca4e5c56c9d481be17e5131819ade68ca986dc6c",
+          "from": "2026-11-30T23:46:00.000000Z",
+          "line_key": "944bd0b4ae757f8767f14391ca4e5c56c9d481be17e5131819ade68ca986dc6c",
+          "mapping_ref": "{\"external_id\":\"lesson-order\",\"namespace\":\"fixture\",\"type\":\"mapping\"}",
+          "meter": "f007063f-74c0-48b4-b156-c377a55ac456",
+          "operation": "lesson-order",
+          "out_seq": "1",
+          "predecessor_digest": null,
+          "quantity": "2700",
+          "schema": "tariffler.billable-line.v1",
+          "source": {
+            "external_id": "accepted-work",
+            "namespace": "fixture",
+            "type": "source"
+          },
+          "space": "3a5a2c88-7c1f-4969-b520-f4625c72de39",
+          "unit": "second",
+          "until": "2026-11-30T23:46:01.000000Z",
+          "usage_fact_id": "act-1",
+          "usage_revision_id": "1bcb9dcd-f8dd-4fbf-8a28-51a03c929b98",
+          "window_id": "42ae028b-12eb-48d9-8a0b-ca972f31b248"
+        }
+      },
+      {
+        "id": "49c5b5c5-082f-4af0-af77-ea27b214e164",
+        "digest": "314a8682be42ebb078b6bbfd7256d26f0ed26e5b5dd147aa41323b17962b4be8",
+        "payload": {
+          "category": {
+            "external_id": "storage",
+            "namespace": "fixture",
+            "type": "component"
+          },
+          "commercial_basis": {
+            "external_id": "storage-original",
+            "namespace": "fixture",
+            "type": "basis"
+          },
+          "commercial_mapping": {
+            "agreementRef": {
+              "external_id": "storage-original",
+              "namespace": "fixture",
+              "type": "agreement"
+            },
+            "agreementRevision": "v1",
+            "billingAccountRef": {
+              "external_id": "storage-original",
+              "namespace": "fixture",
+              "type": "account"
+            },
+            "componentRef": {
+              "external_id": "storage",
+              "namespace": "fixture",
+              "type": "component"
+            },
+            "consentValid": "[\"2026-11-01 00:00:00+00\",)",
+            "customerRef": {
+              "external_id": "storage-original",
+              "namespace": "fixture",
+              "type": "payer"
+            },
+            "mappingRef": {
+              "external_id": "storage-original",
+              "namespace": "fixture",
+              "type": "mapping"
+            },
+            "periodEnd": "2026-11-30 23:49:00+00",
+            "periodRef": "mixed",
+            "periodStart": "2026-11-30 23:46:00+00",
+            "priceRef": {
+              "external_id": "storage-v1",
+              "namespace": "fixture",
+              "type": "price"
+            },
+            "routeVersion": "v1",
+            "subjectRef": {
+              "external_id": "B",
+              "namespace": "fixture",
+              "type": "school"
+            }
+          },
+          "evidence_ref": {
+            "external_id": "storage",
+            "namespace": "fixture",
+            "type": "series"
+          },
+          "export_revision": "1",
+          "fact_id": "5b0b8211679a776d73b72270c691661b1ee081d2d234f02668a879f1cc8746bd",
+          "from": "2026-11-30T23:46:00.000000Z",
+          "line_key": "5b0b8211679a776d73b72270c691661b1ee081d2d234f02668a879f1cc8746bd",
+          "mapping_ref": "{\"external_id\":\"storage-original\",\"namespace\":\"fixture\",\"type\":\"mapping\"}",
+          "meter": "1a7d2be5-32d0-45f1-8853-fe876d5b2a7c",
+          "operation": "storage-gauge/9688aa76fa2be6662cd239307af5e96f43108e3add49bf14483672a59602302f",
+          "out_seq": "2",
+          "predecessor_digest": null,
+          "quantity": "16106127360",
+          "schema": "tariffler.billable-line.v1",
+          "source": {
+            "external_id": "storage",
+            "namespace": "fixture",
+            "type": "source"
+          },
+          "space": "3a5a2c88-7c1f-4969-b520-f4625c72de39",
+          "unit": "byte",
+          "until": "2026-11-30T23:49:00.000000Z",
+          "usage_fact_id": "storage-gauge/9688aa76fa2be6662cd239307af5e96f43108e3add49bf14483672a59602302f",
+          "usage_revision_id": "a5ded0d1-5b34-47e6-9ac9-bea917a89e3d",
+          "window_id": "42ae028b-12eb-48d9-8a0b-ca972f31b248"
+        }
+      },
+      {
+        "id": "cd4ddc07-704f-4ca6-bef4-7e26a514dc24",
+        "digest": "be3e87cf32ff537b04b81221886b88ba65e841d24c2d51f98fc27bf1d187b40b",
+        "payload": {
+          "category": {
+            "external_id": "storage",
+            "namespace": "fixture",
+            "type": "component"
+          },
+          "commercial_basis": {
+            "external_id": "storage-original",
+            "namespace": "fixture",
+            "type": "basis"
+          },
+          "commercial_mapping": {
+            "agreementRef": {
+              "external_id": "storage-original",
+              "namespace": "fixture",
+              "type": "agreement"
+            },
+            "agreementRevision": "v1",
+            "billingAccountRef": {
+              "external_id": "storage-original",
+              "namespace": "fixture",
+              "type": "account"
+            },
+            "componentRef": {
+              "external_id": "storage",
+              "namespace": "fixture",
+              "type": "component"
+            },
+            "consentValid": "[\"2026-11-01 00:00:00+00\",)",
+            "customerRef": {
+              "external_id": "storage-original",
+              "namespace": "fixture",
+              "type": "payer"
+            },
+            "mappingRef": {
+              "external_id": "storage-original",
+              "namespace": "fixture",
+              "type": "mapping"
+            },
+            "periodEnd": "2026-11-30 23:49:00+00",
+            "periodRef": "mixed",
+            "periodStart": "2026-11-30 23:46:00+00",
+            "priceRef": {
+              "external_id": "storage-v1",
+              "namespace": "fixture",
+              "type": "price"
+            },
+            "routeVersion": "v1",
+            "subjectRef": {
+              "external_id": "B",
+              "namespace": "fixture",
+              "type": "school"
+            }
+          },
+          "evidence_ref": {
+            "external_id": "storage",
+            "namespace": "fixture",
+            "type": "series"
+          },
+          "export_revision": "2",
+          "fact_id": "5b0b8211679a776d73b72270c691661b1ee081d2d234f02668a879f1cc8746bd",
+          "from": "2026-11-30T23:46:00.000000Z",
+          "line_key": "5b0b8211679a776d73b72270c691661b1ee081d2d234f02668a879f1cc8746bd",
+          "mapping_ref": "{\"external_id\":\"storage-original\",\"namespace\":\"fixture\",\"type\":\"mapping\"}",
+          "meter": "1a7d2be5-32d0-45f1-8853-fe876d5b2a7c",
+          "operation": "storage-gauge/9688aa76fa2be6662cd239307af5e96f43108e3add49bf14483672a59602302f",
+          "out_seq": "3",
+          "predecessor_digest": "314a8682be42ebb078b6bbfd7256d26f0ed26e5b5dd147aa41323b17962b4be8",
+          "quantity": "10737418240",
+          "schema": "tariffler.billable-line.v1",
+          "source": {
+            "external_id": "storage",
+            "namespace": "fixture",
+            "type": "source"
+          },
+          "space": "3a5a2c88-7c1f-4969-b520-f4625c72de39",
+          "unit": "byte",
+          "until": "2026-11-30T23:49:00.000000Z",
+          "usage_fact_id": "storage-gauge/9688aa76fa2be6662cd239307af5e96f43108e3add49bf14483672a59602302f",
+          "usage_revision_id": "e7e6086e-f706-4614-9326-5245dfc48a3a",
+          "window_id": "42ae028b-12eb-48d9-8a0b-ca972f31b248"
+        }
+      }
+    ]
+  },
+  "E4.3_funded_grant_schedule": {
+    "occurrences": 12,
+    "boundary_available": [
+      "100",
+      "120"
+    ],
+    "basis_before_after": [
+      "annual-v1",
+      "annual-v2"
+    ],
+    "funding_confirmation": {
+      "externalId": "annual",
+      "namespace": "fixture",
+      "type": "schedule"
+    },
+    "grants": [
+      {
+        "occurrence": "ec97bc3a73bd231dbc6446e4e0d0ee9ec58911de1d534ecaae3d80e53ad109aa",
+        "grant_id": "34639ee2-3f44-4f1c-8b5b-f6cceb218d9f",
+        "agreement_revision": "v1",
+        "quantity": "100",
+        "starts_at": "2026-01-01 00:00:00+00",
+        "expires_at": "2026-02-01 00:00:00+00"
+      },
+      {
+        "occurrence": "33e6b9267bb466e65914fdc1d559b6275cd3525bad6e6fb2032fe159b53c30aa",
+        "grant_id": "8dc1e32b-39fc-4626-b8a4-c8195fdd1a52",
+        "agreement_revision": "v1",
+        "quantity": "100",
+        "starts_at": "2026-02-01 00:00:00+00",
+        "expires_at": "2026-03-01 00:00:00+00"
+      },
+      {
+        "occurrence": "9bc5d6583349c90f231a61a576090c43e0cf1d6707b5248d934a41e3293ab3e5",
+        "grant_id": "a5b285d5-c791-4c98-88ed-9810748e1dfc",
+        "agreement_revision": "v1",
+        "quantity": "100",
+        "starts_at": "2026-03-01 00:00:00+00",
+        "expires_at": "2026-04-01 00:00:00+00"
+      },
+      {
+        "occurrence": "5faec60194e656af5da08f6c9e600e3c7d9c9fc21b91f3ac6ba7d5c73778780a",
+        "grant_id": "c60c7815-54b4-47d6-9ad1-46201eac6445",
+        "agreement_revision": "v1",
+        "quantity": "100",
+        "starts_at": "2026-04-01 00:00:00+00",
+        "expires_at": "2026-05-01 00:00:00+00"
+      },
+      {
+        "occurrence": "93d801580eecd6edd4b3581f677c094f6f797818a39b1e423908e4e5364e7f0e",
+        "grant_id": "3b97432a-a888-4b8a-b0d7-81813f7276e3",
+        "agreement_revision": "v1",
+        "quantity": "100",
+        "starts_at": "2026-05-01 00:00:00+00",
+        "expires_at": "2026-06-01 00:00:00+00"
+      },
+      {
+        "occurrence": "ac81376513900368778d46e8a5f2a58330273e33809053190631f3616beef4d3",
+        "grant_id": "7b5518d4-1766-473f-bcf2-29f32308c802",
+        "agreement_revision": "v1",
+        "quantity": "100",
+        "starts_at": "2026-06-01 00:00:00+00",
+        "expires_at": "2026-07-01 00:00:00+00"
+      },
+      {
+        "occurrence": "eb98dc7d78c7f7644ccd6ca0049bcb7aa007edf414aca2edff571cdbf4fabdfe",
+        "grant_id": "71838110-7223-40c7-bb5e-f0aff8c6f9cc",
+        "agreement_revision": "v2",
+        "quantity": "120",
+        "starts_at": "2026-07-01 00:00:00+00",
+        "expires_at": "2026-08-01 00:00:00+00"
+      },
+      {
+        "occurrence": "2fd55b2848bfc270711181d87cefc20173e6dc21732fd6c2e999bc23faf31110",
+        "grant_id": "67f94625-de99-49e5-bdc7-1d7d8d5220ab",
+        "agreement_revision": "v2",
+        "quantity": "120",
+        "starts_at": "2026-08-01 00:00:00+00",
+        "expires_at": "2026-09-01 00:00:00+00"
+      },
+      {
+        "occurrence": "092760223d1bad120bc743bf545e0a55313b495fd90e8f8838a35dbc992d99e7",
+        "grant_id": "d520dc69-878a-402f-bf3c-a6db10542f23",
+        "agreement_revision": "v2",
+        "quantity": "120",
+        "starts_at": "2026-09-01 00:00:00+00",
+        "expires_at": "2026-10-01 00:00:00+00"
+      },
+      {
+        "occurrence": "f481e2aaf6bbdc45b0ec13ff0ea27197263ad57b22958a5d3e338ef136663603",
+        "grant_id": "f14b1a56-34ec-491d-b02c-2013b6dbbc79",
+        "agreement_revision": "v2",
+        "quantity": "120",
+        "starts_at": "2026-10-01 00:00:00+00",
+        "expires_at": "2026-11-01 00:00:00+00"
+      },
+      {
+        "occurrence": "1f31ea6659c9ef7f2a7414c06dbdd54f5ab2d6a3d9efcb46df380106a67554f0",
+        "grant_id": "dc1736ce-fc3a-4709-9f63-3bce45b0edb7",
+        "agreement_revision": "v2",
+        "quantity": "120",
+        "starts_at": "2026-11-01 00:00:00+00",
+        "expires_at": "2026-12-01 00:00:00+00"
+      },
+      {
+        "occurrence": "0d34c9739ab75cf8da0e22a0a909333dedf74ddcb6605be303c12574b75ac9cb",
+        "grant_id": "e2cf300b-3236-4bde-9f0a-068a4a1a7ae6",
+        "agreement_revision": "v2",
+        "quantity": "120",
+        "starts_at": "2026-12-01 00:00:00+00",
+        "expires_at": "2027-01-01 00:00:00+00"
+      }
+    ]
+  }
+}
