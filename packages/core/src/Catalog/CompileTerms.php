@@ -66,7 +66,10 @@ final readonly class CompileTerms
             if ($handler->id() !== $term->handlerId || $handler->version() !== $term->handlerVersion) {
                 throw new InvalidArgumentException('Evaluator identity does not match the registered handler key.');
             }
-            $handler->validate($term->params, $term->schemaVersion);
+            // termView checked the stored JSON. Decode a separate object graph for the evaluator.
+            /** @var array<string, mixed> $validationParams */
+            $validationParams = $row->params_json === null ? [] : (array) json_decode($row->params_json, flags: JSON_THROW_ON_ERROR);
+            $handler->validate($validationParams, $term->schemaVersion);
 
             $terms[$term->featureKey] = $term;
             $digest->{$term->featureKey} = [

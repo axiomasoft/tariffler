@@ -35,6 +35,7 @@ final readonly class PublishPlanVersion
                     throw new CatalogRejection('stale_revision');
                 }
 
+                $versionId = $version->id;
                 $compiled = $this->compiler->compile($database, $spaceId, $versionId, $version->base_version_id);
                 $inherited = [];
                 foreach ($compiled['terms'] as $term) {

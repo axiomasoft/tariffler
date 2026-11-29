@@ -26,6 +26,7 @@ use Tariffler\Core\Catalog\RetirePlanVersion;
 use Tariffler\Core\Catalog\SetOverride;
 use Tariffler\Core\Contracts\FeatureEvaluator;
 use Tariffler\Core\Data\AdminProof;
+use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\CatalogResult;
 use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Database\CentralConnection;
@@ -207,6 +208,20 @@ final class CatalogPostgresTest extends TestCase
             ->update(['retired_at' => '2026-12-01']));
         $this->assertSqlState('55000', fn () => $this->database->table('trf_features')->where('id', $journal)
             ->update(['handler_version' => '2']));
+    }
+
+    public function test_publication_accepts_an_uppercase_version_uuid_with_own_terms(): void
+    {
+        $journal = $this->seedFeature('journal');
+        $draft = $this->draft(1, self::V1, terms: [
+            'journal' => ['featureId' => $journal, 'ruleState' => RuleState::Enabled],
+        ]);
+
+        $result = $this->publish(strtoupper($draft), 'publish-uppercase');
+
+        self::assertSame(1, $result->policyEpoch, $result->rejection ?? '');
+        self::assertSame($draft, $result->resultRef);
+        self::assertSame($draft, $this->store->terms(self::SPACE, $draft)['journal']->originVersionId);
     }
 
     public function test_repeatable_read_editor_cannot_change_feature_after_first_publication(): void
@@ -547,6 +562,53 @@ final class CatalogPostgresTest extends TestCase
         self::assertSame(['values' => [1e20, 0.125, '100000000000000000001']], $this->store->termView($inherited)->params);
         self::assertSame($draft, $inherited->origin_version_id);
         self::assertSame($this->versionRow($draft)->terms_digest, $this->versionRow($child)->terms_digest);
+    }
+
+    public function test_evaluator_validation_cannot_change_published_parameters_or_digest(): void
+    {
+        $evaluator = $this->createMock(FeatureEvaluator::class);
+        $evaluator->method('id')->willReturn('test.mutating');
+        $evaluator->method('version')->willReturn('1');
+        $evaluator->expects(self::exactly(2))->method('validate')->willReturnCallback(static function (array $params): void {
+            self::assertSame(1, $params['limits']->max);
+            $params['limits']->max = 2;
+        });
+        $extensions = $this->createStub(Extensions::class);
+        $extensions->method('handler')->willReturn($evaluator);
+        $this->app->instance(Extensions::class, $extensions);
+
+        $feature = $this->seedFeature('journal', handler: 'test.mutating');
+        $draft = $this->draft(1, self::V1, terms: [
+            'journal' => [
+                'featureId' => $feature,
+                'ruleState' => RuleState::Enabled,
+                'params' => ['limits' => (object) ['max' => 1, 'options' => (object) []]],
+                'schemaVersion' => '1',
+            ],
+        ]);
+        self::assertSame(1, $this->publish($draft, 'publish-source')->policyEpoch);
+
+        $source = $this->store->terms(self::SPACE, $draft)['journal'];
+        self::assertSame('{"limits":{"max":1,"options":{}}}', CanonicalJson::encode((object) $source->params));
+        $digest = CanonicalJson::digest(['digest_version' => 1, 'terms' => (object) ['journal' => [
+            'definition_version' => 1,
+            'kind' => 'boolean',
+            'rule_state' => 'enabled',
+            'limit_minor' => null,
+            'override_policy' => 'forbidden',
+            'origin_version_id' => $draft,
+            'handler_id' => 'test.mutating',
+            'handler_version' => '1',
+            'schema_version' => '1',
+            'params' => (object) $source->params,
+            'meter_policy_ref' => null,
+        ]]]);
+        self::assertSame($digest, $this->versionRow($draft)->terms_digest);
+
+        $child = $this->draft(2, self::V2, $draft);
+        self::assertSame(2, $this->publish($child, 'inherit-source')->policyEpoch);
+        self::assertEquals($source->params, $this->store->terms(self::SPACE, $child)['journal']->params);
+        self::assertSame($digest, $this->versionRow($child)->terms_digest);
     }
 
     public function test_sql_rejects_mismatched_feature_keys_cross_space_links_and_draft_bases(): void
