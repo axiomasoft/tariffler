@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tariffler\Core\Data;
 
 use InvalidArgumentException;
+use LogicException;
 use stdClass;
 
 /** @internal Digest format v1: RFC 8785 and SHA-256. */
@@ -119,28 +120,26 @@ final class CanonicalJson
         }
 
         $precision = ini_set('serialize_precision', '-1');
-        try {
-            $shortest = json_encode($value, JSON_THROW_ON_ERROR);
-        } finally {
-            if ($precision !== false) {
+        if ($precision === false) {
+            $shortest = self::shortestWithLockedPrecision($value);
+        } else {
+            try {
+                $shortest = json_encode($value, JSON_THROW_ON_ERROR);
+            } finally {
                 ini_set('serialize_precision', $precision);
             }
         }
 
-        if (! str_contains($shortest, 'e')) {
-            return $shortest;
-        }
-
-        [$coefficient, $exponent] = explode('e', $shortest, 2);
-        $exponent = (int) $exponent;
-        $coefficient = str_ends_with($coefficient, '.0') ? substr($coefficient, 0, -2) : $coefficient;
-        if ($exponent < -6 || $exponent >= 21) {
-            return $coefficient.'e'.($exponent >= 0 ? '+' : '').$exponent;
-        }
-
+        [$digits, $scale] = self::decimalParts($shortest);
         $sign = $value < 0 ? '-' : '';
-        $digits = str_replace('.', '', ltrim($coefficient, '-'));
-        $point = $exponent + 1;
+        $digits = ltrim($digits, '-');
+        $point = strlen($digits) + $scale;
+        $exponent = $point - 1;
+        if ($exponent < -6 || $exponent >= 21) {
+            $coefficient = strlen($digits) === 1 ? $digits : $digits[0].'.'.substr($digits, 1);
+
+            return $sign.$coefficient.'e'.($exponent >= 0 ? '+' : '').$exponent;
+        }
 
         if ($point <= 0) {
             return $sign.'0.'.str_repeat('0', -$point).$digits;
@@ -151,5 +150,32 @@ final class CanonicalJson
         }
 
         return $sign.substr($digits, 0, $point).'.'.substr($digits, $point);
+    }
+
+    private static function shortestWithLockedPrecision(float $value): string
+    {
+        $sign = $value < 0 ? '-' : '';
+        $magnitude = abs($value);
+
+        // Explicit scientific precision is locale-independent and needs at most 17 significant digits for binary64.
+        for ($places = 0; $places < 17; $places++) {
+            $candidate = sprintf('%.*e', $places, $magnitude);
+            $rounded = (float) $candidate;
+            if ($rounded === $magnitude) {
+                return $sign.$candidate;
+            }
+
+            // At a power of two the wider upper rounding interval can contain the next decimal candidate.
+            if ($rounded < $magnitude) {
+                [$coefficient, $exponent] = explode('e', $candidate, 2);
+                $nextDigits = str_increment(str_replace('.', '', $coefficient));
+                $next = $nextDigits.'e'.((int) $exponent - $places);
+                if ((float) $next === $magnitude) {
+                    return $sign.$next;
+                }
+            }
+        }
+
+        throw new LogicException('Could not round-trip a finite binary64 number.');
     }
 }

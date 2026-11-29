@@ -102,10 +102,23 @@ final class CatalogStore
                 'version' => $version,
                 'base_version_id' => $baseVersionId,
             ]);
-            $database->table('trf_plan_terms')->insert($rows);
+            $this->insertTerms($database, $rows);
         });
 
         return $id;
+    }
+
+    /**
+     * @internal Call within the transaction that owns the version write.
+     *
+     * @param list<array<string, int|string|null>> $rows
+     */
+    public function insertTerms(PostgresConnection $database, array $rows): void
+    {
+        // Keep even full batches well below PostgreSQL's 65,535 bound parameters.
+        foreach (array_chunk($rows, 1000) as $batch) {
+            $database->table('trf_plan_terms')->insert($batch);
+        }
     }
 
     /**

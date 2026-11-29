@@ -58,7 +58,7 @@ final readonly class PublishPlanVersion
                         'origin_version_id' => $term->originVersionId,
                     ];
                 }
-                $database->table('trf_plan_terms')->insert($inherited);
+                $this->store->insertTerms($database, $inherited);
                 $database->table('trf_plan_versions')->where('space_id', $spaceId)->where('id', $versionId)->update([
                     'state' => PlanVersionState::Published->value,
                     'terms_digest' => $compiled['digest'],

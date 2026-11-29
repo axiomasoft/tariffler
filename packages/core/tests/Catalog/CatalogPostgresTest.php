@@ -215,6 +215,28 @@ final class CatalogPostgresTest extends TestCase
             ->update(['handler_version' => '2']));
     }
 
+    public function test_draft_and_publication_accept_more_terms_than_fit_in_one_postgres_insert(): void
+    {
+        // Twelve bound values per term exceed PostgreSQL's limit of 65,535 parameters.
+        $termCount = 5462;
+        $terms = [];
+        for ($i = 0; $i < $termCount; $i++) {
+            $key = 'feature-'.$i;
+            $terms[$key] = ['featureId' => $this->seedFeature($key), 'ruleState' => RuleState::Enabled];
+        }
+
+        $base = $this->draft(1, self::V1, terms: $terms);
+        $storedTerms = $this->database->table('trf_plan_terms')->where('space_id', self::SPACE);
+        self::assertSame($termCount, (clone $storedTerms)->where('version_id', $base)->count());
+        self::assertSame(1, $this->publish($base, 'publish-large-base')->policyEpoch);
+
+        $child = $this->draft(2, self::V2, $base);
+        self::assertSame(2, $this->publish($child, 'publish-large-child')->policyEpoch);
+        self::assertSame($termCount, (clone $storedTerms)->where('version_id', $child)->count());
+        self::assertSame($termCount, $storedTerms->where('version_id', $child)->where('origin_version_id', $base)->count());
+        self::assertSame($this->versionRow($base)->terms_digest, $this->versionRow($child)->terms_digest);
+    }
+
     public function test_publication_accepts_an_uppercase_version_uuid_with_own_terms(): void
     {
         $journal = $this->seedFeature('journal');
