@@ -26,7 +26,8 @@ final readonly class PublishPlanVersion
         AdminProof $adminProof,
     ): CatalogResult {
         return $this->store->mutate(
-            $spaceId, $adminProof, self::ACTION, $versionId, $operationKey, $expectedRevision, [],
+            $spaceId, $adminProof, self::ACTION, $versionId, $operationKey, $expectedRevision,
+            fn (PostgresConnection $database): array => $this->proofInput($database, $spaceId, $versionId, lock: true),
             function (PostgresConnection $database, int $epoch, string $recordedAt) use (
                 $spaceId, $versionId, $expectedRevision, $adminProof,
             ): string {
@@ -68,5 +69,26 @@ final readonly class PublishPlanVersion
                 return $versionId;
             },
         );
+    }
+
+    /**
+     * Capture with the draft being approved, then pass to AdminProof::digest().
+     *
+     * @return array{draft_token: string}
+     */
+    public function input(string $spaceId, string $versionId): array
+    {
+        return $this->proofInput($this->store->connection(), $spaceId, $versionId, lock: false);
+    }
+
+    /** @return array{draft_token: string} */
+    private function proofInput(PostgresConnection $database, string $spaceId, string $versionId, bool $lock): array
+    {
+        $version = $this->store->version($database, $spaceId, $versionId, $lock);
+        if ($version === null) {
+            throw new CatalogRejection('stale_revision');
+        }
+
+        return ['draft_token' => $version->draft_token];
     }
 }

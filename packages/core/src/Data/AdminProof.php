@@ -9,8 +9,8 @@ use DateTimeImmutable;
 /**
  * A grant established by the trusted host before calling the catalog.
  * Construct it after the host authorizes the actor, source and command input.
- * Use digest() with AssignPlan::input() or SetOverride::input() for those commands.
- * Publication and retirement take an empty input array.
+ * Use digest() with the command's input() or revocationInput() method.
+ * Retirement takes an empty input array.
  */
 final readonly class AdminProof
 {

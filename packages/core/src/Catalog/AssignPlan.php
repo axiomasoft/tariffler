@@ -19,6 +19,8 @@ final readonly class AssignPlan
 {
     public const string ACTION = 'assign_plan';
 
+    public const string REVOKE_ACTION = 'revoke_plan_assignment';
+
     public function __construct(private CatalogStore $store) {}
 
     public function assign(
@@ -58,8 +60,7 @@ final readonly class AssignPlan
                     throw new CatalogRejection('version_unavailable');
                 }
 
-                /** @var string|null $id */
-                $id = $database->table('trf_assignments')->where('space_id', $spaceId)->where('assignment_key', $assignmentKey)->value('id');
+                $id = $this->assignmentId($database, $spaceId, $assignmentKey);
                 if ($id === null) {
                     $id = (string) Str::uuid();
                     $database->table('trf_assignments')->insert(['space_id' => $spaceId, 'id' => $id, 'assignment_key' => $assignmentKey]);
@@ -75,6 +76,48 @@ final readonly class AssignPlan
                 return $id;
             },
         );
+    }
+
+    public function revoke(
+        string $spaceId,
+        string $assignmentKey,
+        DateTimeImmutable $validFrom,
+        ?DateTimeImmutable $validUntil,
+        int $expectedRevision,
+        string $operationKey,
+        AdminProof $adminProof,
+        string $reason,
+        Ref $evidenceRef,
+    ): CatalogResult {
+        $input = self::revocationInput($validFrom, $validUntil, $reason, $evidenceRef);
+
+        return $this->store->mutate(
+            $spaceId, $adminProof, self::REVOKE_ACTION, $assignmentKey, $operationKey, $expectedRevision, $input,
+            function (PostgresConnection $database, int $epoch, string $recordedAt) use (
+                $spaceId, $assignmentKey, $expectedRevision, $input, $adminProof,
+            ): array {
+                $id = $this->assignmentId($database, $spaceId, $assignmentKey);
+                if ($id === null) {
+                    throw new CatalogRejection('assignment_unavailable');
+                }
+
+                return $this->store->revokeSegments(
+                    $database, 'trf_assignment_revisions', $spaceId, $id, $expectedRevision, $input, $adminProof->actor, $epoch, $recordedAt,
+                );
+            },
+        );
+    }
+
+    /** @return array{valid: string, reason: string, evidence_ref: Ref} */
+    public static function revocationInput(DateTimeImmutable $from, ?DateTimeImmutable $until, string $reason, Ref $evidence): array
+    {
+        return CatalogStore::revocationInput($from, $until, $reason, $evidence);
+    }
+
+    private function assignmentId(PostgresConnection $database, string $spaceId, string $assignmentKey): ?string
+    {
+        /** @var string|null */
+        return $database->table('trf_assignments')->where('space_id', $spaceId)->where('assignment_key', $assignmentKey)->value('id');
     }
 
     /**

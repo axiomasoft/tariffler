@@ -21,6 +21,8 @@ final readonly class SetOverride
 {
     public const string ACTION = 'set_override';
 
+    public const string REVOKE_ACTION = 'revoke_override';
+
     public function __construct(private CatalogStore $store) {}
 
     /** @param array{rule_state?: string, limit_minor?: ?string}|null $value */
@@ -78,6 +80,33 @@ final readonly class SetOverride
                 );
             },
         );
+    }
+
+    public function revoke(
+        string $spaceId,
+        string $overrideKey,
+        DateTimeImmutable $validFrom,
+        ?DateTimeImmutable $validUntil,
+        int $expectedRevision,
+        string $operationKey,
+        AdminProof $adminProof,
+        string $reason,
+        Ref $evidenceRef,
+    ): CatalogResult {
+        $input = self::revocationInput($validFrom, $validUntil, $reason, $evidenceRef);
+
+        return $this->store->mutate(
+            $spaceId, $adminProof, self::REVOKE_ACTION, $overrideKey, $operationKey, $expectedRevision, $input,
+            fn (PostgresConnection $database, int $epoch, string $recordedAt): array => $this->store->revokeSegments(
+                $database, 'trf_overrides', $spaceId, $overrideKey, $expectedRevision, $input, $adminProof->actor, $epoch, $recordedAt,
+            ),
+        );
+    }
+
+    /** @return array{valid: string, reason: string, evidence_ref: Ref} */
+    public static function revocationInput(DateTimeImmutable $from, ?DateTimeImmutable $until, string $reason, Ref $evidence): array
+    {
+        return CatalogStore::revocationInput($from, $until, $reason, $evidence);
     }
 
     /**

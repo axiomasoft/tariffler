@@ -16,6 +16,7 @@ use Orchestra\Testbench\TestCase;
 use Packman\Plugins\Contracts\Contributions\Extensions;
 use Packman\Plugins\Exceptions\Graph\MissingExtensionException;
 use Packman\Plugins\Laravel\PluginsServiceProvider;
+use PDO;
 use Ramsey\Uuid\Uuid;
 use Symfony\Component\Process\InputStream;
 use Symfony\Component\Process\Process;
@@ -155,7 +156,10 @@ final class CatalogPostgresTest extends TestCase
         self::assertSame([], $this->store->terms(self::SPACE, $v1));
         $revision = $this->versionRow($v1)->draft_revision;
         self::assertSame('invalid_admin_proof', $this->app->make(PublishPlanVersion::class)->publish(
-            self::SPACE, $v1, $revision, 'v1', $this->proof(PublishPlanVersion::ACTION, self::V2, 'v1', $revision),
+            self::SPACE, $v1, $revision, 'v1', $this->proof(
+                PublishPlanVersion::ACTION, self::V2, 'v1', $revision,
+                input: $this->app->make(PublishPlanVersion::class)->input(self::SPACE, $v1),
+            ),
         )->rejection);
         self::assertSame(0, $this->spaceEpoch());
         self::assertSame(1, $this->publish($v1, 'v1')->policyEpoch);
@@ -321,6 +325,36 @@ final class CatalogPostgresTest extends TestCase
         self::assertSame($second, $term->originVersionId);
     }
 
+    public function test_reimporting_a_draft_with_the_same_uuid_and_revision_invalidates_approval(): void
+    {
+        $feature = $this->seedFeature('journal');
+        $term = ['featureId' => $feature, 'ruleState' => RuleState::Enabled];
+        $draft = $this->draft(1, self::V1, terms: ['journal' => $term]);
+        $publisher = $this->app->make(PublishPlanVersion::class);
+        $revision = $this->versionRow($draft)->draft_revision;
+        $oldInput = $publisher->input(self::SPACE, $draft);
+        $proof = $this->proof(PublishPlanVersion::ACTION, $draft, 'publish', $revision, input: $oldInput);
+
+        $row = $this->database->table('trf_plan_versions')->where('id', $draft);
+        $this->database->table('trf_plan_terms')->where('version_id', $draft)->delete();
+        (clone $row)->delete();
+        $this->database->table('trf_plan_versions')->insert([
+            'space_id' => self::SPACE, 'id' => $draft, 'plan_id' => $this->plan, 'version' => 1, ...$oldInput,
+        ]);
+        $this->database->table('trf_plan_terms')->insert([
+            ...$this->rawTerm($draft, $feature, 'journal'), 'rule_state' => RuleState::Denied->value,
+        ]);
+        self::assertSame($revision, $this->versionRow($draft)->draft_revision);
+        $this->assertSqlState('55000', fn () => (clone $row)->update($oldInput));
+        self::assertSame('invalid_admin_proof', $publisher->publish(self::SPACE, $draft, $revision, 'publish', $proof)->rejection);
+        self::assertSame('draft', $this->versionRow($draft)->state);
+        self::assertSame(0, $this->spaceEpoch());
+        self::assertSame(0, $this->database->table('trf_commands')->count());
+
+        self::assertSame(1, $this->publish($draft, 'publish')->policyEpoch);
+        self::assertSame(RuleState::Denied, $this->store->terms(self::SPACE, $draft)['journal']->ruleState);
+    }
+
     public function test_assignment_rejects_unapproved_input_before_advancing_policy(): void
     {
         $v1 = $this->draft(1, self::V1);
@@ -382,12 +416,61 @@ final class CatalogPostgresTest extends TestCase
             self::assertSame($proof->inputDigest, $receipt->input_digest);
             self::assertEquals(json_decode($this->actor->key()), json_decode($this->versionRow($draft)->published_by));
         }
+        $this->database->table('trf_commands')->where('source_ref', $operatorConsole->key())->update([
+            'source_ref' => $this->database->raw(<<<'SQL'
+                source_ref || '{"display_name":"Operator console"}'::jsonb
+                SQL),
+        ]);
         $third = $this->store->createDraft(self::SPACE, $this->plan, 3);
         self::assertSame('operation_key_used', $publisher->publish(
             self::SPACE, $third, 1, $key, $this->proof(PublishPlanVersion::ACTION, $third, $key, 1, source: $operatorConsole),
         )->rejection);
         self::assertSame('draft', $this->versionRow($third)->state);
         self::assertSame(2, $this->spaceEpoch());
+    }
+
+    public function test_command_and_authority_head_keys_ignore_ref_display_metadata(): void
+    {
+        $source = ['namespace' => 'commerce', 'type' => 'command-source', 'external_id' => 'import'];
+        $command = [
+            'space_id' => self::SPACE,
+            'source_ref' => json_encode($source, JSON_THROW_ON_ERROR),
+            'command_kind' => 'import',
+            'operation_key' => 'import-1',
+            'input_digest' => 'digest',
+            'result_code' => 'succeeded',
+            'recorded_at' => '2026-04-01T00:00:00Z',
+        ];
+        $commands = $this->database->table('trf_commands');
+        $commands->insert($command);
+        $this->assertSqlState('23505', fn () => $commands->insert([
+            ...$command, 'source_ref' => json_encode([...$source, 'display_name' => 'Importer'], JSON_THROW_ON_ERROR),
+        ]));
+        $this->assertSqlState('23502', fn () => $commands->insert([...$command, 'source_ref' => '{}']));
+
+        $authority = ['namespace' => 'commerce', 'type' => 'authority', 'external_id' => 'operator'];
+        $stream = ['namespace' => 'commerce', 'type' => 'stream', 'external_id' => 'school'];
+        $head = [
+            'space_id' => self::SPACE,
+            'authority_ref' => json_encode($authority, JSON_THROW_ON_ERROR),
+            'stream_scope_ref' => json_encode($stream, JSON_THROW_ON_ERROR),
+            'head_kind' => 'stream',
+            'scope_key' => 'all',
+            'epoch' => 1,
+            'observed_through' => 1,
+            'stream_gap' => false,
+            'blocked' => false,
+            'proof_policy_version' => '1',
+        ];
+        $heads = $this->database->table('trf_authority_heads');
+        $heads->insert($head);
+        foreach (['authority_ref' => $authority, 'stream_scope_ref' => $stream] as $column => $ref) {
+            $this->assertSqlState('23505', fn () => $heads->insert([
+                ...$head, $column => json_encode([...$ref, 'display_name' => 'Renamed'], JSON_THROW_ON_ERROR),
+            ]));
+        }
+        $heads->insert([...$head, 'stream_scope_ref' => json_encode([...$stream, 'external_id' => 'another'], JSON_THROW_ON_ERROR)]);
+        self::assertSame(2, $heads->count());
     }
 
     public function test_retroactive_assignment_keeps_both_time_axes_and_the_stable_header(): void
@@ -482,6 +565,87 @@ final class CatalogPostgresTest extends TestCase
         self::assertSame($journal, $this->store->localBlocksAt(
             self::SPACE, $this->subject, 'lesson', 'journal', new DateTimeImmutable('2026-04-20Z'), 2,
         )[0]->feature_id);
+    }
+
+    public function test_revoking_a_local_block_ends_it_at_the_requested_date_without_rewriting_history(): void
+    {
+        $journal = $this->seedFeature('journal');
+        $original = $this->block('school-block', $journal, '2026-04-01', null, 0, 'block');
+        $cutoff = new DateTimeImmutable('2026-04-20Z');
+        $reason = 'Local restriction lifted';
+        $proof = $this->proof(
+            SetOverride::REVOKE_ACTION, 'school-block', 'lift', 1,
+            input: SetOverride::revocationInput($cutoff, null, $reason, $this->evidence),
+        );
+        $overrides = $this->app->make(SetOverride::class);
+        self::assertSame('invalid_admin_proof', $overrides->revoke(
+            self::SPACE, 'school-block', $cutoff, null, 1, 'lift', $proof, 'Other reason', $this->evidence,
+        )->rejection);
+        $result = $overrides->revoke(self::SPACE, 'school-block', $cutoff, null, 1, 'lift', $proof, $reason, $this->evidence);
+        self::assertSame(2, $result->policyEpoch, $result->rejection ?? '');
+        self::assertSame('school-block', $result->resultRef);
+
+        $blockAt = fn (DateTimeImmutable $at, int $epoch): array => $this->store->localBlocksAt(
+            self::SPACE, $this->subject, 'lesson', 'journal', $at, $epoch,
+        );
+        $past = $blockAt($cutoff, 1);
+        self::assertSame($original->resultRef, $past[0]->id);
+        self::assertSame('[1,2)', $past[0]->known);
+        self::assertSame([], $blockAt($cutoff, 2));
+        self::assertSame(2, $blockAt(new DateTimeImmutable('2026-04-19Z'), 2)[0]->revision);
+        self::assertSame(0, $this->database->table('trf_assignments')->count());
+
+        $command = $this->database->table('trf_commands')->where('command_kind', SetOverride::REVOKE_ACTION)->first();
+        $audit = json_decode($command->result_body, true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame($proof->inputDigest, $command->input_digest);
+        self::assertEquals(json_decode($this->actor->key(), true), $audit['actor_ref']);
+        self::assertEquals(json_decode($this->evidence->key(), true), $audit['evidence_ref']);
+        self::assertSame($reason, $audit['reason']);
+        self::assertSame(2, $audit['revision']);
+        self::assertSame([$original->resultRef], $audit['replaced_segment_ids']);
+        self::assertSame(3, $this->block('another-block', $journal, '2026-04-20', null, 0, 'block-after-lift')->policyEpoch);
+    }
+
+    public function test_revoking_assignment_segments_preserves_the_stable_id_and_advances_an_empty_revision(): void
+    {
+        $version = $this->draft(1, self::V1);
+        self::assertSame(1, $this->publish($version, 'publish')->policyEpoch);
+        $original = $this->assign('school-A', $version, '2026-04-01', null, 0, 'assign');
+        self::assertSame(2, $original->policyEpoch);
+        $assigner = $this->app->make(AssignPlan::class);
+        $revoke = function (string $from, ?string $until, int $revision, string $operation) use ($assigner): CatalogResult {
+            $start = new DateTimeImmutable($from.'Z');
+            $end = $until === null ? null : new DateTimeImmutable($until.'Z');
+            $reason = 'Contract period cancelled';
+            $proof = $this->proof(
+                AssignPlan::REVOKE_ACTION, 'school-A', $operation, $revision,
+                input: AssignPlan::revocationInput($start, $end, $reason, $this->evidence),
+            );
+
+            return $assigner->revoke(self::SPACE, 'school-A', $start, $end, $revision, $operation, $proof, $reason, $this->evidence);
+        };
+
+        $gap = $revoke('2026-04-10', '2026-04-20', 1, 'create-gap');
+        self::assertSame(3, $gap->policyEpoch, $gap->rejection ?? '');
+        self::assertSame($original->resultRef, $gap->resultRef);
+        self::assertSame($original->resultRef, $this->assignmentsAt('2026-04-15', 2)[0]->assignment_id);
+        self::assertSame([], $this->assignmentsAt('2026-04-10', 3));
+        foreach (['2026-04-09', '2026-04-20'] as $date) {
+            self::assertSame($original->resultRef, $this->assignmentsAt($date, 3)[0]->assignment_id);
+        }
+
+        self::assertSame('segments_unavailable', $revoke('2026-04-10', '2026-04-20', 2, 'already-empty')->rejection);
+        self::assertSame(3, $this->spaceEpoch());
+        self::assertSame(4, $revoke('2026-04-01', null, 2, 'end')->policyEpoch);
+        foreach (['2026-04-09', '2026-04-20'] as $date) {
+            self::assertSame($original->resultRef, $this->assignmentsAt($date, 3)[0]->assignment_id);
+            self::assertSame([], $this->assignmentsAt($date, 4));
+        }
+        self::assertSame('stale_revision', $this->assign('school-A', $version, '2026-04-01', null, 2, 'stale')->rejection);
+        $reinstated = $this->assign('school-A', $version, '2026-04-01', null, 3, 'reinstate');
+        self::assertSame(5, $reinstated->policyEpoch);
+        self::assertSame($original->resultRef, $reinstated->resultRef);
+        self::assertSame(4, $this->assignmentsAt('2026-04-09', 5)[0]->revision);
     }
 
     public function test_handler_and_schema_failures_roll_back_epochs_and_leave_only_draft_input(): void
@@ -733,6 +897,7 @@ final class CatalogPostgresTest extends TestCase
         self::assertSame(1, $this->store->epochAt(self::SPACE, $published->recordedAt));
 
         $entry = (array) $this->database->table('trf_commands')->where('space_id', self::SPACE)->first();
+        unset($entry['source_key']);
         $this->assertSqlState('23505', fn () => $this->database->table('trf_commands')->insert(array_replace($entry, [
             'operation_key' => 'duplicate-epoch',
         ])));
@@ -761,6 +926,31 @@ final class CatalogPostgresTest extends TestCase
             self::assertTrue($this->database->table('trf_plan_versions')->where('id', $version)
                 ->where('published_at', CatalogStore::timestamp($expected))->exists());
         });
+    }
+
+    public function test_catalog_normalizes_numeric_columns_when_pdo_stringifies_fetches(): void
+    {
+        $feature = $this->seedFeature('journal', definitionVersion: 2);
+        $draft = $this->draft(1, self::V1, terms: [
+            'journal' => ['featureId' => $feature, 'ruleState' => RuleState::Enabled],
+        ]);
+        $revision = $this->versionRow($draft)->draft_revision;
+        $pdo = $this->database->getPdo();
+        $original = $pdo->getAttribute(PDO::ATTR_STRINGIFY_FETCHES);
+        $pdo->setAttribute(PDO::ATTR_STRINGIFY_FETCHES, true);
+        try {
+            self::assertSame((string) $revision, $this->versionRow($draft)->draft_revision);
+            $published = $this->publish($draft, 'publish');
+            self::assertSame(1, $published->policyEpoch, $published->rejection ?? '');
+            self::assertSame(1, $this->store->epochAt(self::SPACE, $published->recordedAt));
+            self::assertSame(2, $this->store->terms(self::SPACE, $draft)['journal']->definitionVersion);
+            $retired = $this->app->make(RetirePlanVersion::class)->retire(
+                self::SPACE, $draft, $revision, 'retire', $this->proof(RetirePlanVersion::ACTION, $draft, 'retire', $revision),
+            );
+            self::assertSame(2, $retired->policyEpoch, $retired->rejection ?? '');
+        } finally {
+            $pdo->setAttribute(PDO::ATTR_STRINGIFY_FETCHES, $original);
+        }
     }
 
     private function createSchema(): string
@@ -805,7 +995,7 @@ final class CatalogPostgresTest extends TestCase
 
     private function publish(string $id, string $key, ?int $revision = null, string $space = self::SPACE): CatalogResult
     {
-        $revision ??= $this->versionRow($id)->draft_revision;
+        $revision ??= (int) $this->versionRow($id)->draft_revision;
 
         return $this->app->make(PublishPlanVersion::class)->publish(
             $space, $id, $revision, $key, $this->proof(PublishPlanVersion::ACTION, $id, $key, $revision, $space),
@@ -849,6 +1039,9 @@ final class CatalogPostgresTest extends TestCase
         ?Ref $source = null,
     ): AdminProof {
         $source ??= new Ref('commerce', 'command-source', 'test');
+        if ($action === PublishPlanVersion::ACTION && $input === []) {
+            $input = $this->app->make(PublishPlanVersion::class)->input($space, $resource);
+        }
         $digest = AdminProof::digest($this->actor, $source, $space, $action, $resource, $key, $revision, $input);
 
         return new AdminProof($this->actor, $source, $space, $action, $resource, $key, $digest, new DateTimeImmutable('+5 minutes'));

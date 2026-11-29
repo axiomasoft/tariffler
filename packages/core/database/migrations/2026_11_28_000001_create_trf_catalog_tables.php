@@ -44,6 +44,7 @@ return new class extends Migration
             CREATE TABLE {trf_commands} (
                 space_id uuid NOT NULL REFERENCES {trf_spaces} (id) ON DELETE RESTRICT,
                 source_ref jsonb NOT NULL,
+                source_key text GENERATED ALWAYS AS ({trf_ref_key}(source_ref)) STORED,
                 command_kind text NOT NULL,
                 operation_key text NOT NULL,
                 input_digest text NOT NULL,
@@ -53,7 +54,7 @@ return new class extends Migration
                 result_body jsonb NOT NULL DEFAULT '{}',
                 recorded_at timestamptz NOT NULL,
                 policy_epoch bigint CHECK (policy_epoch > 0),
-                PRIMARY KEY (space_id, source_ref, command_kind, operation_key)
+                PRIMARY KEY (space_id, source_key, command_kind, operation_key)
             );
             SQL,
             <<<'SQL'
@@ -69,6 +70,8 @@ return new class extends Migration
                 space_id uuid NOT NULL REFERENCES {trf_spaces} (id) ON DELETE RESTRICT,
                 authority_ref jsonb NOT NULL,
                 stream_scope_ref jsonb NOT NULL,
+                authority_key text GENERATED ALWAYS AS ({trf_ref_key}(authority_ref)) STORED,
+                stream_scope_key text GENERATED ALWAYS AS ({trf_ref_key}(stream_scope_ref)) STORED,
                 head_kind text NOT NULL CHECK (head_kind IN ('stream', 'subject')),
                 scope_key text NOT NULL,
                 epoch bigint NOT NULL CHECK (epoch >= 0),
@@ -76,7 +79,7 @@ return new class extends Migration
                 stream_gap boolean NOT NULL,
                 blocked boolean NOT NULL,
                 proof_policy_version text NOT NULL,
-                PRIMARY KEY (space_id, authority_ref, stream_scope_ref, head_kind, scope_key)
+                PRIMARY KEY (space_id, authority_key, stream_scope_key, head_kind, scope_key)
             );
             SQL,
             <<<'SQL'
@@ -119,6 +122,7 @@ return new class extends Migration
                 version integer NOT NULL CHECK (version > 0),
                 state text NOT NULL DEFAULT 'draft' CHECK (state IN ('draft', 'published', 'retired')),
                 draft_revision integer NOT NULL DEFAULT 1 CHECK (draft_revision > 0),
+                draft_token uuid NOT NULL,
                 base_version_id uuid,
                 terms_digest text,
                 published_at timestamptz,
@@ -197,6 +201,7 @@ return new class extends Migration
                 payer_ref jsonb,
                 valid tstzrange NOT NULL,
                 known int8range NOT NULL,
+                closed_by_revision integer CHECK (closed_by_revision > revision),
                 recorded_at timestamptz NOT NULL,
                 evidence_ref jsonb NOT NULL,
                 PRIMARY KEY (space_id, id),
@@ -234,6 +239,7 @@ return new class extends Migration
                 evidence_ref jsonb NOT NULL,
                 valid tstzrange NOT NULL,
                 known int8range NOT NULL,
+                closed_by_revision integer CHECK (closed_by_revision > revision),
                 recorded_at timestamptz NOT NULL,
                 PRIMARY KEY (space_id, id),
                 UNIQUE (space_id, override_key, revision, segment),
@@ -285,7 +291,12 @@ return new class extends Migration
                     END IF;
                 END IF;
 
-                IF TG_OP = 'UPDATE' THEN
+                IF TG_OP = 'INSERT' THEN
+                    NEW.draft_token := gen_random_uuid();
+                ELSE
+                    IF NEW.draft_token IS DISTINCT FROM OLD.draft_token THEN
+                        RAISE EXCEPTION 'Draft token is immutable' USING ERRCODE = '55000';
+                    END IF;
                     IF (NEW.space_id, NEW.id, NEW.plan_id, NEW.version, NEW.base_version_id)
                         IS DISTINCT FROM (OLD.space_id, OLD.id, OLD.plan_id, OLD.version, OLD.base_version_id) THEN
                         NEW.draft_revision := greatest(NEW.draft_revision, OLD.draft_revision + 1);

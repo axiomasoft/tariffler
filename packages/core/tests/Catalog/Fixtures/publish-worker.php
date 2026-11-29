@@ -37,7 +37,7 @@ try {
 
         return $publisher->publish($space, $version, 3, $key, new AdminProof(
             $actor, $source, $space, PublishPlanVersion::ACTION, $version, $key,
-            AdminProof::digest($actor, $source, $space, PublishPlanVersion::ACTION, $version, $key, 3),
+            AdminProof::digest($actor, $source, $space, PublishPlanVersion::ACTION, $version, $key, 3, $publisher->input($space, $version)),
             new DateTimeImmutable('+5 minutes'),
         ));
     };
