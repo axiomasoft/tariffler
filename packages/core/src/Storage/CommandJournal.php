@@ -24,7 +24,7 @@ use Throwable;
 
 /**
  * @phpstan-type JournalRow object{
- *     input_digest: string, digest_version: int|string, result_code: string, result_ref: ?string,
+ *     operation_key: string, input_digest: string, digest_version: int|string, result_code: string, result_ref: ?string,
  *     result_body: string, recorded_utc: string, policy_epoch: int|string|null
  * }&stdClass
  */
@@ -36,9 +36,29 @@ final class CommandJournal
     /** @param callable(PostgresConnection): CommandEffect $callback */
     public function run(CommandIdentity $identity, callable $callback): CommandReceipt
     {
+        return $this->execute($identity, $callback);
+    }
+
+    /**
+     * @internal Compatibility for verified E1.2 catalog commands.
+     *
+     * @param  callable(PostgresConnection): CommandEffect  $callback
+     * @param  callable(string): string  $legacyDigest  E1.2 catalog digest using the recorded operation key.
+     */
+    public function runCatalog(CommandIdentity $identity, callable $callback, callable $legacyDigest): CommandReceipt
+    {
+        return $this->execute($identity, $callback, $legacyDigest);
+    }
+
+    /**
+     * @param  callable(PostgresConnection): CommandEffect  $callback
+     * @param  (callable(string): string)|null  $legacyDigest
+     */
+    private function execute(CommandIdentity $identity, callable $callback, ?callable $legacyDigest = null): CommandReceipt
+    {
         $database = CentralConnection::database();
         if ($database->transactionLevel() > 0) {
-            return $this->runInTransaction($database, $identity, $callback);
+            return $this->participate($database, $identity, $callback, $legacyDigest);
         }
 
         $attempts = Config::integer('tariffler.retry.max_attempts', 3);
@@ -49,11 +69,11 @@ final class CommandJournal
 
         for ($attempt = 1; ; $attempt++) {
             try {
-                return $database->transaction(function () use ($database, $identity, $callback): CommandReceipt {
+                return $database->transaction(function () use ($database, $identity, $callback, $legacyDigest): CommandReceipt {
                     $database->statement('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
                     $this->setLockTimeout($database);
 
-                    return $this->record($database, $identity, $callback);
+                    return $this->record($database, $identity, $callback, $legacyDigest);
                 });
             } catch (Throwable $exception) {
                 if (! self::hasSqlState($exception, '40P01', '55P03')) {
@@ -74,15 +94,24 @@ final class CommandJournal
      */
     public function runInTransaction(PostgresConnection $database, CommandIdentity $identity, callable $callback): CommandReceipt
     {
+        return $this->participate($database, $identity, $callback, null);
+    }
+
+    /**
+     * @param  callable(PostgresConnection): CommandEffect  $callback
+     * @param  (callable(string): string)|null  $legacyDigest
+     */
+    private function participate(PostgresConnection $database, CommandIdentity $identity, callable $callback, ?callable $legacyDigest): CommandReceipt
+    {
         if ($database->transactionLevel() < 1) {
             throw new LogicException('A command participant requires an active transaction.');
         }
 
-        return $database->transaction(function () use ($database, $identity, $callback): CommandReceipt {
+        return $database->transaction(function () use ($database, $identity, $callback, $legacyDigest): CommandReceipt {
             /** @var string $previous */
             $previous = $database->scalar("SELECT current_setting('lock_timeout')", [], false);
             $this->setLockTimeout($database);
-            $receipt = $this->record($database, $identity, $callback);
+            $receipt = $this->record($database, $identity, $callback, $legacyDigest);
             $database->selectOne("SELECT set_config('lock_timeout', ?, true)", [$previous], false);
 
             return $receipt;
@@ -100,14 +129,17 @@ final class CommandJournal
         return $this->previous($database, $identity);
     }
 
-    /** @param callable(PostgresConnection): CommandEffect $callback */
-    private function record(PostgresConnection $database, CommandIdentity $identity, callable $callback): CommandReceipt
+    /**
+     * @param  callable(PostgresConnection): CommandEffect  $callback
+     * @param  (callable(string): string)|null  $legacyDigest
+     */
+    private function record(PostgresConnection $database, CommandIdentity $identity, callable $callback, ?callable $legacyDigest): CommandReceipt
     {
         if (Config::integer('tariffler.digest_version', 1) !== $identity->digestVersion) {
             throw new InvalidArgumentException('Unsupported configured Tariffler command digest version.');
         }
         if (Ref::isUuid($identity->source->externalId) || Ref::isUuid($identity->operationKey)) {
-            $legacy = $this->previous($database, $identity);
+            $legacy = $this->previous($database, $identity, $legacyDigest);
             if ($legacy !== null) {
                 return $legacy;
             }
@@ -130,7 +162,7 @@ final class CommandJournal
                 throw new LogicException('The winning journal entry disappeared before it could be read.');
             }
 
-            return $this->replay($identity, $row);
+            return $this->replay($identity, $row, $legacyDigest);
         }
 
         $effect = $callback($database);
@@ -160,14 +192,15 @@ final class CommandJournal
         return $row;
     }
 
-    private function previous(PostgresConnection $database, CommandIdentity $identity): ?CommandReceipt
+    /** @param (callable(string): string)|null $legacyDigest */
+    private function previous(PostgresConnection $database, CommandIdentity $identity, ?callable $legacyDigest = null): ?CommandReceipt
     {
         /** @var list<JournalRow> $matches */
         $matches = $this->withRecordingTime($this->entry($database, $identity, legacy: true))->limit(2)->get()->values()->all();
 
         return match (count($matches)) {
             0 => null,
-            1 => $this->replay($identity, $matches[0]),
+            1 => $this->replay($identity, $matches[0], $legacyDigest),
             default => $this->transient($identity, CommandResultCode::IdempotencyConflict),
         };
     }
@@ -177,13 +210,19 @@ final class CommandJournal
         return $query->select('*')->selectRaw("to_char(recorded_at AT TIME ZONE 'UTC', ?) AS recorded_utc", [self::UTC_FORMAT]);
     }
 
-    /** @param JournalRow $row */
-    private function replay(CommandIdentity $identity, stdClass $row, bool $replayed = true): CommandReceipt
+    /**
+     * @param  JournalRow  $row
+     * @param  (callable(string): string)|null  $legacyDigest
+     */
+    private function replay(CommandIdentity $identity, stdClass $row, ?callable $legacyDigest = null, bool $replayed = true): CommandReceipt
     {
-        if ((int) $row->digest_version !== $identity->digestVersion || ! hash_equals($row->input_digest, $identity->inputDigest)) {
+        $code = CommandResultCode::from($row->result_code);
+        if ((int) $row->digest_version !== $identity->digestVersion
+            || (! hash_equals($row->input_digest, $identity->inputDigest)
+                && ($code !== CommandResultCode::Succeeded || $legacyDigest === null
+                    || ! hash_equals($row->input_digest, $legacyDigest($row->operation_key))))) {
             return $this->transient($identity, CommandResultCode::IdempotencyConflict);
         }
-        $code = CommandResultCode::from($row->result_code);
         if ($code === CommandResultCode::Busy) {
             return $this->transient($identity, $code);
         }
@@ -193,6 +232,7 @@ final class CommandJournal
         return $this->receipt(
             $identity, $code, $replayed, new DateTimeImmutable($row->recorded_utc)->setTimezone(new DateTimeZone('UTC')),
             $row->result_ref, $body, $row->policy_epoch === null ? null : (int) $row->policy_epoch,
+            $row->input_digest,
         );
     }
 
@@ -223,10 +263,11 @@ final class CommandJournal
         ?string $ref = null,
         array $body = [],
         ?int $epoch = null,
+        ?string $digest = null,
     ): CommandReceipt {
         return new CommandReceipt(
             $identity->space->externalId, $identity->source, $identity->kind, $identity->operationKey,
-            $identity->inputDigest, $code, $replayed, $ref, $body, $recordedAt, $epoch,
+            $digest ?? $identity->inputDigest, $code, $replayed, $ref, $body, $recordedAt, $epoch,
         );
     }
 

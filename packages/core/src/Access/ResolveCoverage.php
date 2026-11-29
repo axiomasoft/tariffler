@@ -52,7 +52,7 @@ final readonly class ResolveCoverage
         return new CoverageCandidate(
             $term->id ?? $row->plan_version_id, $row->assignment_id, $row->id, $row->plan_version_id,
             'direct', $query->beneficiary, (int) $row->priority, 0,
-            ($row->service_context === $query->serviceContext ? 2 : 0) + ($term === null ? 0 : 1),
+            (Ref::normalizeId($row->service_context) === $query->serviceContext ? 2 : 0) + ($term === null ? 0 : 1),
             FundingMode::from($row->funding_mode),
             Ref::fromKey($row->included_basis_ref), Ref::fromKey($row->overage_basis_ref), Ref::fromKey($row->payer_ref),
             [

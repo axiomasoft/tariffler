@@ -46,7 +46,42 @@ final readonly class AdminProof
         int $expectedRevision,
         array $input = [],
     ): string {
-        return CanonicalJson::commandDigest([
+        return CanonicalJson::commandDigest(self::digestInput($actor, $source, $spaceId, $action, $resource, $operationKey, $expectedRevision, $input));
+    }
+
+    /**
+     * @internal Reproduce the digest written by E1.2 for a committed replay.
+     *
+     * @param  array<string, mixed>  $input
+     */
+    public static function legacyDigest(
+        Ref $actor,
+        Ref $source,
+        string $spaceId,
+        string $action,
+        string $resource,
+        string $operationKey,
+        int $expectedRevision,
+        array $input,
+    ): string {
+        return CanonicalJson::digest(self::digestInput($actor, $source, $spaceId, $action, $resource, $operationKey, $expectedRevision, $input));
+    }
+
+    /**
+     * @param  array<string, mixed>  $input
+     * @return array<string, mixed>
+     */
+    private static function digestInput(
+        Ref $actor,
+        Ref $source,
+        string $spaceId,
+        string $action,
+        string $resource,
+        string $operationKey,
+        int $expectedRevision,
+        array $input,
+    ): array {
+        return [
             'digest_version' => 1,
             'space_id' => $spaceId,
             'actor' => $actor,
@@ -56,6 +91,6 @@ final readonly class AdminProof
             'operation_key' => $operationKey,
             'expected_revision' => $expectedRevision,
             'input' => (object) $input,
-        ]);
+        ];
     }
 }

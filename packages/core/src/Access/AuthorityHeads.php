@@ -80,7 +80,8 @@ final class AuthorityHeads
     public static function binds(AuthorityProof $proof, AccessQuery $query, string $action, ?string $operationKey = null): bool
     {
         return $proof->action === $action && $proof->operationKey === Ref::normalizeId($operationKey)
-            && $proof->actor == $query->actor && $proof->beneficiary == $query->beneficiary
+            && $proof->actor->key() === $query->actor->key()
+            && $proof->beneficiary->key() === $query->beneficiary->key()
             && $proof->context === $query->serviceContext;
     }
 

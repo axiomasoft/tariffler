@@ -44,14 +44,17 @@ final readonly class SetOverride
         ?array $value = null,
         int $priority = 0,
     ): CatalogResult {
-        $overrideKey = Ref::normalizeId($overrideKey);
         $input = self::input(
             $target, $featureId, $action, $validFrom, $validUntil, $authorityRef, $evidenceRef,
             $serviceContext, $assignmentId, $value, $priority,
         );
+        // Retain the supplied spelling for E1.2 digest verification on replay.
+        $commandInput = array_replace($input, [
+            'service_context' => $serviceContext, 'feature_id' => $featureId, 'assignment_id' => $assignmentId,
+        ]);
 
         return $this->store->mutate(
-            $spaceId, $adminProof, self::ACTION, $overrideKey, $operationKey, $expectedRevision, $input,
+            $spaceId, $adminProof, self::ACTION, $overrideKey, $operationKey, $expectedRevision, $commandInput,
             function (PostgresConnection $database, int $epoch, string $recordedAt) use (
                 $spaceId, $overrideKey, $featureId, $assignmentId, $expectedRevision, $input,
             ): string {
@@ -76,7 +79,7 @@ final readonly class SetOverride
                 $input['value'] = $rule === null ? null : CanonicalJson::encode($rule);
 
                 return $this->store->replaceSegments(
-                    $database, 'trf_overrides', $spaceId, $overrideKey, $expectedRevision,
+                    $database, 'trf_overrides', $spaceId, Ref::normalizeId($overrideKey), $expectedRevision,
                     array_map(static fn ($value) => $value instanceof Ref ? $value->key() : $value, $input), $valid, $epoch, $recordedAt,
                 );
             },
@@ -94,13 +97,12 @@ final readonly class SetOverride
         string $reason,
         Ref $evidenceRef,
     ): CatalogResult {
-        $overrideKey = Ref::normalizeId($overrideKey);
         $input = self::revocationInput($validFrom, $validUntil, $reason, $evidenceRef);
 
         return $this->store->mutate(
             $spaceId, $adminProof, self::REVOKE_ACTION, $overrideKey, $operationKey, $expectedRevision, $input,
             fn (PostgresConnection $database, int $epoch, string $recordedAt): array => $this->store->revokeSegments(
-                $database, 'trf_overrides', $spaceId, $overrideKey, $expectedRevision, $input, $adminProof->actor, $epoch, $recordedAt,
+                $database, 'trf_overrides', $spaceId, Ref::normalizeId($overrideKey), $expectedRevision, $input, $adminProof->actor, $epoch, $recordedAt,
             ),
         );
     }
@@ -146,7 +148,7 @@ final readonly class SetOverride
             'valid' => $valid,
             'value' => $rule === null ? null : ['rule_state' => $rule->ruleState->value, 'limit_minor' => $rule->limitMinor],
             'target_ref' => $target,
-            'service_context' => $serviceContext,
+            'service_context' => Ref::normalizeId($serviceContext),
             'feature_id' => Ref::normalizeId($featureId),
             'priority' => $priority,
             'assignment_id' => Ref::normalizeId($assignmentId),

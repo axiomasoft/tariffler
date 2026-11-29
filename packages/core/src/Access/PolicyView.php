@@ -137,7 +137,17 @@ final readonly class PolicyView
             return $pinned->where('requires_context', true)->exists();
         }
 
-        return (bool) $features->orderByDesc('definition_version')->value('requires_context');
+        if ($this->knownEpoch === 0) {
+            return false;
+        }
+
+        // A published term makes its immutable definition part of recorded policy.
+        $published = $this->table('trf_plan_versions')
+            ->where('published_at', '<=', CatalogStore::timestamp($this->knownAt))->select('id');
+        $definitions = $this->table('trf_plan_terms')->where('feature_key', $query->featureKey)
+            ->whereIn('version_id', $published)->select('feature_id');
+
+        return (bool) $features->whereIn('id', $definitions)->orderByDesc('definition_version')->value('requires_context');
     }
 
     /** @internal */
@@ -184,10 +194,9 @@ final readonly class PolicyView
     public function overrides(AccessQuery $query, CoverageCandidate $candidate, PlanTermView $term): array
     {
         $overrides = $this->table('trf_overrides')->where('assignment_id', $candidate->assignmentId)
-            ->where('feature_id', $term->featureId)->where('action', '<>', 'local_block')
-            ->whereIn('context_key', $query->serviceContext === null ? [''] : [$query->serviceContext, '']);
+            ->where('feature_id', $term->featureId)->where('action', '<>', 'local_block');
         /** @var Collection<int, stdClass&object{action: string, value: ?string, id: string}> $rows */
-        $rows = RefKey::where($overrides, 'target_key', $query->beneficiary)
+        $rows = RefKey::where(RefKey::whereContext($overrides, $query->serviceContext, includeFallback: true), 'target_key', $query->beneficiary)
             ->whereRaw('valid @> ?::timestamptz AND known @> ?::bigint', [CatalogStore::timestamp($this->effectiveAt), $this->knownEpoch])
             ->orderByRaw("CASE WHEN context_key = '' THEN 1 ELSE 0 END")->orderBy('priority')->orderBy('id')
             ->get(['action', 'value', 'id']);

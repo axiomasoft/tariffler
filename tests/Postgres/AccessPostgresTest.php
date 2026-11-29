@@ -29,6 +29,7 @@ use Tariffler\Core\Contracts\AuthorityVerifier;
 use Tariffler\Core\Contracts\CoverageContributor;
 use Tariffler\Core\Data\AccessQuery;
 use Tariffler\Core\Data\AdminProof;
+use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\CatalogResult;
 use Tariffler\Core\Data\CommandEffect;
 use Tariffler\Core\Data\CommandIdentity;
@@ -202,6 +203,75 @@ final class AccessPostgresTest extends TestCase
         self::assertSame(DecisionReason::HistoryUnavailable, $explain->explain($byEpoch)->reason);
     }
 
+    public function test_history_uses_the_published_feature_definition_at_the_requested_position_without_an_assignment(): void
+    {
+        $this->grantAccess();
+        [$plan, $feature] = $this->catalogFixture();
+        $this->publish($plan, $feature, 1, RuleState::Enabled);
+        $position = $this->database->table('trf_commands')->where('operation_key', 'publish-1')->first();
+        $knownAt = new DateTimeImmutable($position->recorded_at);
+        $this->verifier->historicalCheckedAt = $knownAt->modify('-1 second');
+        $query = new AccessQuery($this->space, $this->actor, $this->subject, 'journal',
+            effectiveAt: new DateTimeImmutable('2026-10-02T00:00:00Z'), knownEpoch: (int) $position->policy_epoch);
+        $byTime = new AccessQuery($this->space, $this->actor, $this->subject, 'journal',
+            effectiveAt: $query->effectiveAt, knownAt: $knownAt);
+        $explain = $this->app->make(ExplainAccess::class);
+        $original = $explain->explain($query);
+        self::assertSame(DecisionReason::NoRule, $original->reason);
+
+        $newFeature = $this->seedFeature(requiresContext: true, version: 2);
+        self::assertEquals($original, $explain->explain($query));
+        $this->publish($plan, $newFeature, 2, RuleState::Enabled);
+        $decide = $this->app->make(DecideAccess::class);
+        [$historicalEpoch, $historicalTime, $current] = $this->assertReadOnly(fn () => [
+            $explain->explain($query), $explain->explain($byTime), $decide->decide($this->accessQuery()),
+        ]);
+        self::assertEquals($original, $historicalEpoch);
+        self::assertEquals($original, $historicalTime);
+        self::assertSame(DecisionReason::ContextRequired, $current->reason);
+    }
+
+    public function test_uuid_contexts_replay_and_match_assignments_and_local_blocks(): void
+    {
+        $this->grantAccess();
+        [$plan, $feature] = $this->catalogFixture(requiresContext: true);
+        $version = $this->publish($plan, $feature, 1, RuleState::Enabled);
+        $context = self::MOVEMENT;
+        $upper = strtoupper($context);
+        $assignment = $this->assign('school', $version, $upper);
+        self::assertEquals($assignment, $this->assign('school', $version, $context));
+        $segments = $this->database->table('trf_assignment_revisions');
+        self::assertSame($context, $segments->value('service_context'));
+        $this->assign('fallback', $version, priority: -1);
+        $decide = $this->app->make(DecideAccess::class);
+        self::assertSame($assignment->resultRef, $decide->decide($this->accessQuery($context))->assignmentId);
+
+        // Rows imported before normalization still match as exact context.
+        $segments->where('assignment_id', $assignment->resultRef)->update(['service_context' => $upper]);
+        self::assertSame($assignment->resultRef, $decide->decide($this->accessQuery($upper))->assignmentId);
+
+        $start = new DateTimeImmutable('2026-10-01T00:00:00Z');
+        $authority = TestAuthorityVerifier::authority();
+        $evidence = new Ref('test', 'evidence', 'protected-block');
+        $override = $this->app->make(SetOverride::class);
+        $block = function (string $context) use ($override, $feature, $start, $authority, $evidence): CatalogResult {
+            $input = SetOverride::input($this->subject, $feature, OverrideAction::LocalBlock, $start, null, $authority, $evidence, $context);
+
+            return $override->override(
+                self::SPACE, 'block', $this->subject, $feature, OverrideAction::LocalBlock, $start, null, 0, 'block',
+                $this->proof(SetOverride::ACTION, 'block', 'block', 0, $input), $authority, $evidence, $context,
+            );
+        };
+        $first = $block($upper);
+        self::assertNull($first->rejection);
+        self::assertEquals($first, $block($context));
+        $overrides = $this->database->table('trf_overrides');
+        self::assertSame($context, $overrides->value('service_context'));
+        self::assertSame(DecisionReason::LocalBlock, $decide->decide($this->accessQuery($context))->reason);
+        $overrides->update(['service_context' => $upper]);
+        self::assertSame(DecisionReason::LocalBlock, $decide->decide($this->accessQuery($context))->reason);
+    }
+
     public function test_self_pay_skips_contributors_and_local_block_precedes_coverage(): void
     {
         $this->grantAccess();
@@ -302,23 +372,25 @@ final class AccessPostgresTest extends TestCase
         $end = new DateTimeImmutable('2026-10-02T05:00:00+04:00');
         $limit = '12345678901234567890123456789012345678';
         $rule = ['limit_minor' => $limit];
+        $context = strtoupper(self::MOVEMENT);
         $input = SetOverride::input(
             $this->subject, $feature, OverrideAction::NarrowLimit, $start, $end, $authority, $evidence,
-            assignmentId: $assignment->resultRef, value: $rule,
+            serviceContext: $context, assignmentId: $assignment->resultRef, value: $rule,
         );
         $result = $this->app->make(SetOverride::class)->override(
             self::SPACE, 'narrow', $this->subject, $feature, OverrideAction::NarrowLimit, $start, $end, 0, 'narrow',
             $this->proof(SetOverride::ACTION, 'narrow', 'narrow', 0, $input), $authority, $evidence,
-            assignmentId: $assignment->resultRef, value: $rule,
+            serviceContext: $context, assignmentId: $assignment->resultRef, value: $rule,
         );
         self::assertNull($result->rejection);
 
         $decide = $this->app->make(DecideAccess::class);
-        $atStart = $decide->decide($this->accessQuery());
+        $this->database->table('trf_overrides')->update(['service_context' => $context]);
+        $atStart = $decide->decide($this->accessQuery(self::MOVEMENT));
         self::assertSame(RuleState::Limited, $atStart->ruleState);
         self::assertSame($limit, $atStart->limitMinor);
         $atEnd = $decide->decide(new AccessQuery(
-            $this->space, $this->actor, $this->subject, 'journal', effectiveAt: new DateTimeImmutable('2026-10-02T01:00:00Z'),
+            $this->space, $this->actor, $this->subject, 'journal', self::MOVEMENT, new DateTimeImmutable('2026-10-02T01:00:00Z'),
         ));
         self::assertSame(RuleState::Unlimited, $atEnd->ruleState);
         self::assertNull($atEnd->limitMinor);
@@ -373,6 +445,43 @@ final class AccessPostgresTest extends TestCase
         $original = $journal->lookup($identity);
         self::assertSame(self::MOVEMENT, $original?->resultRef);
         self::assertEquals($original, $journal->run($identity, static fn () => throw new \LogicException('The legacy command already committed.')));
+    }
+
+    public function test_publication_replays_a_committed_e12_digest_with_a_fresh_proof(): void
+    {
+        [$plan, $feature] = $this->catalogFixture();
+        $publisher = $this->app->make(PublishPlanVersion::class);
+        $draft = $this->publish($plan, $feature, 1, RuleState::Enabled);
+        $input = $publisher->input(self::SPACE, $draft);
+        $legacyKey = strtoupper(self::MOVEMENT);
+        // The E1.2 envelope used canonical JSON without UUID case folding.
+        $legacyDigest = CanonicalJson::digest([
+            'digest_version' => 1, 'space_id' => self::SPACE, 'actor' => $this->actor, 'source' => $this->source,
+            'kind' => PublishPlanVersion::ACTION, 'resource' => $draft, 'operation_key' => $legacyKey,
+            'expected_revision' => 2, 'input' => (object) $input,
+        ]);
+        $journal = $this->database->table('trf_commands')->where('operation_key', 'publish-1');
+        self::assertSame(1, $journal->update(['operation_key' => $legacyKey, 'input_digest' => $legacyDigest]));
+        $identity = new CommandIdentity($this->space, $this->source, PublishPlanVersion::ACTION, $legacyKey, $legacyDigest);
+        $original = $this->app->make(CommandJournal::class)->lookup($identity);
+        self::assertSame(CommandResultCode::Succeeded, $original?->resultCode);
+
+        $publish = fn (string $key, int $revision): CatalogResult => $publisher->publish(
+            self::SPACE, $draft, $revision, $key, $this->proof(PublishPlanVersion::ACTION, $draft, $key, $revision, $input),
+        );
+        $freshProof = $this->proof(PublishPlanVersion::ACTION, $draft, $legacyKey, 2, $input);
+        self::assertNotSame($legacyDigest, $freshProof->inputDigest);
+        foreach ([$legacyKey, strtolower($legacyKey)] as $key) {
+            $replay = $publish($key, 2);
+            self::assertNull($replay->rejection);
+            self::assertSame($original->resultRef, $replay->resultRef);
+            self::assertSame($original->policyEpoch, $replay->policyEpoch);
+            self::assertEquals($original->recordedAt, $replay->recordedAt);
+        }
+        self::assertSame('idempotency_conflict', $publish($legacyKey, 3)->rejection);
+        self::assertSame(1, $this->database->table('trf_commands')->count());
+        self::assertEquals($original, $this->app->make(CommandJournal::class)->lookup($identity));
+        self::assertSame($original->policyEpoch, (int) $this->database->table('trf_spaces')->value('policy_epoch'));
     }
 
     public function test_checkpoint_requires_a_proof_for_the_exact_payload(): void
@@ -430,6 +539,29 @@ final class AccessPostgresTest extends TestCase
         self::assertSame('stream', $queries[1]->bindings[3]);
         self::assertSame('subject', $queries[2]->bindings[3]);
         self::assertSame($this->primary, $queries[2]->connection);
+    }
+
+    public function test_fenced_proofs_distinguish_numeric_looking_actor_and_beneficiary_ids(): void
+    {
+        $this->actor = new Ref('test', 'user', '1');
+        $this->subject = new Ref('test', 'school', '1');
+        $this->grantAccess();
+        [$plan, $feature] = $this->catalogFixture();
+        $version = $this->publish($plan, $feature, 1, RuleState::Enabled);
+        $this->assign('school', $version);
+        $query = $this->accessQuery();
+        $wrongActor = $this->accessQuery(actor: new Ref('test', 'user', '01'));
+        $this->import(AuthorityHeadKind::Subject, 1, $wrongActor->actor);
+        $wrongSubject = new AccessQuery($this->space, $this->actor, new Ref('test', 'school', '01'), 'journal');
+        $decide = $this->app->make(DecideAccess::class);
+
+        $this->primary->transaction(function () use ($decide, $query, $wrongActor, $wrongSubject): void {
+            foreach ([$query, $wrongActor, $wrongSubject] as $proofQuery) {
+                $proof = $this->verifier->verify($proofQuery, 'reserve', 'operation');
+                $decision = $decide->decideInTransaction($this->primary, $query, $proof, 'reserve', 'operation');
+                self::assertSame($proofQuery === $query ? DecisionReason::Allowed : DecisionReason::AuthorityUnavailable, $decision->reason);
+            }
+        });
     }
 
     #[TestWith(['{"value": 12345678901234567890123456789012345678}', 'succeeded', true])]
@@ -576,15 +708,21 @@ final class AccessPostgresTest extends TestCase
     private function catalogFixture(bool $requiresContext = false, string $kind = 'boolean'): array
     {
         $plan = (string) Str::uuid();
-        $feature = (string) Str::uuid();
         $this->seedPlan($plan, $this->database);
+
+        return [$plan, $this->seedFeature($requiresContext, $kind)];
+    }
+
+    private function seedFeature(bool $requiresContext, string $kind = 'boolean', int $version = 1): string
+    {
+        $feature = (string) Str::uuid();
         $this->database->table('trf_features')->insert([
-            'space_id' => self::SPACE, 'id' => $feature, 'feature_key' => 'journal', 'definition_version' => 1,
+            'space_id' => self::SPACE, 'id' => $feature, 'feature_key' => 'journal', 'definition_version' => $version,
             'kind' => $kind, 'requires_context' => $requiresContext, 'handler_id' => BuiltinFeatureEvaluator::ID,
             'handler_version' => '1', 'config_schema_ref' => (new Ref('test', 'schema', 'builtin'))->key(), 'config_schema_version' => '1',
         ]);
 
-        return [$plan, $feature];
+        return $feature;
     }
 
     private function seedPlan(string $id, PostgresConnection $connection): void

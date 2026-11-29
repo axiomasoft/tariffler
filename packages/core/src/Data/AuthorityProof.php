@@ -8,6 +8,8 @@ use InvalidArgumentException;
 
 final readonly class AuthorityProof
 {
+    public ?string $context;
+
     public ?string $operationKey;
 
     /** @var list<AuthorityEvidence> */
@@ -18,7 +20,7 @@ final readonly class AuthorityProof
         public string $action,
         public Ref $actor,
         public Ref $beneficiary,
-        public ?string $context,
+        ?string $context,
         ?string $operationKey,
         array $evidences,
     ) {
@@ -30,6 +32,7 @@ final readonly class AuthorityProof
             $validated[] = $evidence;
         }
         $this->evidences = $validated;
+        $this->context = Ref::normalizeId($context);
         $this->operationKey = Ref::normalizeId($operationKey);
     }
 }

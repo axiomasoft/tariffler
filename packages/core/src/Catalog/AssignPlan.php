@@ -46,14 +46,15 @@ final readonly class AssignPlan
         ?Ref $overageBasis = null,
         ?Ref $payer = null,
     ): CatalogResult {
-        $assignmentKey = Ref::normalizeId($assignmentKey);
         $input = self::input(
             $versionId, $subject, $validFrom, $validUntil, $evidenceRef, $serviceContext, $slot, $priority,
             $fundingMode, $agreement, $agreementRevision, $component, $includedBasis, $overageBasis, $payer,
         );
+        // Retain the supplied spelling for E1.2 digest verification on replay.
+        $commandInput = array_replace($input, ['service_context' => $serviceContext, 'plan_version_id' => $versionId]);
 
         return $this->store->mutate(
-            $spaceId, $adminProof, self::ACTION, $assignmentKey, $operationKey, $expectedRevision, $input,
+            $spaceId, $adminProof, self::ACTION, $assignmentKey, $operationKey, $expectedRevision, $commandInput,
             function (PostgresConnection $database, int $epoch, string $recordedAt) use (
                 $spaceId, $assignmentKey, $versionId, $expectedRevision, $input,
             ): string {
@@ -62,6 +63,7 @@ final readonly class AssignPlan
                     throw new CatalogRejection('version_unavailable');
                 }
 
+                $assignmentKey = Ref::normalizeId($assignmentKey);
                 $id = $this->assignmentId($database, $spaceId, $assignmentKey);
                 if ($id === null) {
                     $id = (string) Str::uuid();
@@ -91,7 +93,6 @@ final readonly class AssignPlan
         string $reason,
         Ref $evidenceRef,
     ): CatalogResult {
-        $assignmentKey = Ref::normalizeId($assignmentKey);
         $input = self::revocationInput($validFrom, $validUntil, $reason, $evidenceRef);
 
         return $this->store->mutate(
@@ -99,7 +100,7 @@ final readonly class AssignPlan
             function (PostgresConnection $database, int $epoch, string $recordedAt) use (
                 $spaceId, $assignmentKey, $expectedRevision, $input, $adminProof,
             ): array {
-                $id = $this->assignmentId($database, $spaceId, $assignmentKey);
+                $id = $this->assignmentId($database, $spaceId, Ref::normalizeId($assignmentKey));
                 if ($id === null) {
                     throw new CatalogRejection('assignment_unavailable');
                 }
@@ -164,7 +165,7 @@ final readonly class AssignPlan
         return [
             'valid' => $valid,
             'subject_ref' => $subject,
-            'service_context' => $serviceContext,
+            'service_context' => Ref::normalizeId($serviceContext),
             'slot' => $slot,
             'plan_version_id' => Ref::normalizeId($versionId),
             'priority' => $priority,

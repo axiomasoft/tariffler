@@ -174,6 +174,8 @@ final class CatalogStore
             throw new InvalidArgumentException('Policy mutations need a resource, operation key and nonnegative expected revision.');
         }
 
+        $suppliedSpace = $spaceId;
+        $suppliedResource = $resource;
         $spaceId = Ref::normalizeId($spaceId);
         $resource = Ref::normalizeId($resource);
         $operationKey = Ref::normalizeId($operationKey);
@@ -187,25 +189,20 @@ final class CatalogStore
         }
 
         // Check the caller and the actual input even when the key already has an outcome.
-        $authorize = static function (PostgresConnection $connection, bool $lock = false) use (
-            $spaceId, $adminProof, $action, $resource, $operationKey, $expectedRevision, $input,
-        ): string {
-            $digest = AdminProof::digest(
-                $adminProof->actor, $adminProof->source, $spaceId, $action, $resource, $operationKey, $expectedRevision,
-                $input instanceof Closure ? $input($connection, $lock) : $input,
-            );
-            if (! hash_equals($digest, $adminProof->inputDigest) || $adminProof->validUntil <= CommandJournal::now($connection)) {
-                throw new CatalogRejection('invalid_admin_proof');
-            }
+        $readInput = $input instanceof Closure ? $input : static fn (): array => $input;
+        $payload = $readInput($database, false);
+        $digest = $this->authorize($database, $adminProof, $expectedRevision, $payload);
+        $identity = new CommandIdentity(new Ref('tariffler', 'space', $spaceId), $adminProof->source, $action, $operationKey, $digest);
+        $legacyDigest = static fn (string $recordedKey): string => AdminProof::legacyDigest(
+            $adminProof->actor, $adminProof->source, $suppliedSpace, $action, $suppliedResource, $recordedKey, $expectedRevision, $payload,
+        );
 
-            return $digest;
-        };
-        $identity = new CommandIdentity(new Ref('tariffler', 'space', $spaceId), $adminProof->source, $action, $operationKey, $authorize($database));
-
-        $receipt = $this->journal->run($identity, function (PostgresConnection $connection) use ($spaceId, $authorize, $write): CommandEffect {
+        $receipt = $this->journal->runCatalog($identity, function (PostgresConnection $connection) use (
+            $spaceId, $adminProof, $expectedRevision, $readInput, $write,
+        ): CommandEffect {
             // NO KEY UPDATE serializes policy writers without upgrading the FK's key-share lock.
             $connection->table('trf_spaces')->where('id', $spaceId)->lock('for no key update')->first(['id']);
-            $authorize($connection, true);
+            $this->authorize($connection, $adminProof, $expectedRevision, $readInput($connection, true));
 
             try {
                 return $connection->transaction(function () use ($connection, $spaceId, $write): CommandEffect {
@@ -236,12 +233,26 @@ final class CatalogStore
 
                 return new CommandEffect(CommandResultCode::Rejected, body: ['reason' => 'overlapping_segments']);
             }
-        });
+        }, $legacyDigest);
         if ($receipt->replayed || $receipt->resultCode === CommandResultCode::IdempotencyConflict) {
-            $authorize($database);
+            $this->authorize($database, $adminProof, $expectedRevision, $readInput($database, false));
         }
 
         return $receipt;
+    }
+
+    /** @param array<string, mixed> $payload */
+    private function authorize(PostgresConnection $database, AdminProof $proof, int $expectedRevision, array $payload): string
+    {
+        $digest = AdminProof::digest(
+            $proof->actor, $proof->source, $proof->spaceId, $proof->action, $proof->resource, $proof->operationKey,
+            $expectedRevision, $payload,
+        );
+        if (! hash_equals($digest, $proof->inputDigest) || $proof->validUntil <= CommandJournal::now($database)) {
+            throw new CatalogRejection('invalid_admin_proof');
+        }
+
+        return $digest;
     }
 
     /**
@@ -342,11 +353,10 @@ final class CatalogStore
         ?PostgresConnection $database = null,
         bool $includeFallback = false,
     ): array {
-        $contexts = $includeFallback && $context !== null ? [$context, ''] : [$context ?? ''];
         $query = ($database ?? $this->connection())->table('trf_assignment_revisions')->useWritePdo()
-            ->where('space_id', $spaceId)->whereIn('context_key', $contexts);
+            ->where('space_id', $spaceId);
         /** @var array<AssignmentRow> $rows */
-        $rows = RefKey::where($query, 'subject_key', $subject)
+        $rows = RefKey::where(RefKey::whereContext($query, $context, $includeFallback), 'subject_key', $subject)
             ->whereRaw('valid @> ?::timestamptz AND known @> ?::bigint', [self::timestamp($effectiveAt), $knownEpoch])
             ->orderBy('priority')->orderBy('id')->get()->all();
 
@@ -365,9 +375,9 @@ final class CatalogStore
     ): array {
         $query = ($database ?? $this->connection())->table('trf_overrides AS o')->useWritePdo()
             ->join('trf_features AS f', fn (JoinClause $join) => $join->on('o.space_id', 'f.space_id')->on('o.feature_id', 'f.id'))
-            ->where('o.space_id', $spaceId)->where('o.context_key', $context ?? '')
+            ->where('o.space_id', $spaceId)
             ->where('f.feature_key', $featureKey)->where('o.action', 'local_block');
-        $rows = RefKey::where($query, 'target_key', $subject)
+        $rows = RefKey::where(RefKey::whereContext($query, $context), 'target_key', $subject)
             ->whereRaw('valid @> ?::timestamptz AND known @> ?::bigint', [self::timestamp($effectiveAt), $knownEpoch])
             ->orderBy('o.priority')->orderBy('o.id')->get(['o.*'])->all();
 

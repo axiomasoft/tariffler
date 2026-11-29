@@ -10,7 +10,7 @@ use Tariffler\Core\Data\Ref;
 /** @internal Compare normalized references with both current and pre-normalization catalog rows. */
 final class RefKey
 {
-    /** @param 'assignment_key'|'operation_key'|'override_key'|'seller_external_id' $column */
+    /** @param 'assignment_key'|'context_key'|'operation_key'|'override_key'|'seller_external_id' $column */
     public static function whereId(Builder $query, string $column, string $id): Builder
     {
         if (! Ref::isUuid($id)) {
@@ -18,6 +18,18 @@ final class RefKey
         }
 
         return $query->whereRaw("lower($column) = ?", [$id]);
+    }
+
+    public static function whereContext(Builder $query, ?string $context, bool $includeFallback = false): Builder
+    {
+        $key = Ref::normalizeId($context) ?? '';
+        if (! $includeFallback || $key === '') {
+            return self::whereId($query, 'context_key', $key);
+        }
+
+        return $query->where(static function (Builder $match) use ($key): void {
+            self::whereId($match, 'context_key', $key)->orWhere('context_key', '');
+        });
     }
 
     /** @param 'source_key'|'subject_key'|'target_key' $column */
