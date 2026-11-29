@@ -322,8 +322,11 @@ return new class extends Migration
                     END IF;
                     EXECUTE advance_revision USING NEW.space_id, NEW.version_id;
                 END IF;
-                EXECUTE format('SELECT 1 FROM %I.%I WHERE space_id = $1 AND id = $2 FOR SHARE', TG_TABLE_SCHEMA, TG_ARGV[1])
-                    USING NEW.space_id, NEW.feature_id;
+                IF TG_OP = 'INSERT' OR (NEW.space_id, NEW.feature_id) IS DISTINCT FROM (OLD.space_id, OLD.feature_id) THEN
+                    -- Create a new row version so an editor with an older snapshot cannot miss this reference.
+                    EXECUTE format('UPDATE %I.%I SET handler_version = handler_version WHERE space_id = $1 AND id = $2', TG_TABLE_SCHEMA, TG_ARGV[1])
+                        USING NEW.space_id, NEW.feature_id;
+                END IF;
                 RETURN NEW;
             END
             $$;
@@ -360,12 +363,14 @@ return new class extends Migration
             SQL,
             <<<'SQL'
             CREATE TRIGGER trf_guard_feature_definition BEFORE UPDATE ON {trf_features}
-                FOR EACH ROW EXECUTE FUNCTION {trf_guard_feature_definition}({trf_plan_terms}, {trf_overrides});
+                FOR EACH ROW WHEN (OLD.* IS DISTINCT FROM NEW.*)
+                EXECUTE FUNCTION {trf_guard_feature_definition}({trf_plan_terms}, {trf_overrides});
             SQL,
             <<<'SQL'
             CREATE FUNCTION {trf_lock_override_feature}() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
-                EXECUTE format('SELECT 1 FROM %I.%I WHERE space_id = $1 AND id = $2 FOR SHARE', TG_TABLE_SCHEMA, TG_ARGV[0])
+                -- Serialize new override references with feature definition edits as for plan terms.
+                EXECUTE format('UPDATE %I.%I SET handler_version = handler_version WHERE space_id = $1 AND id = $2', TG_TABLE_SCHEMA, TG_ARGV[0])
                     USING NEW.space_id, NEW.feature_id;
                 RETURN NEW;
             END

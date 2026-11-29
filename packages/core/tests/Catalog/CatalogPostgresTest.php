@@ -209,6 +209,40 @@ final class CatalogPostgresTest extends TestCase
             ->update(['handler_version' => '2']));
     }
 
+    public function test_repeatable_read_editor_cannot_change_feature_after_first_publication(): void
+    {
+        $feature = $this->seedFeature('journal');
+        $editor = $this->app['db']->build(array_replace($this->database->getConfig(), [
+            'name' => 'tariffler_feature_editor',
+            'prefix' => self::PREFIX,
+            'search_path' => $this->schema,
+        ]));
+        self::assertInstanceOf(PostgresConnection::class, $editor);
+        $editor->beginTransaction();
+        try {
+            $editor->statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+            self::assertNotSame($this->database->scalar('SELECT pg_backend_pid()'), $editor->scalar('SELECT pg_backend_pid()'));
+            $definition = $editor->table('trf_features')->where('space_id', self::SPACE)->where('id', $feature);
+            self::assertSame(BuiltinFeatureEvaluator::VERSION, (clone $definition)->value('handler_version'));
+            self::assertFalse($editor->table('trf_plan_terms')->where('feature_id', $feature)->exists());
+
+            $draft = $this->draft(1, self::V1, terms: [
+                'journal' => ['featureId' => $feature, 'ruleState' => RuleState::Enabled],
+            ]);
+            self::assertSame(1, $this->publish($draft, 'publish')->policyEpoch);
+            $digest = $this->versionRow($draft)->terms_digest;
+
+            $this->assertSqlState('40001', fn () => $definition->update(['handler_version' => '2']));
+        } finally {
+            $editor->rollBack();
+            $editor->disconnect();
+        }
+
+        self::assertSame(BuiltinFeatureEvaluator::VERSION, $this->store->terms(self::SPACE, $draft)['journal']->handlerVersion);
+        self::assertSame($digest, $this->versionRow($draft)->terms_digest);
+        self::assertSame(1, $this->spaceEpoch());
+    }
+
     public function test_sql_term_edits_invalidate_approval_of_the_previous_draft_revision(): void
     {
         $journal = $this->seedFeature('journal');
