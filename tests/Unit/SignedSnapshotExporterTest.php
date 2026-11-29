@@ -167,7 +167,7 @@ final class SignedSnapshotExporterTest extends TestCase
         self::assertFalse(SignedSnapshotExporter::verify(SignedSnapshot::fromArray($proofTampered), $publicKey));
     }
 
-    public function test_empty_object_attributes_and_numeric_string_feature_keys_verify_cleanly(): void
+    public function test_public_payload_preserves_json_types_and_large_numbers_for_verification(): void
     {
         $keypair = sodium_crypto_sign_keypair();
         $secretKey = sodium_crypto_sign_secretkey($keypair);
@@ -186,7 +186,13 @@ final class SignedSnapshotExporterTest extends TestCase
                     'reason' => 'allowed',
                     'rule_state' => 'enabled',
                     'limit_minor' => null,
-                    'attributes' => (object) ['nested_obj' => (object) [], 'nested_list' => []],
+                    'attributes' => (object) [
+                        'nested_obj' => (object) [],
+                        'nested_list' => [],
+                        'numeric_key_obj' => (object) ['0' => 'zero'],
+                        'large_number' => 1e20,
+                        'large_string' => '100000000000000000000',
+                    ],
                 ],
                 '42' => [
                     'outcome' => 'allow',
@@ -204,18 +210,23 @@ final class SignedSnapshotExporterTest extends TestCase
         self::assertStringContainsString('"nested_obj":{}', $snapshot->canonicalJson);
         self::assertStringContainsString('"nested_list":[]', $snapshot->canonicalJson);
         self::assertStringContainsString('"42":{"attributes":{}', $snapshot->canonicalJson);
+        self::assertStringContainsString('"large_number":100000000000000000000', $snapshot->canonicalJson);
         self::assertTrue(SignedSnapshotExporter::verify($snapshot, $publicKey));
-        $roundtrip = SignedSnapshot::fromArray(json_decode(json_encode($snapshot->toArray(), JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR));
+        self::assertTrue(SignedSnapshotExporter::verify($snapshot->canonicalJson, $publicKey, $snapshot->signature, $snapshot->merkleRoot));
+        $roundtrip = SignedSnapshot::fromArray($snapshot->toArray());
         self::assertTrue(SignedSnapshotExporter::verify($roundtrip, $publicKey));
 
-        // Direct Merkle proof with preserved stdClass JSON types matches the computed root.
-        $decodedObj = json_decode($snapshot->canonicalJson, false, flags: JSON_THROW_ON_ERROR);
-        self::assertInstanceOf(\stdClass::class, $decodedObj);
-        self::assertTrue(SignedSnapshotExporter::verifyMerkleProof(
-            $snapshot->merkleRoot,
-            'features.empty.obj',
-            $decodedObj->features->{'empty.obj'},
-            $snapshot->merkleProofs['features.empty.obj'],
+        foreach ($roundtrip->payload['features'] as $key => $feature) {
+            $leafKey = 'features.'.$key;
+            self::assertTrue(SignedSnapshotExporter::verifyMerkleProof($roundtrip->merkleRoot, $leafKey, $feature, $roundtrip->merkleProofs[$leafKey]));
+        }
+
+        $tampered = $roundtrip->toArray();
+        $tampered['payload']['features']['empty.obj']['attributes']['nested_obj'] = [];
+        $leafKey = 'features.empty.obj';
+        self::assertFalse(SignedSnapshotExporter::verify(SignedSnapshot::fromArray($tampered), $publicKey));
+        self::assertFalse(SignedSnapshotExporter::verifyMerkleProof(
+            $roundtrip->merkleRoot, $leafKey, $tampered['payload']['features']['empty.obj'], $roundtrip->merkleProofs[$leafKey],
         ));
     }
 

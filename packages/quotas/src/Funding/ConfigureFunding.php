@@ -766,6 +766,19 @@ final readonly class ConfigureFunding
             CROSS JOIN LATERAL unnest(tstzmultirange($relation.valid) - tstzmultirange(?::tstzrange)) AS remainder(valid)
             WHERE space_id = ? AND $keyColumn = ? AND upper(known) = ?::bigint",
             [$epoch, $at, $expected + 1, $valid, $space, $key, $epoch]);
+        if ($table === 'trf_pool_bindings') {
+            $pools = $db->getQueryGrammar()->wrapTable('trf_pool_binding_pools');
+            // Each retained interval is contained in exactly one superseded segment.
+            $db->insert("INSERT INTO $pools (space_id, binding_id, priority, pool_id, meter_id)
+                SELECT pools.space_id, retained.id, pools.priority, pools.pool_id, pools.meter_id
+                FROM $relation AS retained
+                JOIN $relation AS original ON original.space_id = retained.space_id
+                    AND original.binding_key = retained.binding_key AND original.valid @> retained.valid
+                JOIN $pools AS pools ON pools.space_id = original.space_id AND pools.binding_id = original.id
+                WHERE retained.space_id = ? AND retained.binding_key = ? AND retained.revision = ?
+                    AND retained.segment > 1 AND upper(original.known) = ?::bigint",
+                [$space, $key, $expected + 1, $epoch]);
+        }
 
         return $id;
     }

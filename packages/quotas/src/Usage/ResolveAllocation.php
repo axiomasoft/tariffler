@@ -49,19 +49,9 @@ final readonly class ResolveAllocation
         if ($proof instanceof CommandReceipt) {
             return new ResolutionReceipt($proof);
         }
-        $space = $key->space->externalId;
         $receipt = $this->store->runRevision(
             $key, $query, $proof,
-            function (PostgresConnection $db) use ($space, $id): void {
-                // These rows are immutable. Discover the original chain before taking D6 locks.
-                $allocation = $this->revisions->allocation($db, $space, $id);
-                $revision = $allocation === null ? null : $this->revisions->byId($db, $space, $allocation->usage_revision_id);
-                $source = Ref::fromKey($revision?->source_ref);
-                if ($revision === null || $source === null) {
-                    throw new CatalogRejection('stale');
-                }
-                $this->store->lockFact($db, $space, $source, $revision->fact_id);
-            },
+            static function (): void {},
             fn (PostgresConnection $db): CommandEffect => $this->resolveLocked($db, $key, $id, $expectedDigest, $disposition, $evidence),
         );
 
@@ -77,12 +67,14 @@ final readonly class ResolveAllocation
         $revision = $allocation === null ? null : $this->revisions->byId($db, $space, $allocation->usage_revision_id);
         $source = Ref::fromKey($revision?->source_ref);
         if ($allocation === null || $revision === null || $source === null) {
-            return UsageStore::reject('stale');
+            throw new CatalogRejection('stale');
         }
         $snapshot = $this->store->snapshotById($db, $space, $revision->snapshot_id);
         if (! UsageStore::sameSubject($evidence->controller, $snapshot)) {
             return UsageStore::reject('stale');
         }
+        $windows = $this->store->lockSnapshotWindows($db, $space, $snapshot);
+        $this->store->lockFact($db, $space, $source, $revision->fact_id);
         $head = $this->revisions->revision($db, $space, $source, $revision->fact_id);
         if ($head?->id !== $revision->id || ! hash_equals($revision->digest, $expectedDigest)) {
             return UsageStore::reject('stale');
@@ -90,7 +82,6 @@ final readonly class ResolveAllocation
         if ($allocation->kind !== AllocationKind::Unresolved->value || $allocation->quantity === '0') {
             return UsageStore::reject('conflict');
         }
-        $windows = $this->store->lockSnapshotWindows($db, $space, $snapshot);
         if (count($windows) !== count($snapshot->windows)) {
             return UsageStore::reject('stream_window_unavailable');
         }

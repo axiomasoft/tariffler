@@ -13,13 +13,16 @@ use Illuminate\Support\Str;
 use Orchestra\Testbench\TestCase;
 use Packman\Plugins\Contracts\Contributions\Extensions;
 use Packman\Plugins\Laravel\PluginsServiceProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tariffler\Core\Access\AuthorityHeads;
 use Tariffler\Core\Access\DecideAccess;
+use Tariffler\Core\Access\PolicyView;
 use Tariffler\Core\Access\SignedSnapshotExporter;
 use Tariffler\Core\Catalog\AssignPlan;
 use Tariffler\Core\Catalog\BuiltinFeatureEvaluator;
 use Tariffler\Core\Catalog\PublishPlanVersion;
 use Tariffler\Core\Contracts\AuthorityVerifier;
+use Tariffler\Core\Contracts\CoverageContributor;
 use Tariffler\Core\Contracts\FeatureEvaluator;
 use Tariffler\Core\Data\AccessQuery;
 use Tariffler\Core\Data\AdminProof;
@@ -27,12 +30,14 @@ use Tariffler\Core\Data\AuthorityEvidence;
 use Tariffler\Core\Data\AuthorityProof;
 use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\CommandIdentity;
+use Tariffler\Core\Data\CoverageCandidate;
 use Tariffler\Core\Data\FeatureEvaluation;
 use Tariffler\Core\Data\PlanTermView;
 use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Data\SubjectRef;
 use Tariffler\Core\Database\CentralConnection;
 use Tariffler\Core\Enums\CommandResultCode;
+use Tariffler\Core\Enums\DecisionReason;
 use Tariffler\Core\Enums\EvidenceOutcome;
 use Tariffler\Core\Enums\FundingMode;
 use Tariffler\Core\Enums\OverridePolicy;
@@ -144,7 +149,6 @@ final class UpstreamContractsPostgresTest extends TestCase
         $extensions->method('handler')->willReturnCallback(
             static fn (string $slot, string $key): object => $key === 'custom.attributed@1' ? $customEvaluator : $builtin,
         );
-        $extensions->method('resolve')->willReturn([]);
         $this->app->instance(Extensions::class, $extensions);
 
         $planId = (string) Str::uuid();
@@ -180,6 +184,26 @@ final class UpstreamContractsPostgresTest extends TestCase
         );
         self::assertNull($assigned->rejection);
 
+        $delegateRef = new Ref('acme', 'workspace', 'ws-delegate');
+        $revision = $this->db->table('trf_assignment_revisions')->where('assignment_id', $assigned->resultRef)->sole();
+        $candidate = new CoverageCandidate($f2, $assigned->resultRef, $revision->id, $draft, 'delegated', $subjectRef, 0, 1, 0, FundingMode::Delegated);
+        $contributor = $this->createStub(CoverageContributor::class);
+        $contributor->method('candidates')->willReturnCallback(
+            static function (AccessQuery $query, AuthorityProof $proof, PolicyView $policy) use ($delegateRef, $candidate): array {
+                if ($query->beneficiary->key() !== $delegateRef->key()) {
+                    return [];
+                }
+                if ($query->featureKey === 'missing.feature') {
+                    $policy->reportUnresolvedCoverageChain();
+
+                    return [];
+                }
+
+                return [$candidate];
+            },
+        );
+        $extensions->method('resolve')->willReturn([$contributor]);
+
         $decide = $this->app->make(DecideAccess::class);
         $subject = new SubjectRef(new Ref('tariffler', 'space', self::SPACE), $subjectRef);
         $batch = $decide->decideMany($subject, ['seats.limit', 'api.access', 'missing.feature', '42', '42']);
@@ -190,6 +214,13 @@ final class UpstreamContractsPostgresTest extends TestCase
         self::assertFalse($batch->allows('42'));
         self::assertSame(['seat_cap' => 25, 'region' => 'eu'], $batch->get('seats.limit')?->attributes);
         self::assertNull($batch->get('api.access')?->limitMinor);
+
+        $delegate = new SubjectRef($subject->space, $delegateRef);
+        foreach ([['missing.feature', 'api.access'], ['api.access', 'missing.feature']] as $keys) {
+            $delegated = $decide->decideMany($delegate, $keys);
+            self::assertTrue($delegated->allows('api.access'));
+            self::assertSame(DecisionReason::UnresolvedChain, $delegated->get('missing.feature')?->reason);
+        }
 
         $kp = sodium_crypto_sign_keypair();
         $exporter = new SignedSnapshotExporter($decide);
@@ -438,6 +469,21 @@ final class UpstreamContractsPostgresTest extends TestCase
         self::assertSame('75', $remBefore['available']);
         self::assertSame('75', $remBefore['monthly_remaining']);
 
+        $changeFrom = $now->modify('+1 day');
+        $changeUntil = $now->modify('+2 days');
+        $replacement = [$assignment, $basis, 'org.dept_1.team_a', $subject, $meter, $pool1, $changeFrom, $changeUntil, 'org.dept_1.team_a', '75', $this->calendar];
+        $proof = $this->proof(ConfigureFunding::BIND_POOL, 'bw-team', 'bw-team-future', ConfigureFunding::bindingInput(...$replacement), 1);
+        self::assertSame(CommandResultCode::Succeeded, $funding->bindPool($proof, 1, ...$replacement)->resultCode);
+        self::assertSame('170', $read->remaining($queryTeam, $meter, $now)['eligible']);
+        self::assertSame('20', $read->remaining($queryTeam, $meter, $changeFrom)['eligible']);
+        self::assertSame('170', $read->remaining($queryTeam, $meter, $changeUntil)['eligible']);
+        $retained = $this->db->table('trf_pool_bindings')->where(['binding_key' => 'bw-team', 'revision' => 2])
+            ->where('segment', '>', 1)->get();
+        self::assertCount(2, $retained);
+        foreach ($retained as $segment) {
+            self::assertSame([$pool1, $pool2, $pool3], $funding->bindingPools($this->db, self::SPACE, $segment));
+        }
+
         // Reserve 50 on team_a (draws 20 from pool1 + 30 spillover from pool2).
         // Verify single sorted ORDER BY id binding window lock pass in D6 order.
         $this->db->flushQueryLog();
@@ -529,10 +575,50 @@ final class UpstreamContractsPostgresTest extends TestCase
         $corr3 = $correct->correct($this->commandIdentity($queryTeam, CorrectUsage::ACTION, 'bw-c3', CorrectUsage::input($queryTeam, $fact3, new Ref('commerce', 'reason', 'adj2'))), $queryTeam, $fact3, new Ref('commerce', 'reason', 'adj2'));
         self::assertSame('30', $corr3->included);
         self::assertSame('0', $corr3->unresolved);
+        self::assertSame('30', $read->explain($fact3, 3, $queryTeam)['quantity']);
+        self::assertSame(['reason' => 'fact_unavailable'], $read->explain($fact3, 3, $querySib));
         self::assertSame('30', $this->db->table('trf_binding_windows')->where('sublimit_key', 'org.dept_1.team_a')->value('used'));
         self::assertSame('30', $this->db->table('trf_binding_windows')->where('sublimit_key', 'org.dept_1')->value('used'));
         self::assertSame('30', $this->db->table('trf_binding_windows')->where('sublimit_key', 'org')->value('used'));
 
+        self::assertSame([], $this->app->make(VerifyProjections::class)->verify(self::SPACE));
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function test_releasing_a_freeze_expires_the_quantity_after_grant_closure(bool $void): void
+    {
+        [$meter] = $this->seedAccessCatalog();
+        $pool = $this->createPool('closed-pool', $meter, PoolMode::FiniteGrants);
+        $grant = $this->issueGrant($pool, 'closed-grant', '100');
+        $ledger = $this->app->make(GrantLedger::class);
+        $evidence = new Ref('commerce', 'evidence', 'refund');
+        $freeze = $ledger->prepareRefundFreeze(
+            $this->proof(GrantLedger::PREPARE_REFUND_FREEZE, $grant, 'freeze', GrantLedger::refundFreezeInput($pool, '40', 'refund', $evidence)),
+            $pool, '40', 'refund', $evidence,
+        );
+        self::assertSame(CommandResultCode::Succeeded, $freeze->resultCode);
+        if ($void) {
+            $at = CommandJournal::now($this->db);
+            $args = [$pool, $at, 'closed', $evidence];
+            $closure = $ledger->voidGrant($this->proof(GrantLedger::VOID_GRANT, $grant, 'close', GrantLedger::voidInput(...$args)), ...$args);
+        } else {
+            $at = $this->start->modify('+10 days');
+            $closure = $ledger->expireGrant($this->proof(GrantLedger::EXPIRE_GRANT, $grant, 'close', GrantLedger::expiryInput($pool, $at)), $pool, $at);
+        }
+        self::assertSame(CommandResultCode::Succeeded, $closure->resultCode);
+
+        $args = [$pool, $freeze->resultRef, 'cancelled', $evidence];
+        $input = GrantLedger::releaseFreezeInput(...$args);
+        foreach (['release', 'release-again'] as $key) {
+            $released = $ledger->releaseRefundFreeze($this->proof(GrantLedger::RELEASE_REFUND_FREEZE, $grant, $key, $input), ...$args);
+            self::assertSame(CommandResultCode::Succeeded, $released->resultCode);
+            self::assertSame('0', $released->resultBody['free_minor']);
+        }
+        self::assertSame('100', $this->db->table('trf_grants')->where('id', $grant)->value('expired'));
+        self::assertSame('100', $this->db->table('trf_pool_balances')->where('pool_id', $pool)->value('expired'));
+        $movement = $this->db->table('trf_movements')->where('effect_key', 'refund_freeze_release:'.$freeze->resultRef)->sole();
+        self::assertSame(['-40', '40'], [$movement->delta_frozen, $movement->delta_expired]);
         self::assertSame([], $this->app->make(VerifyProjections::class)->verify(self::SPACE));
     }
 

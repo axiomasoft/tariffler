@@ -54,7 +54,7 @@ final readonly class CorrectUsage
         $space = $identity->space->externalId;
         $receipt = $this->store->runRevision(
             $identity, $query, $proof,
-            fn (PostgresConnection $db) => $this->store->lockFact($db, $space, $replacement->source, $replacement->factId),
+            static function (): void {},
             fn (PostgresConnection $db): CommandEffect => $this->correctLocked($db, $space, $query, $replacement, $reason),
         );
 
@@ -77,8 +77,17 @@ final readonly class CorrectUsage
         if (! UsageStore::sameSubject($query, $snapshot)) {
             return UsageStore::reject('fact_unavailable');
         }
-        if ($gaugeWindow === null && $this->revisions->isGaugeRevision($db, $space, $fact->source, $head)) {
-            return UsageStore::reject('conflict');
+        if ($gaugeWindow !== null) {
+            $windows = [$gaugeWindow];
+        } else {
+            // The snapshot is fixed for the chain. Re-read the head after taking both gates.
+            $windows = $this->store->lockSnapshotWindows($db, $space, $snapshot);
+            $this->store->lockFact($db, $space, $fact->source, $fact->factId);
+            $head = $this->revisions->revision($db, $space, $fact->source, $fact->factId)
+                ?? throw new CatalogRejection('predecessor_expected');
+            if ($this->revisions->isGaugeRevision($db, $space, $fact->source, $head)) {
+                return UsageStore::reject('conflict');
+            }
         }
         if (! UsageRevisions::matchesSnapshot($fact, $snapshot) || $fact->workRef !== $head->work_ref || $fact->attempt !== $head->attempt_ref) {
             return UsageStore::reject('conflict');
@@ -98,7 +107,6 @@ final readonly class CorrectUsage
         if (! hash_equals($head->digest, $fact->predecessorDigest ?? '')) {
             return UsageStore::reject('conflict');
         }
-        $windows = $gaugeWindow === null ? $this->store->lockSnapshotWindows($db, $space, $snapshot) : [$gaugeWindow];
         if (count($windows) !== count($snapshot->windows)) {
             return UsageStore::reject('stream_window_unavailable');
         }

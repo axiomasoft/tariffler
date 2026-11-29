@@ -112,6 +112,7 @@ final readonly class SignedSnapshotExporter
 
     /**
      * Build, canonicalize (RFC 8785 JCS), compute SHA-256 Merkle proofs, and sign a snapshot payload.
+     * Public payload values use stdClass when PHP array encoding would change the JSON type.
      *
      * @param  array<string, array<string, mixed>>  $features
      * @param  array<string, array<string, mixed>>  $quotas
@@ -159,12 +160,14 @@ final readonly class SignedSnapshotExporter
         ];
 
         $canonicalJson = CanonicalJson::encode($payload);
-        $decodedObj = json_decode($canonicalJson, false, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
+        $decodedObj = json_decode($canonicalJson, flags: JSON_THROW_ON_ERROR);
         if (! $decodedObj instanceof stdClass) {
             throw new RuntimeException('Canonical snapshot JSON must decode as an object.');
         }
-        /** @var array<string, mixed> $decodedPayload */
-        $decodedPayload = json_decode($canonicalJson, true, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
+        $decodedPayload = [];
+        foreach (array_keys($payload) as $key) {
+            $decodedPayload[$key] = self::publicValue($decodedObj->{$key});
+        }
         $signature = base64_encode(sodium_crypto_sign_detached($canonicalJson, $secretKey));
         [$merkleRoot, $merkleProofs] = self::buildMerkleTree($decodedObj);
 
@@ -221,7 +224,7 @@ final readonly class SignedSnapshotExporter
         }
 
         try {
-            $decodedObj = json_decode($canonicalJson, false, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
+            $decodedObj = json_decode($canonicalJson, flags: JSON_THROW_ON_ERROR);
             if (! $decodedObj instanceof stdClass) {
                 return false;
             }
@@ -273,8 +276,7 @@ final readonly class SignedSnapshotExporter
                     || ! self::sameMerkleProofs($computedProofs, $snapshot->merkleProofs)) {
                     return false;
                 }
-                $authenticatedPayload = json_decode($canonicalJson, true, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
-                if (! is_array($authenticatedPayload) || ! self::sameDecodedPayload($authenticatedPayload, $snapshot->payload)) {
+                if (! hash_equals($canonicalJson, CanonicalJson::encode((object) $snapshot->payload))) {
                     return false;
                 }
             }
@@ -283,6 +285,18 @@ final readonly class SignedSnapshotExporter
         } catch (Throwable) {
             return false;
         }
+    }
+
+    private static function publicValue(mixed $value): mixed
+    {
+        if ($value instanceof stdClass) {
+            $fields = array_map(self::publicValue(...), get_object_vars($value));
+
+            // Keep array access for maps that still encode as objects.
+            return array_is_list($fields) ? (object) $fields : $fields;
+        }
+
+        return is_array($value) ? array_map(self::publicValue(...), $value) : $value;
     }
 
     /**

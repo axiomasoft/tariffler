@@ -32,6 +32,7 @@ use Tariffler\Quotas\Storage\UsageStore;
 
 /**
  * @phpstan-import-type Consent from QuotaStore
+ * @phpstan-import-type Revision from UsageRevisions
  * @phpstan-import-type Window from UsageStore
  */
 final readonly class SettleUsage
@@ -169,7 +170,7 @@ final readonly class SettleUsage
         }
         $receipt = $this->store->runRevision(
             $identity, $query, $proof,
-            fn (PostgresConnection $db) => $this->store->lockFact($db, $space, $fact->source, $fact->factId),
+            static function (): void {},
             fn (PostgresConnection $db, int $epoch): CommandEffect => $this->recordLocked($db, $space, $query, $basis, $fact, $epoch, $capability),
         );
 
@@ -185,13 +186,7 @@ final readonly class SettleUsage
     ): CommandEffect {
         $previous = $this->revisions->revision($db, $space, $fact->source, $fact->factId, 1);
         if ($previous !== null) {
-            $snapshot = $this->store->snapshotById($db, $space, $previous->snapshot_id);
-            if (! UsageStore::sameSubject($query, $snapshot) || $previous->reservation_id !== null || ! UsageRevisions::matchesSnapshot($fact, $snapshot)
-                || $this->revisions->isGaugeRevision($db, $space, $fact->source, $previous)) {
-                return UsageStore::reject('conflict');
-            }
-
-            return UsageRevisions::replay($previous, UsageRevisions::digest($fact, $snapshot, approval: (array) $basis));
+            return $this->replayRecord($db, $space, $query, $basis, $fact, $previous);
         }
         if ($gaugeWindow === null && self::isReservedGaugeId($fact->factId)) {
             return UsageStore::reject('conflict');
@@ -210,13 +205,20 @@ final readonly class SettleUsage
         if ($consent === null || $paidBasis === null || ($gaugeBasis !== null && $paidBasis->key() !== $gaugeBasis->key())) {
             return UsageStore::reject('consent_unavailable');
         }
-        if ($capability === null || $capability->version !== $consent->billing_route_version || $capability->validUntil <= CommandJournal::now($db)) {
-            throw new CatalogRejection('billing_route_unqualified');
-        }
         $windows = UsageStore::workWindows(
             $gaugeWindow === null ? $this->store->lockWindows($db, $space, [$paidBasis], $fact->from, exclusive: true) : [$gaugeWindow],
             $paidBasis, null,
         );
+        if ($gaugeWindow === null) {
+            $this->store->lockFact($db, $space, $fact->source, $fact->factId);
+            $previous = $this->revisions->revision($db, $space, $fact->source, $fact->factId, 1);
+            if ($previous !== null) {
+                return $this->replayRecord($db, $space, $query, $basis, $fact, $previous);
+            }
+        }
+        if ($capability === null || $capability->version !== $consent->billing_route_version || $capability->validUntil <= CommandJournal::now($db)) {
+            throw new CatalogRejection('billing_route_unqualified');
+        }
         if ($windows === []) {
             return UsageStore::reject('stream_window_unavailable');
         }
@@ -254,6 +256,19 @@ final readonly class SettleUsage
         }
 
         return $result;
+    }
+
+    /** @param Revision $previous */
+    private function replayRecord(
+        PostgresConnection $db, string $space, AccessQuery $query, PreapprovedBasis $basis, UsageFact $fact, stdClass $previous,
+    ): CommandEffect {
+        $snapshot = $this->store->snapshotById($db, $space, $previous->snapshot_id);
+        if (! UsageStore::sameSubject($query, $snapshot) || $previous->reservation_id !== null || ! UsageRevisions::matchesSnapshot($fact, $snapshot)
+            || $this->revisions->isGaugeRevision($db, $space, $fact->source, $previous)) {
+            return UsageStore::reject('conflict');
+        }
+
+        return UsageRevisions::replay($previous, UsageRevisions::digest($fact, $snapshot, approval: (array) $basis));
     }
 
     /** @internal Qualifies the original commercial route before starting an economic transaction. */

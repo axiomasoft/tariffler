@@ -141,6 +141,12 @@ final class PolicyView
         return $this->unresolvedCoverageChain;
     }
 
+    /** @internal */
+    public function resetUnresolvedCoverageChain(): void
+    {
+        $this->unresolvedCoverageChain = false;
+    }
+
     /** @return AssignmentRow|null */
     public function sponsorAssignment(string $assignmentId, Ref $owner, ?string $context): ?stdClass
     {

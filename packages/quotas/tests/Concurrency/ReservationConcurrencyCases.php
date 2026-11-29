@@ -499,7 +499,8 @@ abstract class ReservationConcurrencyCases extends TestCase
     {
         $position = -1;
         foreach ($tables as $table) {
-            $matches = array_keys(array_filter($sql, static fn (string $statement): bool => str_contains($statement, '"'.Fixture::PREFIX.$table.'"')));
+            $target = $table === 'pg_advisory_xact_lock' ? $table : '"'.Fixture::PREFIX.$table.'"';
+            $matches = array_keys(array_filter($sql, static fn (string $statement): bool => str_contains($statement, $target)));
             self::assertNotEmpty($matches, implode("\n", $sql));
             self::assertGreaterThan($position, $matches[0], implode("\n", $sql));
             $position = $matches[0];

@@ -433,16 +433,24 @@ final readonly class GrantLedger
             }
 
             $amount = $freeze->amount_minor;
-            $nowTimestamp = CatalogStore::timestamp(CommandJournal::now($db));
+            $now = CommandJournal::now($db);
+            $nowTimestamp = CatalogStore::timestamp($now);
+            $cutoff = $grant->voided_at ?? $grant->expires_at;
+            $closed = ($cutoff !== null && new DateTimeImmutable($cutoff) <= $now)
+                || $this->store->query($db, 'trf_movements', $space)
+                    ->whereIn('effect_key', ['grant_expire:'.$effectiveGrantId, 'grant_void:'.$effectiveGrantId])->exists();
+            $expired = $closed ? $amount : '0';
             $newGrantFrozen = bcsub($grant->frozen, $amount, 0);
-            $this->store->query($db, 'trf_grants', $space)->where('id', $effectiveGrantId)->update(['frozen' => $newGrantFrozen]);
+            $newGrantExpired = bcadd($grant->expired, $expired, 0);
+            $this->store->query($db, 'trf_grants', $space)->where('id', $effectiveGrantId)
+                ->update(['frozen' => $newGrantFrozen, 'expired' => $newGrantExpired]);
             $this->store->query($db, 'trf_pool_balances', $space)->where('pool_id', $pool)
-                ->update(['frozen' => bcsub($balance->frozen, $amount, 0)]);
+                ->update(['frozen' => bcsub($balance->frozen, $amount, 0), 'expired' => bcadd($balance->expired, $expired, 0)]);
             $this->store->movement($db, [
                 'space_id' => $space, 'pool_id' => $pool, 'grant_id' => $effectiveGrantId,
                 'effect_key' => 'refund_freeze_release:'.$targetFreezeId, 'kind' => 'refund_freeze_release',
                 'source_ref' => $proof->source->key(), 'delta_frozen' => bcsub('0', $amount, 0),
-                'effective_at' => $nowTimestamp,
+                'delta_expired' => $expired, 'effective_at' => $nowTimestamp,
             ]);
             $this->store->query($db, 'trf_grant_freezes', $space)->where('id', $targetFreezeId)->update([
                 'state' => 'released',
@@ -450,6 +458,7 @@ final readonly class GrantLedger
             ]);
 
             $grant->frozen = $newGrantFrozen;
+            $grant->expired = $newGrantExpired;
 
             return new CommandEffect(ref: $targetFreezeId, body: [
                 'grant_id' => $grantId, 'pool_id' => $pool, 'amount_minor' => $amount,
@@ -652,7 +661,7 @@ final readonly class GrantLedger
         $later = [];
         $movements = $this->store->query($db, 'trf_movements', $space)->where('pool_id', $pool)
             ->where('effective_at', '>', CatalogStore::timestamp($at))
-            ->whereIn('kind', ['grant_void', 'grant_expire', 'transfer_out']);
+            ->whereIn('kind', ['grant_void', 'grant_expire', 'transfer_out', 'refund_freeze_release']);
         /** @var object{grant_id: string, delta_granted: numeric-string, delta_expired: numeric-string} $movement */
         foreach ($movements->cursor() as $movement) {
             $change = bcsub($movement->delta_expired, $movement->delta_granted, 0);

@@ -61,7 +61,7 @@ final readonly class ReadUsage
         }
         $query = new AccessQuery(
             $viewer->space, $viewer->viewer ?? $viewer->actor, $viewer->beneficiary, $viewer->featureKey, $viewer->serviceContext,
-            seller: $viewer->seller, environment: $viewer->environment,
+            seller: $viewer->seller, environment: $viewer->environment, coveragePath: $viewer->coveragePath,
         );
         $space = UsageStore::uuid($query->space->externalId);
         $key = CanonicalJson::commandDigest([$fact->source, $fact->factId, (string) $revision]);

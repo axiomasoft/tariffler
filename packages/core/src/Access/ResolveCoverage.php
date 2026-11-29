@@ -23,6 +23,7 @@ final readonly class ResolveCoverage
 
     public function resolve(AccessQuery $query, AuthorityProof $proof, PolicyView $policy, ?CoverageTrace $trace = null): CoverageCandidate|DecisionReason|null
     {
+        $policy->resetUnresolvedCoverageChain();
         if ($policy->locallyBlocked($query)) {
             return DecisionReason::LocalBlock;
         }

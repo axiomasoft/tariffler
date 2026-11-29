@@ -172,8 +172,7 @@ trait UsageRevisionCases
         $this->db->disableQueryLog();
         $locks = array_values(array_filter($queries, static fn (string $sql): bool => str_contains($sql, 'pg_advisory_xact_lock')
             || str_contains($sql, 'for share') || str_contains($sql, 'for no key update')));
-        self::assertStringContainsString('pg_advisory_xact_lock', $locks[0]);
-        $this->assertOrder($locks, ['trf_spaces', 'trf_authority_heads', 'trf_stream_windows', 'trf_pool_balances',
+        $this->assertOrder($locks, ['trf_spaces', 'trf_authority_heads', 'trf_stream_windows', 'pg_advisory_xact_lock', 'trf_pool_balances',
             'trf_binding_windows', 'trf_grants', 'trf_consent_windows']);
         self::assertSame($digest2, $result2->digest);
         $this->assertSplit(['200', '260', '0'], $this->revisionCorrect('A', $fact3, 'third'));

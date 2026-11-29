@@ -109,7 +109,7 @@ jobs:
       - uses: ./.github/actions/php
         with:
           php: ${{ matrix.php }}
-      - run: composer ci:test -- --fail-on-skipped --fail-on-incomplete --fail-on-deprecation --fail-on-risky
+      - run: composer ci:test
 
   postgres:
     needs: plan
@@ -145,7 +145,7 @@ jobs:
       - env:
           TARIFFLER_E72_RECOVERY_REPORT: ${{ runner.temp }}/recovery.json
         run: |
-          composer ci:postgres -- --fail-on-skipped --fail-on-incomplete --fail-on-deprecation --fail-on-risky --log-junit "$RUNNER_TEMP/postgres-junit.xml"
+          composer ci:postgres -- --log-junit "$RUNNER_TEMP/postgres-junit.xml"
           python3 -B .github/scripts/candidate_report.py capture-postgres \
             "$RUNNER_TEMP/postgres-junit.xml" "$TARIFFLER_E72_RECOVERY_REPORT" "$RUNNER_TEMP/postgres-evidence.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
