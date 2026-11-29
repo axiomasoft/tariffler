@@ -68,7 +68,7 @@ jobs:
       - name: Audit workflow permissions and external actions
         uses: zizmorcore/zizmor-action@cc914d7f3750a2d13d75c7f184a1060aa0e9d482 # v0.6.4
         with:
-          version: v1.31.1
+          version: v1.30.1
           advanced-security: false
           online-audits: false
           min-severity: medium
@@ -142,13 +142,27 @@ jobs:
       - uses: ./.github/actions/php
         with:
           php: '8.4'
-      - run: composer ci:postgres
+      - env:
+          TARIFFLER_E72_RECOVERY_REPORT: ${{ runner.temp }}/recovery.json
+        run: |
+          composer ci:postgres -- --log-junit "$RUNNER_TEMP/postgres-junit.xml"
+          python3 -B .github/scripts/candidate_report.py capture-postgres \
+            "$RUNNER_TEMP/postgres-junit.xml" "$TARIFFLER_E72_RECOVERY_REPORT" "$RUNNER_TEMP/postgres-evidence.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tariffler-postgres-evidence
+          path: ${{ runner.temp }}/postgres-evidence.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
 
   archive:
     needs: plan
     if: needs.plan.outputs.archive == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
+    outputs:
+      dist_sha256: ${{ steps.build.outputs.dist_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -156,18 +170,22 @@ jobs:
       - uses: ./.github/actions/php
         with:
           php: '8.4'
-      - env:
+      - id: build
+        env:
           TARIFFLER_DIST: ${{ runner.temp }}/tariffler-dist
         run: |
+          test -z "$(git status --porcelain)"
           export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
           composer ci:build-dist
-          test -s "$TARIFFLER_DIST/packages.json"
-          test -n "$(find "$TARIFFLER_DIST" -type f -name '*.zip' -print -quit)"
+          php scripts/verify-dist.php "$TARIFFLER_DIST" >/dev/null
+          dist_sha256=$(sha256sum "$TARIFFLER_DIST/packages.json")
+          echo "dist_sha256=${dist_sha256%% *}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tariffler-dist
           path: ${{ runner.temp }}/tariffler-dist
           if-no-files-found: error
+          overwrite: true
           retention-days: 3
 
   consumer:
@@ -219,6 +237,7 @@ jobs:
           name: tariffler-consumer-php-${{ matrix.php }}
           path: ${{ runner.temp }}/consumer-${{ matrix.php }}.json
           if-no-files-found: error
+          overwrite: true
           retention-days: 3
 
   gate:
@@ -242,3 +261,23 @@ jobs:
           path: ${{ runner.temp }}/consumer-matrix
       - if: needs.consumer.result == 'success'
         run: python3 .github/scripts/consumer_report.py "$RUNNER_TEMP"/consumer-matrix/consumer-*.json >> "$GITHUB_STEP_SUMMARY"
+      - if: needs.unit.result == 'success' && needs.postgres.result == 'success' && needs.archive.result == 'success' && needs.consumer.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tariffler-postgres-evidence
+          path: ${{ runner.temp }}/postgres-evidence
+      - if: needs.unit.result == 'success' && needs.postgres.result == 'success' && needs.archive.result == 'success' && needs.consumer.result == 'success'
+        env:
+          DIST_SHA256: ${{ needs.archive.outputs.dist_sha256 }}
+        run: |
+          python3 -B .github/scripts/candidate_report.py assemble "$DIST_SHA256" \
+            "$RUNNER_TEMP/postgres-evidence/postgres-evidence.json" "$RUNNER_TEMP/candidate" \
+            "$RUNNER_TEMP"/consumer-matrix/consumer-*.json
+          cat "$RUNNER_TEMP/candidate/candidate.md" >> "$GITHUB_STEP_SUMMARY"
+      - if: needs.unit.result == 'success' && needs.postgres.result == 'success' && needs.archive.result == 'success' && needs.consumer.result == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tariffler-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate/
+          if-no-files-found: error
+          retention-days: 3

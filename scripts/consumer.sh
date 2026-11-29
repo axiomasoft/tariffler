@@ -14,19 +14,29 @@ php "$root/scripts/verify-dist.php" "$feed" "$index" >/dev/null
 
 export COMPOSER=composer.json COMPOSER_HOME="$candidate/composer"
 export COMPOSER_CACHE_DIR="${COMPOSER_CACHE_DIR:-$candidate/cache}"
+export COMPOSER_MAX_PARALLEL_HTTP="${COMPOSER_MAX_PARALLEL_HTTP:-1}"
+export COMPOSER_PROCESS_TIMEOUT="${COMPOSER_PROCESS_TIMEOUT:-60}"
 unset COMPOSER_VENDOR_DIR COMPOSER_NO_DEV
 
 install() {
     php "$root/scripts/verify-dist.php" "$feed" >/dev/null
     local attempt status
+    local diagnostics="$PWD/composer-require.stderr"
     for ((attempt = 1; ; attempt++)); do
         status=0
-        composer require "$@" --no-interaction --prefer-dist --no-progress || status=$?
+        composer require "$@" --no-interaction --prefer-dist --no-progress 2>"$diagnostics" || status=$?
+        cat "$diagnostics" >&2
         printf 'composer require %s -> exit %d\n' "$*" "$status" >&2
-        if (( status == 0 )); then
-            break
-        fi
-        if (( status != 100 || attempt == 4 )); then
+        case $status in
+            0) return 0 ;;
+            100) ;;
+            1)
+                # A network failure can surface as exit 1 after Composer falls back to Git.
+                grep -Eq 'Failed to download .* from dist: curl error (6|7|28|35|52|55|56)([^[:digit:]]|$)' "$diagnostics" || return "$status"
+                ;;
+            *) return "$status" ;;
+        esac
+        if (( attempt == 4 )); then
             return "$status"
         fi
         printf 'Retrying Composer after a transport failure in %d second(s).\n' "$attempt" >&2

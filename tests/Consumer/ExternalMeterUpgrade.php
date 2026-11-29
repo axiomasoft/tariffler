@@ -57,7 +57,7 @@ final readonly class ExternalMeterUpgrade
     public function after(array $before): array
     {
         QuotaFixture::same('2', MeterPlugin::CURRENT, 'Updated extension version');
-        $f = new QuotaFixture($this->app, $this->sandbox, existingSpace: $before['space']);
+        $f = new QuotaFixture($this->app, $this->sandbox, existing: $before['space']);
         $handler = $this->handler();
         $newMeter = $f->registerMeter($handler);
         $basis = ConsumerData::ref('basis', 'v2-contract');

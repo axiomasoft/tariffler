@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tariffler\Tests\Unit;
 
 use Illuminate\Filesystem\Filesystem;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Process\Process;
 use ZipArchive;
@@ -277,7 +278,10 @@ final class DistributionTest extends TestCase
         self::assertStringContainsString('Candidate archive checksum mismatch', $process->getErrorOutput());
     }
 
-    public function test_consumer_retries_transport_failure_and_stops_on_dependency_conflict(): void
+    #[TestWith([100, 'curl error 28 while downloading package metadata', 2, 2])]
+    #[TestWith([1, 'Failed to download league/uri-interfaces from dist: curl error 28 while downloading https://api.github.com/example: SSL connection timeout', 2, 2])]
+    #[TestWith([1, 'Archive extraction failed', 1, 1])]
+    public function test_consumer_retries_only_transport_failures(int $firstStatus, string $diagnostic, int $expectedStatus, int $attempts): void
     {
         $dist = $this->buildDist();
         $bin = "$this->workspace/bin";
@@ -295,7 +299,8 @@ final class DistributionTest extends TestCase
             if [[ ! -f $COMPOSER_CACHE_DIR/downloaded ]]; then
                 mkdir -p "$COMPOSER_CACHE_DIR"
                 touch "$COMPOSER_CACHE_DIR/downloaded"
-                exit 100
+                printf '%s\n' "$TARIFFLER_TEST_COMPOSER_DIAGNOSTIC" >&2
+                exit "$TARIFFLER_TEST_COMPOSER_STATUS"
             fi
             exit 2
             BASH);
@@ -310,13 +315,16 @@ final class DistributionTest extends TestCase
                 'PATH' => $bin.PATH_SEPARATOR.getenv('PATH'),
                 'TARIFFLER_DIST' => $dist,
                 'TARIFFLER_TEST_COMPOSER_CALLS' => $calls,
+                'TARIFFLER_TEST_COMPOSER_DIAGNOSTIC' => $diagnostic,
+                'TARIFFLER_TEST_COMPOSER_STATUS' => (string) $firstStatus,
             ],
         );
 
-        self::assertSame(2, $process->run(), $process->getOutput().$process->getErrorOutput());
-        self::assertSame("require\nrequire\n", file_get_contents($calls));
-        self::assertStringContainsString('-> exit 100', $process->getErrorOutput());
-        self::assertStringContainsString('-> exit 2', $process->getErrorOutput());
+        self::assertSame($expectedStatus, $process->run(), $process->getOutput().$process->getErrorOutput());
+        self::assertSame(str_repeat("require\n", $attempts), file_get_contents($calls));
+        self::assertStringContainsString($diagnostic, $process->getErrorOutput());
+        self::assertStringContainsString("-> exit $firstStatus", $process->getErrorOutput());
+        self::assertStringContainsString("-> exit $expectedStatus", $process->getErrorOutput());
     }
 
     private function buildDist(): string
