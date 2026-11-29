@@ -6,6 +6,7 @@ namespace Tariffler\Quotas\Funding;
 
 use DateTimeImmutable;
 use Illuminate\Database\PostgresConnection;
+use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
@@ -268,6 +269,228 @@ final readonly class ConfigureFunding
     }
 
     /**
+     * Collect all applicable bindings (selected binding plus hierarchical coveragePath ancestors), deduplicated.
+     *
+     * @internal
+     *
+     * @param  Binding|null  $selectedBinding
+     * @return list<Binding>
+     */
+    public function applicableBindings(
+        PostgresConnection $db,
+        string $space,
+        CoverageDecision $decision,
+        string $meterId,
+        DateTimeImmutable $at,
+        ?string $coveragePath = null,
+        ?stdClass $selectedBinding = null,
+    ): array {
+        $bindings = [];
+        $seen = [];
+        if ($coveragePath !== null && $decision->outcome === DecisionOutcome::Allow
+            && $decision->assignmentId !== null && $decision->includedFunding !== null && $decision->scopeRef !== null) {
+            $ancestors = CoveragePath::ancestors($coveragePath);
+            $epoch = $decision->policyEpoch ?? $this->store->policyEpoch($db, $space);
+            /** @var list<Binding> $rows */
+            $rows = $this->store->policyAt($this->store->query($db, 'trf_pool_bindings', $space), $at, $epoch)
+                ->where('assignment_id', Ref::normalizeId($decision->assignmentId))
+                ->where('included_basis_ref', $decision->includedFunding->key())
+                ->where('scope_ref', $decision->scopeRef->key())
+                ->where('meter_id', Ref::normalizeId($meterId))
+                ->whereIn('coverage_selector', $ancestors)
+                ->get()
+                ->all();
+
+            $bySelector = [];
+            foreach ($rows as $row) {
+                $bySelector[$row->coverage_selector] = $row;
+            }
+            foreach ($ancestors as $ancestor) {
+                $row = $bySelector[$ancestor] ?? null;
+                if ($row !== null && ! isset($seen[$row->id])) {
+                    $seen[$row->id] = true;
+                    $bindings[] = $row;
+                }
+            }
+        }
+        if ($selectedBinding !== null && ! isset($seen[$selectedBinding->id])) {
+            $bindings[] = $selectedBinding;
+        }
+
+        return $bindings;
+    }
+
+    /**
+     * Materialize and lock all binding windows for the given bindings in a single D6 ORDER BY id ASC pass.
+     *
+     * @internal
+     *
+     * @param  list<Binding>  $bindings
+     * @return array<string, array{id: string, period_key: string, limit: string, held: string, used: string, available: string, binding_ids: list<string>}>
+     */
+    public function materializeBindingWindowsBatch(
+        PostgresConnection $db,
+        string $space,
+        int $epoch,
+        array $bindings,
+        DateTimeImmutable $at,
+    ): array {
+        $entries = [];
+        foreach ($bindings as $binding) {
+            if ($binding->sublimit_key === null || $binding->sublimit_minor === null) {
+                continue;
+            }
+            $this->checkEffective($db, 'trf_pool_bindings', $space, $binding->id, $at, $epoch);
+            $calendar = QuotaStore::calendar($binding->sublimit_calendar_ref, $binding->sublimit_calendar_version, $binding->sublimit_calendar_rules);
+            $period = $calendar->period($at);
+            $entryKey = $binding->pool_id.'|'.$binding->sublimit_key.'|'.$period['key'];
+            if (isset($entries[$entryKey])) {
+                $entries[$entryKey]['binding_ids'][] = $binding->id;
+                $entries[$entryKey]['limit'] = MinorUnits::min($entries[$entryKey]['limit'], $binding->sublimit_minor);
+
+                continue;
+            }
+            $entries[$entryKey] = [
+                'pool_id' => $binding->pool_id,
+                'sublimit_key' => $binding->sublimit_key,
+                'period_key' => $period['key'],
+                'period' => $period,
+                'calendar_version' => $calendar->version,
+                'limit' => $binding->sublimit_minor,
+                'binding_ids' => [$binding->id],
+            ];
+        }
+        if ($entries === []) {
+            return [];
+        }
+
+        ksort($entries, SORT_STRING);
+        $rows = [];
+        foreach ($entries as $entry) {
+            $rows[] = QuotaStore::row($space, [
+                'pool_id' => $entry['pool_id'],
+                'sublimit_key' => $entry['sublimit_key'],
+                'period_key' => $entry['period_key'],
+                'starts_at' => CatalogStore::timestamp($entry['period']['start']),
+                'ends_at' => CatalogStore::timestamp($entry['period']['end']),
+                'limit_minor' => $entry['limit'],
+                'calendar_version' => $entry['calendar_version'],
+            ]);
+        }
+        $this->store->insert($db, 'trf_binding_windows', $rows, ignoreConflicts: true);
+
+        $entryList = array_values($entries);
+        /** @var list<stdClass&object{id: string, pool_id: string, sublimit_key: string, period_key: string, starts_at: string, ends_at: string, limit_minor: numeric-string, held: numeric-string, used: numeric-string}> $locked */
+        $locked = $this->store->query($db, 'trf_binding_windows', $space)
+            ->where(function (Builder $query) use ($entryList): void {
+                foreach ($entryList as $entry) {
+                    $query->orWhere(static function (Builder $sub) use ($entry): void {
+                        $sub->where('pool_id', $entry['pool_id'])
+                            ->where('sublimit_key', $entry['sublimit_key'])
+                            ->where('period_key', $entry['period_key']);
+                    });
+                }
+            })
+            ->orderBy('id')
+            ->lock('for no key update')
+            ->get()
+            ->all();
+
+        $result = [];
+        foreach ($locked as $window) {
+            $entryKey = $window->pool_id.'|'.$window->sublimit_key.'|'.$window->period_key;
+            $entry = $entries[$entryKey] ?? null;
+            if ($entry === null) {
+                continue;
+            }
+            QuotaStore::verifyPeriod($entry['period'], $window);
+            $committed = bcadd($window->held, $window->used, 0);
+            $targetLimit = MinorUnits::max($committed, $entry['limit']);
+            if ($window->limit_minor !== $targetLimit) {
+                $this->store->query($db, 'trf_binding_windows', $space)->where('id', $window->id)->update(['limit_minor' => $targetLimit]);
+            }
+            $result[$window->id] = [
+                'id' => $window->id,
+                'period_key' => $entry['period_key'],
+                'limit' => $entry['limit'],
+                'held' => $window->held,
+                'used' => $window->used,
+                'available' => MinorUnits::max('0', bcsub($entry['limit'], $committed, 0)),
+                'binding_ids' => $entry['binding_ids'],
+            ];
+        }
+        if (count($result) !== count($entries)) {
+            throw new CatalogRejection('window_period_conflict');
+        }
+
+        return $result;
+    }
+
+    /**
+     * Read sublimit availability across selected and ancestor bindings inside a read-only snapshot.
+     *
+     * @internal
+     *
+     * @param  Binding|null  $selectedBinding
+     * @return array{selected_limit: ?numeric-string, selected_remaining: ?numeric-string, selected_window_id: ?string, min_limit: ?numeric-string, min_remaining: ?numeric-string}
+     */
+    public function readSublimitsAt(
+        PostgresConnection $db,
+        string $space,
+        CoverageDecision $decision,
+        string $meterId,
+        DateTimeImmutable $at,
+        ?string $coveragePath = null,
+        ?stdClass $selectedBinding = null,
+    ): array {
+        $bindings = $this->applicableBindings($db, $space, $decision, $meterId, $at, $coveragePath, $selectedBinding);
+        $selectedLimit = null;
+        $selectedRemaining = null;
+        $selectedWindowId = null;
+        $minLimit = null;
+        $minRemaining = null;
+
+        foreach ($bindings as $binding) {
+            if ($binding->sublimit_minor === null || $binding->sublimit_key === null) {
+                continue;
+            }
+            $calendar = QuotaStore::calendar($binding->sublimit_calendar_ref, $binding->sublimit_calendar_version, $binding->sublimit_calendar_rules);
+            $period = $calendar->period($at);
+            /** @var Window|null $window */
+            $window = $this->store->query($db, 'trf_binding_windows', $space)
+                ->where('pool_id', $binding->pool_id)
+                ->where('sublimit_key', $binding->sublimit_key)
+                ->where('period_key', $period['key'])
+                ->first();
+            $limit = $binding->sublimit_minor;
+            if ($window === null) {
+                $remaining = $limit;
+                $windowId = null;
+            } else {
+                QuotaStore::verifyPeriod($period, $window);
+                $remaining = MinorUnits::max('0', bcsub($limit, bcadd($window->held, $window->used, 0), 0));
+                $windowId = $window->id;
+            }
+
+            if ($selectedBinding !== null && $binding->id === $selectedBinding->id) {
+                $selectedLimit = $limit;
+                $selectedRemaining = $remaining;
+                $selectedWindowId = $windowId;
+            }
+            $minLimit = $minLimit === null ? $limit : MinorUnits::min($minLimit, $limit);
+            $minRemaining = $minRemaining === null ? $remaining : MinorUnits::min($minRemaining, $remaining);
+        }
+
+        return [
+            'selected_limit' => $selectedLimit,
+            'selected_remaining' => $selectedRemaining,
+            'selected_window_id' => $selectedWindowId,
+            'min_limit' => $minLimit,
+            'min_remaining' => $minRemaining,
+        ];
+    }
+
+    /**
      * Evaluate hierarchical ltree-compatible coveragePath sublimits from root ancestor to leaf.
      *
      * @return array{available: ?numeric-string, windows: list<OpenWindow>, bindings: list<Binding>}
@@ -280,46 +503,28 @@ final readonly class ConfigureFunding
         DateTimeImmutable $at,
         string $coveragePath,
     ): array {
-        if ($decision->outcome !== DecisionOutcome::Allow || $decision->assignmentId === null
-            || $decision->includedFunding === null || $decision->scopeRef === null) {
+        $bindings = $this->applicableBindings($db, $space, $decision, $meterId, $at, $coveragePath);
+        if ($bindings === []) {
             return ['available' => null, 'windows' => [], 'bindings' => []];
         }
-        $ancestors = CoveragePath::ancestors($coveragePath);
         $epoch = $decision->policyEpoch ?? $this->store->policyEpoch($db, $space);
-        /** @var list<Binding> $rows */
-        $rows = $this->store->policyAt($this->store->query($db, 'trf_pool_bindings', $space), $at, $epoch)
-            ->where('assignment_id', Ref::normalizeId($decision->assignmentId))
-            ->where('included_basis_ref', $decision->includedFunding->key())
-            ->where('scope_ref', $decision->scopeRef->key())
-            ->where('meter_id', Ref::normalizeId($meterId))
-            ->whereIn('coverage_selector', $ancestors)
-            ->get()
-            ->all();
-
-        $bySelector = [];
-        foreach ($rows as $row) {
-            $bySelector[$row->coverage_selector] = $row;
-        }
-
-        $ordered = [];
+        $locked = $this->materializeBindingWindowsBatch($db, $space, $epoch, $bindings, $at);
         $windows = [];
         $minAvailable = null;
-        foreach ($ancestors as $ancestor) {
-            $row = $bySelector[$ancestor] ?? null;
-            if ($row === null) {
-                continue;
-            }
-            $ordered[] = $row;
-            if ($row->sublimit_minor !== null) {
-                $materialized = array_values($this->materializeBindingWindows($db, $space, $epoch, $row->id, [$at]));
-                $window = $materialized[0];
-                $windows[] = $window;
-                $available = MinorUnits::validate($window['available']);
-                $minAvailable = $minAvailable === null ? $available : MinorUnits::min($minAvailable, $available);
-            }
+        foreach ($locked as $window) {
+            $windows[] = [
+                'id' => $window['id'],
+                'period_key' => $window['period_key'],
+                'limit' => $window['limit'],
+                'held' => $window['held'],
+                'used' => $window['used'],
+                'available' => $window['available'],
+            ];
+            $available = MinorUnits::validate($window['available']);
+            $minAvailable = $minAvailable === null ? $available : MinorUnits::min($minAvailable, $available);
         }
 
-        return ['available' => $minAvailable, 'windows' => $windows, 'bindings' => $ordered];
+        return ['available' => $minAvailable, 'windows' => $windows, 'bindings' => $bindings];
     }
 
     /** @return Consent|null A missing or ambiguous consent closes paid admission. */

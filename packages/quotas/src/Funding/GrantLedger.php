@@ -31,7 +31,7 @@ use Tariffler\Quotas\Storage\QuotaStore;
  * @phpstan-import-type Window from QuotaStore
  *
  * @phpstan-type Issue array{occurrence: string, beneficiary_ref: string, agreement_revision: string, initial_minor: numeric-string, starts_at: string, expires_at: ?string, funding_evidence: string, schedule_ref: ?string, priority: int, replaced_grant_id: ?string, amendment_ref: ?string}
- * @phpstan-type GrantFreeze stdClass&object{id: string, pool_id: string, grant_id: string, operation_key: string, amount_minor: numeric-string, state: string, reissued_grant_id: ?string}
+ * @phpstan-type GrantFreeze stdClass&object{id: string, pool_id: string, grant_id: string, effective_grant_id: string, operation_key: string, amount_minor: numeric-string, state: string, reissued_grant_id: ?string, source_ref: string}
  */
 final readonly class GrantLedger
 {
@@ -203,8 +203,13 @@ final readonly class GrantLedger
                 return self::reject('grant_unavailable');
             }
             $existing = $this->lockGrantFreezes($db, $space, $grantId);
+            $sourceKey = $proof->source->key();
             foreach ($existing as $row) {
-                if ($row->operation_key === $proof->operationKey) {
+                if ($row->operation_key === $proof->operationKey && Ref::fromKey($row->source_ref)?->key() === $sourceKey) {
+                    if ($row->amount_minor !== $input['amount_minor']) {
+                        return self::reject('idempotency_conflict');
+                    }
+
                     return new CommandEffect(ref: $row->id, body: [
                         'grant_id' => $grantId, 'pool_id' => $pool, 'amount_minor' => $row->amount_minor, 'state' => $row->state,
                     ]);
@@ -223,9 +228,9 @@ final readonly class GrantLedger
             $at = CatalogStore::timestamp($now);
             $db->table('trf_grant_freezes')->insert([
                 'space_id' => $space, 'id' => $freezeId, 'pool_id' => $pool, 'grant_id' => $grantId,
-                'operation_key' => $proof->operationKey, 'amount_minor' => $amount, 'state' => 'frozen',
-                'reason' => $input['reason'], 'evidence_ref' => $input['evidence_ref'], 'source_ref' => $proof->source->key(),
-                'created_at' => $at,
+                'effective_grant_id' => $grantId, 'operation_key' => $proof->operationKey, 'amount_minor' => $amount,
+                'state' => 'frozen', 'reason' => $input['reason'], 'evidence_ref' => $input['evidence_ref'],
+                'source_ref' => $sourceKey, 'created_at' => $at,
             ]);
             $this->store->query($db, 'trf_grants', $space)->where('id', $grantId)
                 ->update(['frozen' => bcadd($grant->frozen, $amount, 0)]);
@@ -256,12 +261,21 @@ final readonly class GrantLedger
         return $this->command($proof, self::COMMIT_REFUND_VOID_REISSUE, $input, function (PostgresConnection $db) use (
             $proof, $space, $pool, $grantId, $targetFreezeId, $effectiveAt, $input,
         ): CommandEffect {
-            // D6 lock order: Level 1 -> Level 5 (trf_pool_balances) -> Level 7 (trf_grants) -> Level 8 (trf_grant_freezes).
+            // D6 lock order: Level 1 (trf_spaces via command) -> Level 5 (trf_pool_balances) -> Level 7 (trf_grants) -> Level 8 (trf_grant_freezes).
             $balance = $this->store->lockPools($db, $space, [$pool])[$pool] ?? null;
-            $grant = $balance === null ? null : $this->store->lockGrant($db, $space, $pool, $grantId);
-            $freezes = $grant === null ? [] : $this->lockGrantFreezes($db, $space, $grantId);
+            /** @var object{pool_id: string, grant_id: string, effective_grant_id: string}|null $header */
+            $header = $balance === null
+                ? null
+                : $this->store->query($db, 'trf_grant_freezes', $space)->where('id', $targetFreezeId)->first(['pool_id', 'grant_id', 'effective_grant_id']);
+            if ($balance === null || $header === null || $header->pool_id !== $pool || $header->grant_id !== $grantId) {
+                return self::reject('freeze_unavailable');
+            }
+            $effectiveGrantId = $header->effective_grant_id;
+            $lockedGrants = $this->lockPoolGrants($db, $space, $pool, [$grantId, $effectiveGrantId]);
+            $grant = $lockedGrants[$effectiveGrantId] ?? null;
+            $freezes = $grant === null ? [] : $this->lockGrantFreezes($db, $space, $effectiveGrantId);
             $freeze = $freezes[$targetFreezeId] ?? null;
-            if ($balance === null || $grant === null || $freeze === null) {
+            if ($grant === null || $freeze === null) {
                 return self::reject('freeze_unavailable');
             }
             if ($freeze->state === 'committed') {
@@ -284,15 +298,32 @@ final readonly class GrantLedger
                 return self::reject('reissue_exceeds_unused_balance');
             }
 
+            $siblingIds = [];
+            $siblingFrozen = '0';
+            foreach ($freezes as $row) {
+                if ($row->id !== $targetFreezeId && $row->state === 'frozen') {
+                    $siblingIds[] = $row->id;
+                    $siblingFrozen = bcadd($siblingFrozen, $row->amount_minor, 0);
+                }
+            }
+
+            $frozenAmount = $freeze->amount_minor;
+            $totalUnfrozenOnGrant = bcadd($frozenAmount, $siblingFrozen, 0);
+            $voidTotalOnGrant = bcadd($remainingFree, $totalUnfrozenOnGrant, 0);
+            $replacementGranted = bcadd($reissue, $siblingFrozen, 0);
+            $basePoolGranted = $balance->granted ?? throw new LogicException('A finite balance needs a granted quantity.');
+            $newPoolGranted = bccomp($replacementGranted, '0', 0) > 0 ? bcadd($basePoolGranted, $replacementGranted, 0) : $basePoolGranted;
+            $newGrantExpired = bcadd($grant->expired, $voidTotalOnGrant, 0);
+            $newPoolExpired = bcadd($balance->expired, $voidTotalOnGrant, 0);
+            if (strlen($newPoolGranted) > 38 || strlen($newGrantExpired) > 38 || strlen($newPoolExpired) > 38) {
+                return self::reject('quantity_overflow');
+            }
+
             $now = CommandJournal::now($db);
             $nowTimestamp = CatalogStore::timestamp($now);
-            $frozenAmount = $freeze->amount_minor;
-            $voidTotal = bcadd($remainingFree, $frozenAmount, 0);
             $source = $proof->source->key();
-            $newGrantFrozen = bcsub($grant->frozen, $frozenAmount, 0);
+            $newGrantFrozen = bcsub($grant->frozen, $totalUnfrozenOnGrant, 0);
             $newPoolFrozen = bcsub($balance->frozen, $frozenAmount, 0);
-            $newGrantExpired = bcadd($grant->expired, $voidTotal, 0);
-            $newPoolExpired = bcadd($balance->expired, $voidTotal, 0);
 
             $grantUpdate = ['frozen' => $newGrantFrozen, 'expired' => $newGrantExpired];
             if ($grant->voided_at === null) {
@@ -303,41 +334,45 @@ final readonly class GrantLedger
                     'void_source_ref' => $source,
                 ];
             }
-            $this->store->query($db, 'trf_grants', $space)->where('id', $grantId)->update($grantUpdate);
+            $this->store->query($db, 'trf_grants', $space)->where('id', $effectiveGrantId)->update($grantUpdate);
 
             $this->store->movement($db, [
-                'space_id' => $space, 'pool_id' => $pool, 'grant_id' => $grantId,
+                'space_id' => $space, 'pool_id' => $pool, 'grant_id' => $effectiveGrantId,
                 'effect_key' => 'refund_freeze_commit:'.$targetFreezeId, 'kind' => 'refund_freeze_commit',
-                'source_ref' => $source, 'delta_frozen' => bcsub('0', $frozenAmount, 0),
-                'delta_expired' => $voidTotal, 'effective_at' => $input['effective_at'],
+                'source_ref' => $source, 'delta_frozen' => bcsub('0', $totalUnfrozenOnGrant, 0),
+                'delta_expired' => $voidTotalOnGrant, 'effective_at' => $input['effective_at'],
             ]);
 
             $reissuedGrantId = null;
-            $newPoolGranted = $balance->granted ?? throw new LogicException('A finite balance needs a granted quantity.');
-            if (bccomp($reissue, '0', 0) > 0) {
-                $newPoolGranted = bcadd($newPoolGranted, $reissue, 0);
-                if (strlen($newPoolGranted) > 38) {
-                    return self::reject('quantity_overflow');
-                }
+            if (bccomp($replacementGranted, '0', 0) > 0) {
                 $reissuedGrantId = (string) Str::uuid();
                 $amendmentRef = 'refund:'.$targetFreezeId;
                 $occurrenceKey = CanonicalJson::commandDigest([
                     'pool_id' => $pool, 'beneficiary_ref' => $grant->beneficiary_ref, 'occurrence' => $amendmentRef,
-                    'replaced_grant_id' => $grantId, 'amendment_ref' => $amendmentRef,
+                    'replaced_grant_id' => $effectiveGrantId, 'amendment_ref' => $amendmentRef,
                 ]);
                 $db->table('trf_grants')->insert([
                     'id' => $reissuedGrantId, 'space_id' => $space, 'pool_id' => $pool, 'occurrence_key' => $occurrenceKey,
-                    'schedule_ref' => $grant->schedule_ref, 'replaced_grant_id' => $grantId, 'amendment_ref' => $amendmentRef,
+                    'schedule_ref' => $grant->schedule_ref, 'replaced_grant_id' => $effectiveGrantId, 'amendment_ref' => $amendmentRef,
                     'beneficiary_ref' => $grant->beneficiary_ref, 'agreement_revision' => $grant->agreement_revision,
-                    'initial_minor' => $reissue, 'granted' => $reissue, 'priority' => $grant->priority,
-                    'starts_at' => $input['effective_at'], 'expires_at' => $grant->expires_at,
+                    'initial_minor' => $replacementGranted, 'granted' => $replacementGranted, 'frozen' => $siblingFrozen,
+                    'priority' => $grant->priority, 'starts_at' => $input['effective_at'], 'expires_at' => $grant->expires_at,
                     'created_at' => $nowTimestamp, 'funding_evidence' => $input['evidence_ref'],
                 ]);
                 $this->store->movement($db, [
                     'space_id' => $space, 'pool_id' => $pool, 'grant_id' => $reissuedGrantId,
                     'effect_key' => 'grant_issue:'.$reissuedGrantId, 'kind' => 'grant_issue',
-                    'source_ref' => $source, 'delta_granted' => $reissue, 'effective_at' => $input['effective_at'],
+                    'source_ref' => $source, 'delta_granted' => $replacementGranted, 'effective_at' => $input['effective_at'],
                 ]);
+                if ($siblingIds !== []) {
+                    $this->store->movement($db, [
+                        'space_id' => $space, 'pool_id' => $pool, 'grant_id' => $reissuedGrantId,
+                        'effect_key' => 'refund_freeze_migrate:'.$targetFreezeId, 'kind' => 'refund_freeze_migrate',
+                        'source_ref' => $source, 'delta_frozen' => $siblingFrozen, 'effective_at' => $input['effective_at'],
+                    ]);
+                    $this->store->query($db, 'trf_grant_freezes', $space)->whereIn('id', $siblingIds)
+                        ->update(['effective_grant_id' => $reissuedGrantId]);
+                }
             }
 
             $this->store->query($db, 'trf_pool_balances', $space)->where('pool_id', $pool)->update([
@@ -353,7 +388,7 @@ final readonly class GrantLedger
 
             return new CommandEffect(ref: $targetFreezeId, body: [
                 'grant_id' => $grantId, 'pool_id' => $pool, 'state' => 'committed',
-                'refunded_minor' => $frozenAmount, 'voided_minor' => $voidTotal,
+                'refunded_minor' => $frozenAmount, 'voided_minor' => bcadd($remainingFree, $frozenAmount, 0),
                 'reissued_minor' => $reissue, 'reissued_grant_id' => $reissuedGrantId,
             ]);
         });
@@ -372,10 +407,19 @@ final readonly class GrantLedger
         ): CommandEffect {
             // D6 lock order: Level 1 -> Level 5 (trf_pool_balances) -> Level 7 (trf_grants) -> Level 8 (trf_grant_freezes).
             $balance = $this->store->lockPools($db, $space, [$pool])[$pool] ?? null;
-            $grant = $balance === null ? null : $this->store->lockGrant($db, $space, $pool, $grantId);
-            $freezes = $grant === null ? [] : $this->lockGrantFreezes($db, $space, $grantId);
+            /** @var object{pool_id: string, grant_id: string, effective_grant_id: string}|null $header */
+            $header = $balance === null
+                ? null
+                : $this->store->query($db, 'trf_grant_freezes', $space)->where('id', $targetFreezeId)->first(['pool_id', 'grant_id', 'effective_grant_id']);
+            if ($balance === null || $header === null || $header->pool_id !== $pool || $header->grant_id !== $grantId) {
+                return self::reject('freeze_unavailable');
+            }
+            $effectiveGrantId = $header->effective_grant_id;
+            $lockedGrants = $this->lockPoolGrants($db, $space, $pool, [$grantId, $effectiveGrantId]);
+            $grant = $lockedGrants[$effectiveGrantId] ?? null;
+            $freezes = $grant === null ? [] : $this->lockGrantFreezes($db, $space, $effectiveGrantId);
             $freeze = $freezes[$targetFreezeId] ?? null;
-            if ($balance === null || $grant === null || $freeze === null) {
+            if ($grant === null || $freeze === null) {
                 return self::reject('freeze_unavailable');
             }
             if ($freeze->state === 'released') {
@@ -391,11 +435,11 @@ final readonly class GrantLedger
             $amount = $freeze->amount_minor;
             $nowTimestamp = CatalogStore::timestamp(CommandJournal::now($db));
             $newGrantFrozen = bcsub($grant->frozen, $amount, 0);
-            $this->store->query($db, 'trf_grants', $space)->where('id', $grantId)->update(['frozen' => $newGrantFrozen]);
+            $this->store->query($db, 'trf_grants', $space)->where('id', $effectiveGrantId)->update(['frozen' => $newGrantFrozen]);
             $this->store->query($db, 'trf_pool_balances', $space)->where('pool_id', $pool)
                 ->update(['frozen' => bcsub($balance->frozen, $amount, 0)]);
             $this->store->movement($db, [
-                'space_id' => $space, 'pool_id' => $pool, 'grant_id' => $grantId,
+                'space_id' => $space, 'pool_id' => $pool, 'grant_id' => $effectiveGrantId,
                 'effect_key' => 'refund_freeze_release:'.$targetFreezeId, 'kind' => 'refund_freeze_release',
                 'source_ref' => $proof->source->key(), 'delta_frozen' => bcsub('0', $amount, 0),
                 'effective_at' => $nowTimestamp,
@@ -414,14 +458,51 @@ final readonly class GrantLedger
         });
     }
 
-    /** @return array<string, GrantFreeze> */
-    private function lockGrantFreezes(PostgresConnection $db, string $space, string $grantId): array
+    /**
+     * @param  list<string>  $grantIds
+     * @return array<string, Grant>
+     */
+    private function lockPoolGrants(PostgresConnection $db, string $space, string $poolId, array $grantIds): array
     {
-        /** @var list<string> $freezeIds */
-        $freezeIds = $this->store->query($db, 'trf_grant_freezes', $space)->where('grant_id', $grantId)->orderBy('id')->pluck('id')->all();
+        $sorted = LockOrder::sortIds($grantIds);
+        if ($sorted === []) {
+            return [];
+        }
 
-        /** @var array<string, GrantFreeze> */
-        return LockOrder::lockByColumn($db, $space, 'trf_grant_freezes', 'id', $freezeIds, 'for no key update');
+        /** @var list<Grant> $rows */
+        $rows = $this->store->query($db, 'trf_grants', $space)
+            ->where('pool_id', $poolId)
+            ->whereIn('id', $sorted)
+            ->orderBy('id')
+            ->lock('for no key update')
+            ->get()
+            ->all();
+
+        $keyed = [];
+        foreach ($rows as $row) {
+            $keyed[$row->id] = $row;
+        }
+
+        return $keyed;
+    }
+
+    /** @return array<string, GrantFreeze> */
+    private function lockGrantFreezes(PostgresConnection $db, string $space, string $effectiveGrantId): array
+    {
+        /** @var list<GrantFreeze> $rows */
+        $rows = $this->store->query($db, 'trf_grant_freezes', $space)
+            ->where('effective_grant_id', $effectiveGrantId)
+            ->orderBy('id')
+            ->lock('for no key update')
+            ->get()
+            ->all();
+
+        $keyed = [];
+        foreach ($rows as $row) {
+            $keyed[$row->id] = $row;
+        }
+
+        return $keyed;
     }
 
     /** @param list<string>|null $sourceGrantIds */
@@ -536,6 +617,7 @@ final readonly class GrantLedger
      *
      * @return array{mode: PoolMode, eligible: ?string, available: ?string, monthly_limit: ?string, monthly_remaining: ?string, binding_window_id: ?string}
      */
+    /** @return array{mode: PoolMode, eligible: ?string, available: ?string, monthly_limit: ?string, monthly_remaining: ?string, binding_window_id: ?string} */
     public function remaining(string $space, string $poolId, DateTimeImmutable $at, ?string $bindingId = null): array
     {
         $pool = self::uuid($poolId);
@@ -544,7 +626,7 @@ final readonly class GrantLedger
             $balance = $this->store->balance($db, $space, $pool) ?? throw new CatalogRejection('pool_unavailable');
             $mode = PoolMode::from($balance->mode);
             $eligible = match ($mode) {
-                PoolMode::FiniteGrants => $this->eligible($db, $space, $pool, $at),
+                PoolMode::FiniteGrants => $this->eligibleOn($db, $space, $pool, $at),
                 PoolMode::Unlimited => null,
                 PoolMode::Seats, PoolMode::Capacity => bcsub($balance->granted ?? throw new LogicException('Missing pool capacity.'), bcadd($balance->held, $balance->used, 0), 0),
             };
@@ -559,8 +641,12 @@ final readonly class GrantLedger
         });
     }
 
-    /** @return numeric-string */
-    private function eligible(PostgresConnection $db, string $space, string $pool, DateTimeImmutable $at): string
+    /**
+     * @internal
+     *
+     * @return numeric-string
+     */
+    public function eligibleOn(PostgresConnection $db, string $space, string $pool, DateTimeImmutable $at): string
     {
         $grants = $this->store->activeGrants($db, $space, $pool, $at);
         $later = [];

@@ -58,7 +58,7 @@ use Tariffler\Quotas\Funding\MinorUnits;
  *     included_max: numeric-string, billable_max: numeric-string, consent?: object{id: string, billing_route_version: string, cap_minor: numeric-string,
  *     overage_basis_ref: stdClass, payer_ref: stdClass}, consent_window_limit?: numeric-string, commercial_mapping?: stdClass, commercial_window_id?: string,
  *     period_ref: string, original_basis_ref: string,
- *     windows: list<object{id: string, starts_at: string, ends_at: string}>, record_part?: StoredPart, allocator_version: string}
+ *     windows: list<object{id: string, starts_at: string, ends_at: string}>, binding_windows?: list<string>, record_part?: StoredPart, allocator_version: string}
  * @phpstan-type LockedParts array{pools: array<string, Balance>, bindings: array<string, object{limit_minor: numeric-string, held: numeric-string, used: numeric-string}>,
  *     grants: array<string, Grant>, consents: array<string, object{cap_minor: numeric-string, held: numeric-string, used: numeric-string}>}
  */
@@ -191,7 +191,6 @@ final readonly class UsageStore
         $receipt = $this->journal->runInTransaction($db, $prepared->identity, function (PostgresConnection $tx) use ($prepared, $proof, $space, $commitLocked): CommandEffect {
             try {
                 return $tx->transaction(function () use ($tx, $prepared, $proof, $space, $commitLocked): CommandEffect {
-                    $this->lockFact($tx, $space, $prepared->fact->source, $prepared->fact->factId);
                     $this->quotas->policyEpoch($tx, $space, lock: true);
                     $failure = $this->checkProof($tx, $prepared->identity, $prepared->query, $proof, lock: true);
                     if ($failure !== null) {
@@ -557,10 +556,14 @@ final readonly class UsageStore
      * @param  non-empty-list<Window>  $windows
      * @param  array<string, mixed>  $snapshot
      * @param  list<Part>  $parts
+     * @param  numeric-string  $included
+     * @param  numeric-string  $billable
+     * @param  list<string>  $bindingWindowIds
      */
     public function hold(
         PostgresConnection $db, CommandIdentity $identity, DateTimeImmutable $at, int $epoch, Ref $basis,
         string $period, array $windows, array $snapshot, array $parts, DateTimeImmutable $lease, string $included, string $billable,
+        array $bindingWindowIds = [],
     ): CommandEffect {
         $space = $identity->space->externalId;
         $snapshotId = $this->storeSnapshot($db, $space, $at, $epoch, $basis, $period, $snapshot);
@@ -574,12 +577,19 @@ final readonly class UsageStore
         foreach ($windows as $window) {
             $db->table('trf_window_work')->insert(['space_id' => $space, 'stream_window_id' => $window->id, 'reservation_id' => $id]);
         }
+        $partsHeldByWindow = [];
         foreach ($parts as $ordinal => $part) {
             $row = QuotaStore::row($space, $part + ['reservation_id' => $id, 'ordinal' => $ordinal + 1]);
             $db->table('trf_reservation_parts')->insert($row);
             /** @var StoredPart $stored */
             $stored = (object) $row;
             $this->move($db, $space, $stored, $identity->source, $at, 'reserve', $part['included_max'], $part['billable_max'], '0');
+            if ($part['binding_window_id'] !== null && $part['included_max'] !== '0') {
+                $partsHeldByWindow[$part['binding_window_id']] = bcadd($partsHeldByWindow[$part['binding_window_id']] ?? '0', $part['included_max'], 0);
+            }
+        }
+        if ($bindingWindowIds !== [] && $included !== '0') {
+            $this->applyBindingWindowDeltas($db, $space, $identity->source, $at, 'reserve', $id, $bindingWindowIds, $partsHeldByWindow, [], $included, '0');
         }
 
         return new CommandEffect(ref: $id, body: self::stateBody((object) $reservation) + [
@@ -592,13 +602,29 @@ final readonly class UsageStore
     {
         $space = $row->space_id;
         $parts = $this->parts($db, $space, $row->id);
-        ['grants' => $grants] = $this->lockParts($db, $space, $parts);
+        $snapshot = $this->snapshot($db, $row);
+        $bindingWindowIds = self::snapshotBindingWindows($snapshot);
+        ['grants' => $grants] = $this->lockParts($db, $space, $parts, $bindingWindowIds);
         $at = CommandJournal::now($db);
+        /** @var numeric-string $totalHeldDelta */
+        $totalHeldDelta = '0';
+        /** @var array<string, numeric-string> $partsHeldByWindow */
+        $partsHeldByWindow = [];
         foreach ($parts as $part) {
             $grant = $grants[$part->grant_id] ?? null;
             $expired = self::closed($grant, $at);
-            $this->move($db, $space, $part, $source, $at, $kind, bcsub('0', $part->included_max, 0),
+            $heldDelta = bcsub('0', $part->included_max, 0);
+            $this->move($db, $space, $part, $source, $at, $kind, $heldDelta,
                 bcsub('0', $part->billable_max, 0), $expired ? $part->included_max : '0');
+            if ($part->pool_id !== null && $part->included_max !== '0') {
+                $totalHeldDelta = bcadd($totalHeldDelta, $heldDelta, 0);
+                if ($part->binding_window_id !== null) {
+                    $partsHeldByWindow[$part->binding_window_id] = bcadd($partsHeldByWindow[$part->binding_window_id] ?? '0', $heldDelta, 0);
+                }
+            }
+        }
+        if ($bindingWindowIds !== [] && $totalHeldDelta !== '0') {
+            $this->applyBindingWindowDeltas($db, $space, $source, $at, $kind, $row->id, $bindingWindowIds, $partsHeldByWindow, [], $totalHeldDelta, '0');
         }
     }
 
@@ -610,20 +636,93 @@ final readonly class UsageStore
     }
 
     /**
+     * @param  Snapshot  $snapshot
+     * @return list<string>
+     */
+    public static function snapshotBindingWindows(stdClass $snapshot): array
+    {
+        if (! isset($snapshot->binding_windows)) {
+            return [];
+        }
+
+        return LockOrder::sortIds(array_values(array_filter($snapshot->binding_windows, 'is_string')));
+    }
+
+    /**
      * @param  list<StoredPart>  $parts
+     * @param  list<string>  $bindingWindowIds
      * @return LockedParts
      */
-    public function lockParts(PostgresConnection $db, string $space, array $parts): array
+    public function lockParts(PostgresConnection $db, string $space, array $parts, array $bindingWindowIds = []): array
     {
         $pools = $this->quotas->lockPools($db, $space, self::resourceIds($parts, 'pool_id'));
         /** @var LockedParts['bindings'] $bindings */
-        $bindings = $this->lockResource($db, $space, 'trf_binding_windows', self::resourceIds($parts, 'binding_window_id'));
+        $bindings = $this->lockResource($db, $space, 'trf_binding_windows', array_merge(self::resourceIds($parts, 'binding_window_id'), $bindingWindowIds));
         /** @var LockedParts['grants'] $grants */
         $grants = $this->lockResource($db, $space, 'trf_grants', self::resourceIds($parts, 'grant_id'));
         /** @var LockedParts['consents'] $consents */
         $consents = $this->lockResource($db, $space, 'trf_consent_windows', self::resourceIds($parts, 'consent_window_id'));
 
         return compact('pools', 'bindings', 'grants', 'consents');
+    }
+
+    /**
+     * Apply residual binding-window deltas across all applicable binding windows not already covered by part-level rows.
+     *
+     * @param  list<string>  $bindingWindowIds
+     * @param  array<string, numeric-string>  $partsHeldByWindow
+     * @param  array<string, numeric-string>  $partsUsedByWindow
+     * @param  numeric-string  $totalHeldDelta
+     * @param  numeric-string  $totalUsedDelta
+     */
+    public function applyBindingWindowDeltas(
+        PostgresConnection $db,
+        string $space,
+        Ref $source,
+        DateTimeImmutable $at,
+        string $kind,
+        string $scopeKey,
+        array $bindingWindowIds,
+        array $partsHeldByWindow,
+        array $partsUsedByWindow,
+        string $totalHeldDelta,
+        string $totalUsedDelta,
+        ?string $revision = null,
+    ): void {
+        foreach (LockOrder::sortIds($bindingWindowIds) as $winId) {
+            $missingHeld = bcsub($totalHeldDelta, $partsHeldByWindow[$winId] ?? '0', 0);
+            $missingUsed = bcsub($totalUsedDelta, $partsUsedByWindow[$winId] ?? '0', 0);
+            if ($missingHeld === '0' && $missingUsed === '0') {
+                continue;
+            }
+            $row = $this->table($db, 'trf_binding_windows', $space)->where('id', $winId);
+            /** @var object{held: numeric-string, used: numeric-string} $current */
+            $current = $row->sole(['held', 'used']);
+            $row->update([
+                'held' => bcadd($current->held, $missingHeld, 0),
+                'used' => bcadd($current->used, $missingUsed, 0),
+            ]);
+            $db->table('trf_movements')->insert([
+                'space_id' => $space,
+                'effect_key' => $kind.':bw:'.$scopeKey.':'.$winId,
+                'kind' => $kind,
+                'source_ref' => $source->key(),
+                'usage_revision_id' => $revision,
+                'reservation_part_id' => null,
+                'pool_id' => null,
+                'grant_id' => null,
+                'binding_window_id' => $winId,
+                'consent_window_id' => null,
+                'delta_held' => '0',
+                'delta_used' => '0',
+                'delta_expired' => '0',
+                'cap_held_delta' => '0',
+                'cap_used_delta' => '0',
+                'limit_held_delta' => $missingHeld,
+                'limit_used_delta' => $missingUsed,
+                'effective_at' => CatalogStore::timestamp($at),
+            ]);
+        }
     }
 
     /** @param Grant|null $grant */

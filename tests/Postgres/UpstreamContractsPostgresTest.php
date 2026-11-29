@@ -42,12 +42,15 @@ use Tariffler\Core\Storage\CommandJournal;
 use Tariffler\Core\TarifflerServiceProvider;
 use Tariffler\Quotas\Data\UsageFact;
 use Tariffler\Quotas\Enums\PoolMode;
+use Tariffler\Quotas\Enums\ReservationState;
 use Tariffler\Quotas\Funding\ConfigureFunding;
 use Tariffler\Quotas\Funding\FundingCalendar;
 use Tariffler\Quotas\Funding\GrantLedger;
 use Tariffler\Quotas\QuotasServiceProvider;
 use Tariffler\Quotas\Storage\VerifyProjections;
+use Tariffler\Quotas\Usage\CorrectUsage;
 use Tariffler\Quotas\Usage\DispatchReservation;
+use Tariffler\Quotas\Usage\ReadUsage;
 use Tariffler\Quotas\Usage\ReserveUsage;
 use Tariffler\Quotas\Usage\SettleUsage;
 
@@ -179,11 +182,12 @@ final class UpstreamContractsPostgresTest extends TestCase
 
         $decide = $this->app->make(DecideAccess::class);
         $subject = new SubjectRef(new Ref('tariffler', 'space', self::SPACE), $subjectRef);
-        $batch = $decide->decideMany($subject, ['seats.limit', 'api.access', 'missing.feature']);
+        $batch = $decide->decideMany($subject, ['seats.limit', 'api.access', 'missing.feature', '42', '42']);
 
         self::assertTrue($batch->allows('seats.limit'));
         self::assertTrue($batch->allows('api.access'));
         self::assertFalse($batch->allows('missing.feature'));
+        self::assertFalse($batch->allows('42'));
         self::assertSame(['seat_cap' => 25, 'region' => 'eu'], $batch->get('seats.limit')?->attributes);
         self::assertNull($batch->get('api.access')?->limitMinor);
 
@@ -191,13 +195,14 @@ final class UpstreamContractsPostgresTest extends TestCase
         $exporter = new SignedSnapshotExporter($decide);
         $snapshot = $exporter->exportBatch(
             $subject,
-            ['seats.limit', 'api.access'],
+            ['seats.limit', 'api.access', '42'],
             'kid-pg',
             sodium_crypto_sign_secretkey($kp),
             $this->start->modify('+3 days'),
         );
         self::assertTrue(SignedSnapshotExporter::verify($snapshot, sodium_crypto_sign_publickey($kp)));
         self::assertNull($snapshot->payload['features']['api.access']['limit_minor']);
+        self::assertArrayHasKey('42', $snapshot->payload['features']);
     }
 
     public function test_pr3_pr4_pr5_pr6_spillover_hierarchical_sublimit_capacity_and_split_phase_host_tx(): void
@@ -385,6 +390,267 @@ final class UpstreamContractsPostgresTest extends TestCase
         );
         self::assertSame('100', $settled->included);
         self::assertSame([], $this->app->make(VerifyProjections::class)->verify(self::SPACE));
+    }
+
+    public function test_applicable_binding_windows_tracked_across_hold_settle_correct_release_remaining_and_d6_lock_order(): void
+    {
+        $this->bindPermissiveAuthority();
+        [$meter, $assignment, $basis, $subject] = $this->seedAccessCatalog();
+        $funding = $this->app->make(ConfigureFunding::class);
+        $reserve = $this->app->make(ReserveUsage::class);
+        $settle = $this->app->make(SettleUsage::class);
+        $correct = $this->app->make(CorrectUsage::class);
+        $dispatch = $this->app->make(DispatchReservation::class);
+        $read = $this->app->make(ReadUsage::class);
+
+        $pool1 = $this->createPool('bw-p1', $meter, PoolMode::FiniteGrants);
+        $pool2 = $this->createPool('bw-p2', $meter, PoolMode::Capacity, '50');
+        $pool3 = $this->createPool('bw-p3', $meter, PoolMode::FiniteGrants);
+        $this->issueGrant($pool1, 'bw-g1', '20');
+        $this->issueGrant($pool3, 'bw-g3', '100');
+
+        // Ancestors: org (120) -> org.dept_1 (90) -> org.dept_1.team_a (75, spillover [pool1, pool2, pool3]).
+        $bindOrg = [$assignment, $basis, 'org', $subject, $meter, $pool1, $this->start, null, 'org', '120', $this->calendar];
+        self::assertSame(CommandResultCode::Succeeded, $funding->bindPool($this->proof(ConfigureFunding::BIND_POOL, 'bw-org', 'bw-org', ConfigureFunding::bindingInput(...$bindOrg)), 0, ...$bindOrg)->resultCode);
+
+        $bindDept = [$assignment, $basis, 'org.dept_1', $subject, $meter, $pool1, $this->start, null, 'org.dept_1', '90', $this->calendar];
+        self::assertSame(CommandResultCode::Succeeded, $funding->bindPool($this->proof(ConfigureFunding::BIND_POOL, 'bw-dept', 'bw-dept', ConfigureFunding::bindingInput(...$bindDept)), 0, ...$bindDept)->resultCode);
+
+        $bindTeam = [$assignment, $basis, 'org.dept_1.team_a', $subject, $meter, $pool1, $this->start, null, 'org.dept_1.team_a', '75', $this->calendar, [$pool2, $pool3]];
+        self::assertSame(CommandResultCode::Succeeded, $funding->bindPool($this->proof(ConfigureFunding::BIND_POOL, 'bw-team', 'bw-team', ConfigureFunding::bindingInput(...$bindTeam)), 0, ...$bindTeam)->resultCode);
+
+        $bindSibling = [$assignment, $basis, 'org.dept_1.team_b', $subject, $meter, $pool3, $this->start];
+        self::assertSame(CommandResultCode::Succeeded, $funding->bindPool($this->proof(ConfigureFunding::BIND_POOL, 'bw-sib', 'bw-sib', ConfigureFunding::bindingInput(...$bindSibling)), 0, ...$bindSibling)->resultCode);
+
+        $this->db->table('trf_stream_windows')->insert([
+            'space_id' => self::SPACE, 'id' => (string) Str::uuid(), 'export_partition' => 'main', 'period_ref' => 'p1',
+            'starts_at' => CatalogStore::timestamp($this->start), 'ends_at' => CatalogStore::timestamp($this->start->modify('+5 days')),
+            'basis_refs' => CanonicalJson::encode([$basis]),
+        ]);
+
+        $now = CommandJournal::now($this->db);
+        $queryTeam = new AccessQuery(new Ref('tariffler', 'space', self::SPACE), $subject, $subject, 'tokens', coveragePath: 'org.dept_1.team_a');
+        $querySib = new AccessQuery(new Ref('tariffler', 'space', self::SPACE), $subject, $subject, 'tokens', coveragePath: 'org.dept_1.team_b');
+
+        // ReadUsage::remaining() with explicit $at preserves coveragePath, includes spillover (170), and caps by tightest sublimit (75).
+        $remBefore = $read->remaining($queryTeam, $meter, $now);
+        self::assertSame('170', $remBefore['eligible']);
+        self::assertSame('75', $remBefore['available']);
+        self::assertSame('75', $remBefore['monthly_remaining']);
+
+        // Reserve 50 on team_a (draws 20 from pool1 + 30 spillover from pool2).
+        // Verify single sorted ORDER BY id binding window lock pass in D6 order.
+        $this->db->flushQueryLog();
+        $this->db->enableQueryLog();
+        $res1 = $reserve->reserve($this->commandIdentity($queryTeam, ReserveUsage::ACTION, 'bw-r1', ReserveUsage::input($queryTeam, $meter, '50')), $queryTeam, $meter, '50');
+        $reserveQueries = array_column($this->db->getQueryLog(), 'query');
+        $this->db->disableQueryLog();
+        self::assertSame('50', $res1->includedMax);
+
+        $bwLocks = array_values(array_filter($reserveQueries, static fn (string $sql): bool => str_contains($sql, 'trf_binding_windows') && str_contains($sql, 'for no key update')));
+        self::assertCount(1, $bwLocks);
+        self::assertStringContainsString('order by "id" asc', strtolower($bwLocks[0]));
+
+        // Every applicable window (org, dept_1, team_a) tracks the full 50 hold including spillover!
+        foreach (['org', 'org.dept_1', 'org.dept_1.team_a'] as $key) {
+            self::assertSame('50', $this->db->table('trf_binding_windows')->where('sublimit_key', $key)->value('held'));
+        }
+        self::assertSame('25', $read->remaining($queryTeam, $meter, $now)['available']);
+
+        // A second reservation of 26 cannot exceed team_a's 75 cap via spillover pools, while 25 succeeds cleanly.
+        $res2Over = $reserve->reserve($this->commandIdentity($queryTeam, ReserveUsage::ACTION, 'bw-r2-over', ReserveUsage::input($queryTeam, $meter, '26')), $queryTeam, $meter, '26');
+        self::assertSame('overage_not_permitted', $res2Over->reason);
+        $res2 = $reserve->reserve($this->commandIdentity($queryTeam, ReserveUsage::ACTION, 'bw-r2', ReserveUsage::input($queryTeam, $meter, '25')), $queryTeam, $meter, '25');
+        self::assertSame('25', $res2->includedMax);
+        self::assertSame('75', $this->db->table('trf_binding_windows')->where('sublimit_key', 'org')->value('held'));
+        self::assertSame('75', $this->db->table('trf_binding_windows')->where('sublimit_key', 'org.dept_1')->value('held'));
+        self::assertSame('75', $this->db->table('trf_binding_windows')->where('sublimit_key', 'org.dept_1.team_a')->value('held'));
+
+        // Sibling team_b shares org.dept_1 (90 cap, 75 held -> 15 available).
+        self::assertSame('15', $read->remaining($querySib, $meter, $now)['available']);
+        $resSibFail = $reserve->reserve($this->commandIdentity($querySib, ReserveUsage::ACTION, 'bw-rsib-over', ReserveUsage::input($querySib, $meter, '20')), $querySib, $meter, '20');
+        self::assertSame('overage_not_permitted', $resSibFail->reason);
+
+        // Release res2 (25) -> all 3 windows return held 75 -> 50.
+        $rel2 = $dispatch->release(
+            $this->commandIdentity($queryTeam, DispatchReservation::RELEASE, 'bw-rel2', DispatchReservation::input($queryTeam, $res2->reservationId, 1, 1)),
+            $queryTeam, $res2->reservationId, 1, 1,
+        );
+        self::assertSame(ReservationState::Released->value, $rel2->command->resultBody['state']);
+        foreach (['org', 'org.dept_1', 'org.dept_1.team_a'] as $key) {
+            self::assertSame('50', $this->db->table('trf_binding_windows')->where('sublimit_key', $key)->value('held'));
+        }
+
+        // Settle res1 via prepareCommit -> executePreparedCommit for 40 and verify strict D6 lock order!
+        $disp1 = $dispatch->authorizeDispatch(
+            $this->commandIdentity($queryTeam, DispatchReservation::AUTHORIZE, 'bw-d1', DispatchReservation::input($queryTeam, $res1->reservationId, 1, 1, 'att-1')),
+            $queryTeam, $res1->reservationId, 1, 1, 'att-1',
+        );
+        self::assertTrue($disp1->dispatchAuthorized);
+        $fact1 = new UsageFact(new Ref('acme', 'source', 'app'), 'bw-fact-1', 'att-1', $meter, 'token', '40', $this->start, $now, new Ref('commerce', 'ev', 'bw-f1'), workRef: 'bw-r1');
+        $prepCommit = $settle->prepareCommit($this->commandIdentity($queryTeam, SettleUsage::SETTLE, 'bw-s1', SettleUsage::settleInput($queryTeam, $res1->reservationId, $fact1)), $queryTeam, $res1->reservationId, $fact1);
+
+        $this->db->flushQueryLog();
+        $this->db->enableQueryLog();
+        $this->db->beginTransaction();
+        $settled1 = $settle->executePreparedCommit($this->db, $prepCommit);
+        $this->db->commit();
+        $commitQueries = array_column($this->db->getQueryLog(), 'query');
+        $this->db->disableQueryLog();
+
+        self::assertSame('40', $settled1->included);
+        $commitLocks = array_values(array_filter($commitQueries, static fn (string $sql): bool => str_contains($sql, 'pg_advisory_xact_lock')
+            || str_contains($sql, 'for share') || str_contains($sql, 'for no key update')));
+        $this->assertLockSequence($commitLocks, [
+            'trf_spaces', 'trf_authority_heads', 'trf_stream_windows', 'trf_reservations',
+            'pg_advisory_xact_lock', 'trf_pool_balances', 'trf_binding_windows', 'trf_grants',
+        ]);
+
+        foreach (['org', 'org.dept_1', 'org.dept_1.team_a'] as $key) {
+            $win = $this->db->table('trf_binding_windows')->where('sublimit_key', $key)->sole();
+            self::assertSame('0', $win->held);
+            self::assertSame('40', $win->used);
+        }
+
+        // Sibling team_b consumes 45 under org.dept_1 (40 + 45 = 85 used -> only 5 left under org.dept_1's 90 cap!).
+        $resSib = $reserve->reserve($this->commandIdentity($querySib, ReserveUsage::ACTION, 'bw-rsib', ReserveUsage::input($querySib, $meter, '45')), $querySib, $meter, '45');
+        self::assertSame('45', $resSib->includedMax);
+
+        // Correcting res1 up from 40 -> 50 (within res1's 50 included_max, +10 needed) is capped at +5 by ancestor org.dept_1 (85 + 5 = 90)!
+        $fact2 = new UsageFact(new Ref('acme', 'source', 'app'), 'bw-fact-1', 'att-1', $meter, 'token', '50', $this->start, $now, new Ref('commerce', 'ev', 'bw-f2'), revision: 2, predecessorDigest: $settled1->digest, workRef: 'bw-r1');
+        $corr2 = $correct->correct($this->commandIdentity($queryTeam, CorrectUsage::ACTION, 'bw-c2', CorrectUsage::input($queryTeam, $fact2, new Ref('commerce', 'reason', 'adj'))), $queryTeam, $fact2, new Ref('commerce', 'reason', 'adj'));
+        self::assertSame('45', $corr2->included);
+        self::assertSame('5', $corr2->unresolved);
+        self::assertSame('45', $this->db->table('trf_binding_windows')->where('sublimit_key', 'org.dept_1.team_a')->value('used'));
+        self::assertSame('45', $this->db->table('trf_binding_windows')->where('sublimit_key', 'org.dept_1')->value('used'));
+
+        // Correcting down from 45 -> 30 releases used across all 3 windows!
+        $fact3 = new UsageFact(new Ref('acme', 'source', 'app'), 'bw-fact-1', 'att-1', $meter, 'token', '30', $this->start, $now, new Ref('commerce', 'ev', 'bw-f3'), revision: 3, predecessorDigest: $corr2->digest, workRef: 'bw-r1');
+        $corr3 = $correct->correct($this->commandIdentity($queryTeam, CorrectUsage::ACTION, 'bw-c3', CorrectUsage::input($queryTeam, $fact3, new Ref('commerce', 'reason', 'adj2'))), $queryTeam, $fact3, new Ref('commerce', 'reason', 'adj2'));
+        self::assertSame('30', $corr3->included);
+        self::assertSame('0', $corr3->unresolved);
+        self::assertSame('30', $this->db->table('trf_binding_windows')->where('sublimit_key', 'org.dept_1.team_a')->value('used'));
+        self::assertSame('30', $this->db->table('trf_binding_windows')->where('sublimit_key', 'org.dept_1')->value('used'));
+        self::assertSame('30', $this->db->table('trf_binding_windows')->where('sublimit_key', 'org')->value('used'));
+
+        self::assertSame([], $this->app->make(VerifyProjections::class)->verify(self::SPACE));
+    }
+
+    public function test_pr9_multi_freeze_migration_source_scoped_dedup_and_overflow_atomicity(): void
+    {
+        $this->bindPermissiveAuthority();
+        [$meter, $assignment, $basis, $subject] = $this->seedAccessCatalog();
+        $funding = $this->app->make(ConfigureFunding::class);
+        $ledger = $this->app->make(GrantLedger::class);
+        $reserve = $this->app->make(ReserveUsage::class);
+
+        $pool = $this->createPool('pr9-edge-pool', $meter, PoolMode::FiniteGrants);
+        $grantId = $this->issueGrant($pool, 'g-multi', '1000');
+
+        $bind = [$assignment, $basis, 'direct', $subject, $meter, $pool, $this->start];
+        self::assertSame(CommandResultCode::Succeeded, $funding->bindPool($this->proof(ConfigureFunding::BIND_POOL, 'b-pr9e', 'b-pr9e', ConfigureFunding::bindingInput(...$bind)), 0, ...$bind)->resultCode);
+        $this->db->table('trf_stream_windows')->insert([
+            'space_id' => self::SPACE, 'id' => (string) Str::uuid(), 'export_partition' => 'main', 'period_ref' => 'p1',
+            'starts_at' => CatalogStore::timestamp($this->start), 'ends_at' => CatalogStore::timestamp($this->start->modify('+5 days')),
+            'basis_refs' => CanonicalJson::encode([$basis]),
+        ]);
+
+        // MAJOR #4: two independent sources with identical operation_key create separate freezes with distinct amounts.
+        $ev = new Ref('commerce', 'ev', 'src-check');
+        $srcA = new Ref('commerce', 'source', 'billing-a');
+        $srcB = new Ref('commerce', 'source', 'billing-b');
+        $inA = GrantLedger::refundFreezeInput($pool, '300', 'refund-a', $ev);
+        $inB = GrantLedger::refundFreezeInput($pool, '200', 'refund-b', $ev);
+
+        $frzA = $ledger->prepareRefundFreeze($this->proofForSource($srcA, GrantLedger::PREPARE_REFUND_FREEZE, $grantId, 'same-op-key', $inA), $pool, '300', 'refund-a', $ev);
+        $frzB = $ledger->prepareRefundFreeze($this->proofForSource($srcB, GrantLedger::PREPARE_REFUND_FREEZE, $grantId, 'same-op-key', $inB), $pool, '200', 'refund-b', $ev);
+        self::assertSame(CommandResultCode::Succeeded, $frzA->resultCode);
+        self::assertSame(CommandResultCode::Succeeded, $frzB->resultCode);
+        self::assertNotSame($frzA->resultRef, $frzB->resultRef);
+        self::assertSame('500', $ledger->remaining(self::SPACE, $pool, CommandJournal::now($this->db))['available']);
+
+        // MAJOR #3: Commit frzA (300) -> voids G1, reissues G2 with 700 granted (500 free + 200 frozen for frzB).
+        $effAt = CommandJournal::now($this->db);
+        $commitAIn = GrantLedger::commitRefundInput($pool, $frzA->resultRef, null, $effAt, 'commit-a', $ev);
+        $committedA = $ledger->commitRefundVoidReissue($this->proofForSource($srcA, GrantLedger::COMMIT_REFUND_VOID_REISSUE, $grantId, 'commit-a', $commitAIn), $pool, $frzA->resultRef, null, $effAt, 'commit-a', $ev);
+        self::assertSame(CommandResultCode::Succeeded, $committedA->resultCode);
+        $g2Id = $committedA->resultBody['reissued_grant_id'];
+        self::assertIsString($g2Id);
+        self::assertSame('500', $ledger->remaining(self::SPACE, $pool, CommandJournal::now($this->db))['available']);
+
+        // Releasing sibling freeze frzB later (using original grantId as proof resource) credits active G2 so full 700 is spendable!
+        $relBIn = GrantLedger::releaseFreezeInput($pool, $frzB->resultRef, 'psp-failed-b', $ev);
+        $releasedB = $ledger->releaseRefundFreeze($this->proofForSource($srcB, GrantLedger::RELEASE_REFUND_FREEZE, $grantId, 'rel-b', $relBIn), $pool, $frzB->resultRef, 'psp-failed-b', $ev);
+        self::assertSame(CommandResultCode::Succeeded, $releasedB->resultCode);
+        self::assertSame('700', $releasedB->resultBody['free_minor']);
+        self::assertSame('700', $ledger->remaining(self::SPACE, $pool, CommandJournal::now($this->db))['available']);
+
+        $query = new AccessQuery(new Ref('tariffler', 'space', self::SPACE), $subject, $subject, 'tokens');
+        $spend = $reserve->reserve($this->commandIdentity($query, ReserveUsage::ACTION, 'spend-700', ReserveUsage::input($query, $meter, '700')), $query, $meter, '700');
+        self::assertSame('700', $spend->includedMax);
+        $dispatchRes = $this->app->make(DispatchReservation::class)->release(
+            $this->commandIdentity($query, DispatchReservation::RELEASE, 'rel-spend-700', DispatchReservation::input($query, $spend->reservationId, 1, 1)),
+            $query, $spend->reservationId, 1, 1,
+        );
+        self::assertSame(ReservationState::Released->value, $dispatchRes->command->resultBody['state']);
+
+        // BLOCKER #2: Overflow on reissue must reject BEFORE mutating original grant, movements, pool balance, or freeze row!
+        $overflowPool = $this->createPool('pr9-overflow-pool', $meter, PoolMode::FiniteGrants);
+        $huge = str_repeat('9', 38);
+        $hugeGrant = $this->issueGrant($overflowPool, 'g-huge', $huge);
+        $frzHugeIn = GrantLedger::refundFreezeInput($overflowPool, '100', 'freeze-huge', $ev);
+        $frzHuge = $ledger->prepareRefundFreeze($this->proof(GrantLedger::PREPARE_REFUND_FREEZE, $hugeGrant, 'frz-huge', $frzHugeIn), $overflowPool, '100', 'freeze-huge', $ev);
+        self::assertSame(CommandResultCode::Succeeded, $frzHuge->resultCode);
+
+        $beforeGrant = $this->db->table('trf_grants')->where('id', $hugeGrant)->sole();
+        $beforeBalance = $this->db->table('trf_pool_balances')->where('pool_id', $overflowPool)->sole();
+        $beforeMoves = $this->db->table('trf_movements')->where('pool_id', $overflowPool)->count();
+
+        $commitHugeIn = GrantLedger::commitRefundInput($overflowPool, $frzHuge->resultRef, null, $effAt, 'overflow', $ev);
+        $overflowReceipt = $ledger->commitRefundVoidReissue(
+            $this->proof(GrantLedger::COMMIT_REFUND_VOID_REISSUE, $hugeGrant, 'c-huge', $commitHugeIn),
+            $overflowPool, $frzHuge->resultRef, null, $effAt, 'overflow', $ev,
+        );
+        self::assertSame(CommandResultCode::Rejected, $overflowReceipt->resultCode);
+        self::assertSame('quantity_overflow', $overflowReceipt->resultBody['reason']);
+
+        $afterGrant = $this->db->table('trf_grants')->where('id', $hugeGrant)->sole();
+        $afterBalance = $this->db->table('trf_pool_balances')->where('pool_id', $overflowPool)->sole();
+        $afterFreeze = $this->db->table('trf_grant_freezes')->where('id', $frzHuge->resultRef)->sole();
+        self::assertSame($beforeGrant->frozen, $afterGrant->frozen);
+        self::assertSame($beforeGrant->expired, $afterGrant->expired);
+        self::assertNull($afterGrant->voided_at);
+        self::assertSame($beforeBalance->granted, $afterBalance->granted);
+        self::assertSame($beforeBalance->frozen, $afterBalance->frozen);
+        self::assertSame($beforeBalance->expired, $afterBalance->expired);
+        self::assertSame('frozen', $afterFreeze->state);
+        self::assertSame($beforeMoves, $this->db->table('trf_movements')->where('pool_id', $overflowPool)->count());
+
+        self::assertSame([], $this->app->make(VerifyProjections::class)->verify(self::SPACE));
+    }
+
+    /**
+     * @param  list<string>  $sql
+     * @param  list<string>  $targets
+     */
+    private function assertLockSequence(array $sql, array $targets): void
+    {
+        $position = -1;
+        foreach ($targets as $target) {
+            $needle = $target === 'pg_advisory_xact_lock' ? 'pg_advisory_xact_lock' : '"'.self::PREFIX.$target.'"';
+            $matches = array_keys(array_filter($sql, static fn (string $statement): bool => str_contains($statement, $needle)));
+            self::assertNotEmpty($matches, "Missing lock target [$target] in:\n".implode("\n", $sql));
+            self::assertGreaterThan($position, $matches[0], "Out-of-order lock [$target] in:\n".implode("\n", $sql));
+            $position = $matches[0];
+        }
+    }
+
+    private function proofForSource(Ref $source, string $action, string $resource, string $key, array $input, int $revision = 0): AdminProof
+    {
+        $actor = new Ref('commerce', 'actor', 'admin');
+        $digest = AdminProof::digest($actor, $source, self::SPACE, $action, $resource, $key, $revision, $input);
+
+        return new AdminProof($actor, $source, self::SPACE, $action, $resource, $key, $digest, $this->start->modify('+5 days'));
     }
 
     /** @return array{string, string, Ref, Ref} */

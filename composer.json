@@ -42,8 +42,8 @@
             "pint --test",
             "phpstan analyse --no-progress"
         ],
-        "ci:test": "phpunit --testsuite unit",
-        "ci:postgres": "bash scripts/with-postgres.sh vendor/bin/phpunit --testsuite postgres",
+        "ci:test": "phpunit --testsuite unit --fail-on-skipped --fail-on-incomplete --fail-on-deprecation --fail-on-risky",
+        "ci:postgres": "bash scripts/with-postgres.sh vendor/bin/phpunit --testsuite postgres --fail-on-skipped --fail-on-incomplete --fail-on-deprecation --fail-on-risky",
         "ci:build-dist": "@php scripts/build-dist.php",
         "ci:consumer": "bash scripts/with-postgres.sh bash scripts/consumer.sh"
     },

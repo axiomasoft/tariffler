@@ -13,7 +13,7 @@ runs:
     - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
       with:
         php-version: ${{ inputs.php }}
-        extensions: mbstring, bcmath, pdo_pgsql, intl, zip, sodium, pcntl
+        extensions: mbstring, bcmath, pdo_pgsql, intl, zip
         coverage: none
         tools: composer:v2
     - id: files

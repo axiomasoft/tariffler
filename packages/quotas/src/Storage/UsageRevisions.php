@@ -141,14 +141,18 @@ final readonly class UsageRevisions
         if ($snapshot->allocator_version !== '1') {
             throw new LogicException('Unsupported usage allocator version.');
         }
-        $resources = $this->store->lockParts($db, $space, $parts);
+        $bindingWindowIds = LockOrder::sortIds(array_merge(
+            UsageStore::snapshotBindingWindows($snapshot),
+            array_values(array_filter(array_column($parts, 'binding_window_id'))),
+        ));
+        $resources = $this->store->lockParts($db, $space, $parts, $bindingWindowIds);
         $at = CommandJournal::now($db);
         /** @var array<string, numeric-string> $prior */
         $prior = $previous === null ? [] : $this->store->table($db, 'trf_usage_allocations', $space)
             ->where('usage_revision_id', $previous->id)->where('kind', '<>', AllocationKind::Unresolved->value)
             ->pluck('quantity', 'slice_key')->all();
         $settling = $reservation !== null && $previous === null;
-        $slices = $this->slices($snapshot, $parts, $resources, $prior, $settling, $at);
+        $slices = $this->slices($snapshot, $parts, $resources, $prior, $settling, $at, $bindingWindowIds);
         $totals = ['included' => ['previous' => '0', 'free' => '0'], 'billable' => ['previous' => '0', 'free' => '0']];
         foreach ($slices as $slice) {
             $kind = $slice['kind']->value;
@@ -196,18 +200,23 @@ final readonly class UsageRevisions
             'billable' => MinorUnits::min($totals['billable']['previous'], $split['billable']),
         ];
         $add = ['included' => bcsub($split['included'], $keep['included'], 0), 'billable' => bcsub($split['billable'], $keep['billable'], 0)];
+        $totalHeldDelta = '0';
+        $totalUsedDelta = '0';
+        $partsHeldByWindow = [];
+        $partsUsedByWindow = [];
+        $kind = $previous !== null ? 'correct' : ($settling ? 'settle' : 'record');
         foreach ($slices as $slice) {
             $part = $slice['part'];
-            $kind = $slice['kind']->value;
-            $kept = MinorUnits::min($keep[$kind], $slice['previous']);
-            $added = MinorUnits::min($add[$kind], $slice['free']);
-            $keep[$kind] = bcsub($keep[$kind], $kept, 0);
-            $add[$kind] = bcsub($add[$kind], $added, 0);
+            $sliceKind = $slice['kind']->value;
+            $kept = MinorUnits::min($keep[$sliceKind], $slice['previous']);
+            $added = MinorUnits::min($add[$sliceKind], $slice['free']);
+            $keep[$sliceKind] = bcsub($keep[$sliceKind], $kept, 0);
+            $add[$sliceKind] = bcsub($add[$sliceKind], $added, 0);
             $quantity = bcadd($kept, $added, 0);
             $isIncluded = $slice['kind'] === AllocationKind::Included;
             if ($quantity !== '0') {
                 $allocations[] = QuotaStore::row($space, [
-                    'usage_revision_id' => $id, 'slice_key' => $slice['key'], 'kind' => $kind, 'quantity' => $quantity,
+                    'usage_revision_id' => $id, 'slice_key' => $slice['key'], 'kind' => $sliceKind, 'quantity' => $quantity,
                     'basis_ref' => $isIncluded ? $includedBasis : $paidBasis, 'payer_ref' => $isIncluded ? null : $payer,
                     'reservation_part_id' => $part->id, 'pool_id' => $part->pool_id, 'grant_id' => $part->grant_id,
                     'binding_window_id' => $part->binding_window_id, 'consent_window_id' => $part->consent_window_id,
@@ -218,11 +227,25 @@ final readonly class UsageRevisions
                 continue;
             }
             $held = bcsub('0', $slice['held'], 0);
+            if ($isIncluded) {
+                $totalHeldDelta = bcadd($totalHeldDelta, $held, 0);
+                $totalUsedDelta = bcadd($totalUsedDelta, $used, 0);
+                if ($part->binding_window_id !== null) {
+                    $partsHeldByWindow[$part->binding_window_id] = bcadd($partsHeldByWindow[$part->binding_window_id] ?? '0', $held, 0);
+                    $partsUsedByWindow[$part->binding_window_id] = bcadd($partsUsedByWindow[$part->binding_window_id] ?? '0', $used, 0);
+                }
+            }
             $grant = $part->grant_id !== null ? ($resources['grants'][$part->grant_id] ?? null) : null;
             $expired = UsageStore::closed($grant, $at)
                 ? MinorUnits::max('0', bcsub(bcsub('0', $held, 0), $used, 0)) : '0';
-            $this->store->move($db, $space, $part, $fact->source, $at, $previous !== null ? 'correct' : ($settling ? 'settle' : 'record'),
+            $this->store->move($db, $space, $part, $fact->source, $at, $kind,
                 $isIncluded ? $held : '0', $isIncluded ? '0' : $held, $expired, $isIncluded ? $used : '0', $isIncluded ? '0' : $used, $id);
+        }
+        if ($bindingWindowIds !== [] && ($totalHeldDelta !== '0' || $totalUsedDelta !== '0')) {
+            $this->store->applyBindingWindowDeltas(
+                $db, $space, $fact->source, $at, $kind, $id, $bindingWindowIds,
+                $partsHeldByWindow, $partsUsedByWindow, $totalHeldDelta, $totalUsedDelta, $id,
+            );
         }
         foreach ($allocations as $allocation) {
             $db->table('trf_usage_allocations')->insert($allocation);
@@ -236,12 +259,22 @@ final readonly class UsageRevisions
      * @param  list<StoredPart>  $parts
      * @param  LockedParts  $resources
      * @param  array<string, numeric-string>  $prior
+     * @param  list<string>  $bindingWindowIds
      * @return list<Slice>
      */
-    private function slices(stdClass $snapshot, array $parts, array $resources, array $prior, bool $settling, DateTimeImmutable $at): array
-    {
+    private function slices(
+        stdClass $snapshot, array $parts, array $resources, array $prior, bool $settling, DateTimeImmutable $at, array $bindingWindowIds = [],
+    ): array {
         $slices = [];
         $bindingFree = [];
+        if (! $settling) {
+            foreach ($bindingWindowIds as $winId) {
+                if (isset($resources['bindings'][$winId])) {
+                    $limit = $resources['bindings'][$winId];
+                    $bindingFree[$winId] = MinorUnits::max('0', bcsub(bcsub($limit->limit_minor, $limit->held, 0), $limit->used, 0));
+                }
+            }
+        }
         foreach ($parts as $part) {
             $key = $part->id ?? 'record';
             $previous = $prior[$key] ?? '0';
@@ -260,12 +293,20 @@ final readonly class UsageRevisions
                     default => '0',
                 };
                 $free = MinorUnits::min($free, bcsub($max, $previous, 0));
-                if (! $settling && $part->binding_window_id !== null) {
-                    $id = $part->binding_window_id;
-                    $limit = $resources['bindings'][$id];
-                    $bindingFree[$id] ??= bcsub(bcsub($limit->limit_minor, $limit->held, 0), $limit->used, 0);
-                    $free = MinorUnits::min($free, $bindingFree[$id]);
-                    $bindingFree[$id] = bcsub($bindingFree[$id], $free, 0);
+                if (! $settling) {
+                    $applicableWindows = $bindingWindowIds !== []
+                        ? $bindingWindowIds
+                        : ($part->binding_window_id === null ? [] : [$part->binding_window_id]);
+                    foreach ($applicableWindows as $winId) {
+                        if (isset($bindingFree[$winId])) {
+                            $free = MinorUnits::min($free, $bindingFree[$winId]);
+                        }
+                    }
+                    foreach ($applicableWindows as $winId) {
+                        if (isset($bindingFree[$winId])) {
+                            $bindingFree[$winId] = bcsub($bindingFree[$winId], $free, 0);
+                        }
+                    }
                 }
             } else {
                 $cap = $resources['consents'][$part->consent_window_id];

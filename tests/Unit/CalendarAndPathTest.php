@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Tariffler\Quotas\Tests\Unit;
+namespace Tariffler\Tests\Unit;
 
 use DateTimeImmutable;
 use InvalidArgumentException;

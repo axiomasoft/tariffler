@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 PROFILES = ("core", "core+sponsorship", "core+quotas", "runtime-all", "external-meter", "dev-testkit")
-PHP_VERSIONS = ("8.4", "8.5")
+PHP_VERSIONS = ("8.4", "8.5", "8.6")
 
 
 def render(rows):
@@ -27,7 +27,7 @@ def render(rows):
             if digests.setdefault(archive, digest) != digest:
                 raise ValueError(f"Different digests for {archive}")
     if set(cells) != {(php, profile) for php in PHP_VERSIONS for profile in PROFILES}:
-        raise ValueError("Expected all six profiles on both PHP versions")
+        raise ValueError("Expected all six profiles across all PHP versions")
     if len(candidates) != 1:
         raise ValueError("Expected a single candidate for the entire matrix")
     commit, index_digest = candidates.pop()

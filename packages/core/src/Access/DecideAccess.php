@@ -66,9 +66,9 @@ final readonly class DecideAccess
             if ($featureKey === '') {
                 throw new InvalidArgumentException('Batch feature keys must be non-empty strings.');
             }
-            $uniqueKeys[$featureKey] = true;
+            $uniqueKeys[$featureKey] = $featureKey;
         }
-        $keys = array_keys($uniqueKeys);
+        $keys = array_values($uniqueKeys);
         $anchor = $subject->toAccessQuery(
             $keys[0] ?? '__batch__',
             $serviceContext,
@@ -79,7 +79,7 @@ final readonly class DecideAccess
         );
         $queries = [];
         foreach ($keys as $key) {
-            $queries[$key] = $subject->toAccessQuery($key, $serviceContext, $effectiveAt, $knownAt, $knownEpoch, $coveragePath);
+            $queries[] = $subject->toAccessQuery($key, $serviceContext, $effectiveAt, $knownAt, $knownEpoch, $coveragePath);
         }
         $required = Config::boolean('tariffler.authority.require_proof_for_read', true);
 
@@ -89,7 +89,8 @@ final readonly class DecideAccess
             $policy = $epoch === null ? null : PolicyView::at($database, $this->catalog, $anchor, $epoch, $now);
 
             $decisions = [];
-            foreach ($queries as $key => $query) {
+            foreach ($queries as $query) {
+                $key = $query->featureKey;
                 $proof = $this->verifier->verify($query, self::ACTION);
                 if (! AuthorityHeads::binds($proof, $query, self::ACTION)) {
                     $decisions[$key] = self::failure(DecisionReason::AuthorityUnavailable);

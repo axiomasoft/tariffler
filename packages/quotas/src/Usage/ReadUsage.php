@@ -7,8 +7,10 @@ namespace Tariffler\Quotas\Usage;
 use DateTimeImmutable;
 use Illuminate\Database\PostgresConnection;
 use InvalidArgumentException;
+use LogicException;
 use Tariffler\Core\Access\AuthorityHeads;
 use Tariffler\Core\Access\DecideAccess;
+use Tariffler\Core\Catalog\CatalogRejection;
 use Tariffler\Core\Contracts\AuthorityVerifier;
 use Tariffler\Core\Data\AccessQuery;
 use Tariffler\Core\Data\AuthorityProof;
@@ -20,6 +22,7 @@ use Tariffler\Core\Enums\DecisionReason;
 use Tariffler\Core\Storage\CommandJournal;
 use Tariffler\Quotas\Data\ReservationReceipt;
 use Tariffler\Quotas\Data\UsageFact;
+use Tariffler\Quotas\Enums\PoolMode;
 use Tariffler\Quotas\Enums\ReservationState;
 use Tariffler\Quotas\Funding\ConfigureFunding;
 use Tariffler\Quotas\Funding\GrantLedger;
@@ -140,6 +143,7 @@ final readonly class ReadUsage
             $query = new AccessQuery(
                 $query->space, $query->actor, $query->beneficiary, $query->featureKey, $query->serviceContext,
                 $at, $query->knownAt, $query->knownEpoch, $query->viewer, $query->seller, $query->environment,
+                coveragePath: $query->coveragePath,
             );
         }
         $proof = $this->verifier->verify($query, self::REMAINING);
@@ -156,14 +160,61 @@ final readonly class ReadUsage
             if ($binding === null) {
                 return array_replace($result, ['outcome' => DecisionOutcome::Unresolved, 'reason' => $reason]);
             }
-            $balance = $this->ledger->remaining($space, $binding->pool_id, $at, $binding->id);
-            $limit = $decision->limitMinor;
-            if ($limit !== null) {
-                $balance['available'] = $balance['available'] === null ? $limit
-                    : MinorUnits::min(MinorUnits::validate($balance['available']), MinorUnits::validate($limit));
+
+            $primaryBalance = $this->quotas->balance($db, $space, $binding->pool_id) ?? throw new CatalogRejection('pool_unavailable');
+            $primaryMode = PoolMode::from($primaryBalance->mode);
+            $poolIds = $this->funding->bindingPools($db, $space, $binding);
+
+            $eligible = '0';
+            $hasUnlimited = false;
+            foreach ($poolIds as $poolId) {
+                $balance = $poolId === $binding->pool_id ? $primaryBalance : $this->quotas->balance($db, $space, $poolId);
+                if ($balance === null) {
+                    continue;
+                }
+                $mode = PoolMode::from($balance->mode);
+                if ($mode === PoolMode::Seats) {
+                    if ($poolId === $binding->pool_id && count($poolIds) === 1) {
+                        $eligible = MinorUnits::max('0', bcsub($balance->granted ?? throw new LogicException('Missing pool capacity.'), bcadd($balance->held, $balance->used, 0), 0));
+                    }
+
+                    continue;
+                }
+                if ($mode === PoolMode::Unlimited) {
+                    $hasUnlimited = true;
+
+                    break;
+                }
+                if ($mode === PoolMode::FiniteGrants) {
+                    $eligible = bcadd($eligible, $this->ledger->eligibleOn($db, $space, $poolId, $at), 0);
+
+                    continue;
+                }
+                $capacityFree = MinorUnits::max('0', bcsub($balance->granted ?? throw new LogicException('Missing pool capacity.'), bcadd($balance->held, $balance->used, 0), 0));
+                $eligible = bcadd($eligible, $capacityFree, 0);
+            }
+            $eligibleValue = $hasUnlimited ? null : $eligible;
+
+            $sublimits = $this->funding->readSublimitsAt($db, $space, $decision, $meter, $at, $query->coveragePath, $binding);
+            $monthlyLimit = $sublimits['min_limit'];
+            $monthlyRemaining = $sublimits['min_remaining'];
+            $available = $eligibleValue;
+            if ($monthlyRemaining !== null) {
+                $available = $available === null ? $monthlyRemaining : MinorUnits::min($available, $monthlyRemaining);
+            }
+            if ($decision->limitMinor !== null) {
+                $limit = MinorUnits::validate($decision->limitMinor);
+                $available = $available === null ? $limit : MinorUnits::min($available, $limit);
             }
 
-            return $result + $balance;
+            return $result + [
+                'mode' => $primaryMode,
+                'eligible' => $eligibleValue,
+                'available' => $available,
+                'monthly_limit' => $monthlyLimit,
+                'monthly_remaining' => $monthlyRemaining,
+                'binding_window_id' => $sublimits['selected_window_id'],
+            ];
         });
     }
 }

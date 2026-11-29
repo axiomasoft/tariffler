@@ -152,6 +152,71 @@ final class SignedSnapshotExporterTest extends TestCase
         $flippedSig = $rawSig;
         $flippedSig[0] = chr(ord($flippedSig[0]) ^ 0x01);
         self::assertFalse(SignedSnapshotExporter::verify($snapshot->canonicalJson, $publicKey, base64_encode($flippedSig), $snapshot->merkleRoot));
+
+        // Tampering with exposed SignedSnapshot fields (payload, policy_content_sha256, merkle_root, merkle_proofs) must fail closed.
+        $payloadTampered = $snapshot->toArray();
+        $payloadTampered['payload']['features']['crm.deals']['limit_minor'] = '999999';
+        self::assertFalse(SignedSnapshotExporter::verify(SignedSnapshot::fromArray($payloadTampered), $publicKey));
+
+        $digestTampered = $snapshot->toArray();
+        $digestTampered['policy_content_sha256'] = str_repeat('0', 64);
+        self::assertFalse(SignedSnapshotExporter::verify(SignedSnapshot::fromArray($digestTampered), $publicKey));
+
+        $proofTampered = $snapshot->toArray();
+        $proofTampered['merkle_proofs']['features.crm.deals']['leaf_hash'] = str_repeat('a', 64);
+        self::assertFalse(SignedSnapshotExporter::verify(SignedSnapshot::fromArray($proofTampered), $publicKey));
+    }
+
+    public function test_empty_object_attributes_and_numeric_string_feature_keys_verify_cleanly(): void
+    {
+        $keypair = sodium_crypto_sign_keypair();
+        $secretKey = sodium_crypto_sign_secretkey($keypair);
+        $publicKey = sodium_crypto_sign_publickey($keypair);
+
+        $exporter = $this->makeExporter();
+        $snapshot = $exporter->exportPayload(
+            '01940000-0000-7000-8000-000000000001',
+            new Ref('acme', 'workspace', 'ws-1'),
+            3,
+            new DateTimeImmutable('2026-11-30T00:00:00Z'),
+            new DateTimeImmutable('2026-11-30T00:05:00Z'),
+            [
+                'empty.obj' => [
+                    'outcome' => 'allow',
+                    'reason' => 'allowed',
+                    'rule_state' => 'enabled',
+                    'limit_minor' => null,
+                    'attributes' => (object) ['nested_obj' => (object) [], 'nested_list' => []],
+                ],
+                '42' => [
+                    'outcome' => 'allow',
+                    'reason' => 'allowed',
+                    'rule_state' => 'unlimited',
+                    'limit_minor' => null,
+                    'attributes' => (object) [],
+                ],
+            ],
+            [],
+            'kid-obj',
+            $secretKey,
+        );
+
+        self::assertStringContainsString('"nested_obj":{}', $snapshot->canonicalJson);
+        self::assertStringContainsString('"nested_list":[]', $snapshot->canonicalJson);
+        self::assertStringContainsString('"42":{"attributes":{}', $snapshot->canonicalJson);
+        self::assertTrue(SignedSnapshotExporter::verify($snapshot, $publicKey));
+        $roundtrip = SignedSnapshot::fromArray(json_decode(json_encode($snapshot->toArray(), JSON_THROW_ON_ERROR), true, flags: JSON_THROW_ON_ERROR));
+        self::assertTrue(SignedSnapshotExporter::verify($roundtrip, $publicKey));
+
+        // Direct Merkle proof with preserved stdClass JSON types matches the computed root.
+        $decodedObj = json_decode($snapshot->canonicalJson, false, flags: JSON_THROW_ON_ERROR);
+        self::assertInstanceOf(\stdClass::class, $decodedObj);
+        self::assertTrue(SignedSnapshotExporter::verifyMerkleProof(
+            $snapshot->merkleRoot,
+            'features.empty.obj',
+            $decodedObj->features->{'empty.obj'},
+            $snapshot->merkleProofs['features.empty.obj'],
+        ));
     }
 
     public function test_unlimited_and_negative_sentinel_validation(): void

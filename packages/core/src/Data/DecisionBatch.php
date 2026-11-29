@@ -60,7 +60,7 @@ final readonly class DecisionBatch
         $utc = new DateTimeZone('UTC');
         $items = [];
         foreach ($this->decisions as $featureKey => $decision) {
-            $items[$featureKey] = [
+            $items[(string) $featureKey] = [
                 'outcome' => $decision->outcome->value,
                 'reason' => $decision->reason->value,
                 'rule_state' => $decision->ruleState?->value,

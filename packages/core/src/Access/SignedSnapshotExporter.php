@@ -10,6 +10,7 @@ use InvalidArgumentException;
 use Packman\Attributes\Spi;
 use Packman\Attributes\SpiKind;
 use RuntimeException;
+use stdClass;
 use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\DecisionBatch;
 use Tariffler\Core\Data\Ref;
@@ -87,7 +88,7 @@ final readonly class SignedSnapshotExporter
                 $limitMinor = null;
             }
             self::assertLimit($limitMinor);
-            $features[$featureKey] = [
+            $features[(string) $featureKey] = [
                 'outcome' => $decision->outcome->value,
                 'reason' => $decision->reason->value,
                 'rule_state' => $decision->ruleState?->value,
@@ -137,7 +138,7 @@ final readonly class SignedSnapshotExporter
         $normalizedFeatures = self::normalizeFeatures($features);
         $normalizedQuotas = self::normalizeQuotas($quotas);
         $spaceId = Ref::normalizeId($spaceId);
-        $subjectPayload = [
+        $subjectPayload = (object) [
             'namespace' => $subject->namespace,
             'type' => $subject->type,
             'external_id' => $subject->externalId,
@@ -152,16 +153,20 @@ final readonly class SignedSnapshotExporter
             'policy_epoch' => $policyEpoch,
             'issued_at' => $issuedAt->setTimezone($utc)->format('Y-m-d\TH:i:s.u\Z'),
             'expires_at' => $expiresAt->setTimezone($utc)->format('Y-m-d\TH:i:s.u\Z'),
-            'features' => $normalizedFeatures === [] ? (object) [] : $normalizedFeatures,
-            'quotas' => $normalizedQuotas === [] ? (object) [] : $normalizedQuotas,
+            'features' => $normalizedFeatures,
+            'quotas' => $normalizedQuotas,
             'policy_content_sha256' => $contentSha,
         ];
 
         $canonicalJson = CanonicalJson::encode($payload);
+        $decodedObj = json_decode($canonicalJson, false, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
+        if (! $decodedObj instanceof stdClass) {
+            throw new RuntimeException('Canonical snapshot JSON must decode as an object.');
+        }
         /** @var array<string, mixed> $decodedPayload */
         $decodedPayload = json_decode($canonicalJson, true, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
         $signature = base64_encode(sodium_crypto_sign_detached($canonicalJson, $secretKey));
-        [$merkleRoot, $merkleProofs] = self::buildMerkleTree($decodedPayload);
+        [$merkleRoot, $merkleProofs] = self::buildMerkleTree($decodedObj);
 
         return new SignedSnapshot(
             self::ENVELOPE_SCHEMA,
@@ -191,15 +196,17 @@ final readonly class SignedSnapshotExporter
             return false;
         }
 
-        if ($snapshotOrCanonicalJson instanceof SignedSnapshot) {
-            if ($snapshotOrCanonicalJson->schema !== self::ENVELOPE_SCHEMA
-                || $snapshotOrCanonicalJson->algorithm !== self::ALGORITHM
-                || $snapshotOrCanonicalJson->canonicalization !== self::CANONICALIZATION) {
+        $snapshot = $snapshotOrCanonicalJson instanceof SignedSnapshot ? $snapshotOrCanonicalJson : null;
+        if ($snapshot !== null) {
+            if ($snapshot->schema !== self::ENVELOPE_SCHEMA
+                || $snapshot->algorithm !== self::ALGORITHM
+                || $snapshot->canonicalization !== self::CANONICALIZATION
+                || $snapshot->keyId === '') {
                 return false;
             }
-            $canonicalJson = $snapshotOrCanonicalJson->canonicalJson;
-            $signatureBase64 ??= $snapshotOrCanonicalJson->signature;
-            $expectedMerkleRoot ??= $snapshotOrCanonicalJson->merkleRoot;
+            $canonicalJson = $snapshot->canonicalJson;
+            $signatureBase64 ??= $snapshot->signature;
+            $expectedMerkleRoot ??= $snapshot->merkleRoot;
         } else {
             $canonicalJson = $snapshotOrCanonicalJson;
         }
@@ -214,51 +221,60 @@ final readonly class SignedSnapshotExporter
         }
 
         try {
-            $decodedObj = json_decode($canonicalJson, false, flags: JSON_THROW_ON_ERROR);
-            if (! $decodedObj instanceof \stdClass) {
+            $decodedObj = json_decode($canonicalJson, false, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
+            if (! $decodedObj instanceof stdClass) {
                 return false;
             }
             if (! hash_equals(CanonicalJson::encode($decodedObj), $canonicalJson)) {
                 return false;
             }
-            /** @var array<string, mixed> $decoded */
-            $decoded = json_decode($canonicalJson, true, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
-            if (($decoded['schema'] ?? null) !== self::ENVELOPE_SCHEMA
-                || ! is_string($decoded['space_id'] ?? null)
-                || ! is_array($decoded['subject'] ?? null)
-                || ! is_int($decoded['policy_epoch'] ?? null)
-                || $decoded['policy_epoch'] < 0
-                || ! is_string($decoded['issued_at'] ?? null)
-                || ! is_string($decoded['expires_at'] ?? null)
-                || ! is_array($decoded['features'] ?? null)
-                || ! is_array($decoded['quotas'] ?? null)
-                || ! is_string($decoded['policy_content_sha256'] ?? null)) {
+            if (($decodedObj->schema ?? null) !== self::ENVELOPE_SCHEMA
+                || ! is_string($decodedObj->space_id ?? null)
+                || ! ($decodedObj->subject ?? null) instanceof stdClass
+                || ! is_int($decodedObj->policy_epoch ?? null)
+                || $decodedObj->policy_epoch < 0
+                || ! is_string($decodedObj->issued_at ?? null)
+                || ! is_string($decodedObj->expires_at ?? null)
+                || ! ($decodedObj->features ?? null) instanceof stdClass
+                || ! ($decodedObj->quotas ?? null) instanceof stdClass
+                || ! is_string($decodedObj->policy_content_sha256 ?? null)) {
                 return false;
             }
 
-            /** @var array<string, array<string, mixed>> $features */
-            $features = $decoded['features'];
-            /** @var array<string, array<string, mixed>> $quotas */
-            $quotas = $decoded['quotas'];
-            self::normalizeFeatures($features);
-            self::normalizeQuotas($quotas);
+            $subjectVars = get_object_vars($decodedObj->subject);
+            if (count($subjectVars) !== 3
+                || ! is_string($subjectVars['namespace'] ?? null)
+                || ! is_string($subjectVars['type'] ?? null)
+                || ! is_string($subjectVars['external_id'] ?? null)) {
+                return false;
+            }
 
-            /** @var array{namespace: string, type: string, external_id: string} $subjectPayload */
-            $subjectPayload = $decoded['subject'];
+            $featuresObj = self::normalizeFeatures($decodedObj->features);
+            $quotasObj = self::normalizeQuotas($decodedObj->quotas);
             $expectedContent = self::contentDigest(
-                $decoded['space_id'],
-                $subjectPayload,
-                $decoded['policy_epoch'],
-                $features,
-                $quotas,
+                $decodedObj->space_id,
+                $decodedObj->subject,
+                $decodedObj->policy_epoch,
+                $featuresObj,
+                $quotasObj,
             );
-            if (! hash_equals($expectedContent, $decoded['policy_content_sha256'])) {
+            if (! hash_equals($expectedContent, $decodedObj->policy_content_sha256)) {
                 return false;
             }
 
-            if ($expectedMerkleRoot !== null) {
-                [$computedRoot] = self::buildMerkleTree($decoded);
-                if (! hash_equals($computedRoot, $expectedMerkleRoot)) {
+            [$computedRoot, $computedProofs] = self::buildMerkleTree($decodedObj);
+            if ($expectedMerkleRoot !== null && ! hash_equals($computedRoot, $expectedMerkleRoot)) {
+                return false;
+            }
+
+            if ($snapshot !== null) {
+                if (! hash_equals($decodedObj->policy_content_sha256, $snapshot->policyContentSha256)
+                    || ! hash_equals($computedRoot, $snapshot->merkleRoot)
+                    || ! self::sameMerkleProofs($computedProofs, $snapshot->merkleProofs)) {
+                    return false;
+                }
+                $authenticatedPayload = json_decode($canonicalJson, true, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
+                if (! is_array($authenticatedPayload) || ! self::sameDecodedPayload($authenticatedPayload, $snapshot->payload)) {
                     return false;
                 }
             }
@@ -299,18 +315,26 @@ final readonly class SignedSnapshotExporter
     }
 
     /**
-     * @param  array<string, array<string, mixed>>  $features
-     * @return array<string, array<string, mixed>>
+     * @param  array<array-key, mixed>|stdClass  $features
      */
-    private static function normalizeFeatures(array $features): array
+    private static function normalizeFeatures(array|stdClass $features): stdClass
     {
-        ksort($features, SORT_STRING);
-        foreach ($features as $key => $entry) {
-            if ($key === '') {
+        $entries = $features instanceof stdClass ? get_object_vars($features) : $features;
+        $normalized = [];
+        foreach ($entries as $key => $entry) {
+            $keyStr = (string) $key;
+            if ($keyStr === '') {
                 throw new InvalidArgumentException('Snapshot feature keys must be non-empty strings.');
             }
-            $state = $entry['rule_state'] ?? null;
-            $limit = $entry['limit_minor'] ?? null;
+            if ($entry instanceof stdClass) {
+                $vars = get_object_vars($entry);
+            } elseif (is_array($entry)) {
+                $vars = $entry;
+            } else {
+                throw new InvalidArgumentException('Snapshot feature entries must be objects.');
+            }
+            $state = $vars['rule_state'] ?? null;
+            $limit = $vars['limit_minor'] ?? null;
             if ($state === RuleState::Unlimited->value) {
                 if ($limit !== null) {
                     throw new InvalidArgumentException('RuleState::Unlimited requires limit_minor === null.');
@@ -322,34 +346,46 @@ final readonly class SignedSnapshotExporter
                 }
                 self::assertLimit($limit);
             }
+            $normalized[$keyStr] = $entry;
         }
+        ksort($normalized, SORT_STRING);
 
-        return $features;
+        return (object) $normalized;
     }
 
     /**
-     * @param  array<string, array<string, mixed>>  $quotas
-     * @return array<string, array<string, mixed>>
+     * @param  array<array-key, mixed>|stdClass  $quotas
      */
-    private static function normalizeQuotas(array $quotas): array
+    private static function normalizeQuotas(array|stdClass $quotas): stdClass
     {
-        ksort($quotas, SORT_STRING);
-        foreach ($quotas as $key => $entry) {
-            if ($key === '') {
+        $entries = $quotas instanceof stdClass ? get_object_vars($quotas) : $quotas;
+        $normalized = [];
+        foreach ($entries as $key => $entry) {
+            $keyStr = (string) $key;
+            if ($keyStr === '') {
                 throw new InvalidArgumentException('Snapshot quota keys must be non-empty strings.');
             }
+            if ($entry instanceof stdClass) {
+                $vars = get_object_vars($entry);
+            } elseif (is_array($entry)) {
+                $vars = $entry;
+            } else {
+                throw new InvalidArgumentException('Snapshot quota entries must be objects.');
+            }
             foreach (['limit_minor', 'used_minor', 'remaining_minor'] as $field) {
-                if (! array_key_exists($field, $entry) || $entry[$field] === null) {
+                if (! array_key_exists($field, $vars) || $vars[$field] === null) {
                     continue;
                 }
-                if (! is_string($entry[$field])) {
+                if (! is_string($vars[$field])) {
                     throw new InvalidArgumentException("Snapshot quota [$field] must be a canonical decimal string or null.");
                 }
-                self::assertLimit($entry[$field]);
+                self::assertLimit($vars[$field]);
             }
+            $normalized[$keyStr] = $entry;
         }
+        ksort($normalized, SORT_STRING);
 
-        return $quotas;
+        return (object) $normalized;
     }
 
     private static function assertLimit(?string $limit): void
@@ -362,53 +398,45 @@ final readonly class SignedSnapshotExporter
         }
     }
 
-    /**
-     * @param  array{namespace: string, type: string, external_id: string}  $subject
-     * @param  array<string, array<string, mixed>>  $features
-     * @param  array<string, array<string, mixed>>  $quotas
-     */
     private static function contentDigest(
         string $spaceId,
-        array $subject,
+        stdClass $subject,
         int $policyEpoch,
-        array $features,
-        array $quotas,
+        stdClass $features,
+        stdClass $quotas,
     ): string {
         return hash('sha256', CanonicalJson::encode([
             'space_id' => $spaceId,
             'subject' => $subject,
             'policy_epoch' => $policyEpoch,
-            'features' => $features === [] ? (object) [] : $features,
-            'quotas' => $quotas === [] ? (object) [] : $quotas,
+            'features' => $features,
+            'quotas' => $quotas,
         ]));
     }
 
     /**
-     * @param  array<string, mixed>  $payload
      * @return array{string, array<string, array{leaf_hash: string, index: int, siblings: list<array{position: 'left'|'right', hash: string}>}>}
      */
-    private static function buildMerkleTree(array $payload): array
+    private static function buildMerkleTree(stdClass $payload): array
     {
         $leaves = [
-            'meta.schema' => $payload['schema'],
-            'meta.space_id' => $payload['space_id'],
-            'meta.subject' => $payload['subject'],
-            'meta.policy_epoch' => $payload['policy_epoch'],
-            'meta.issued_at' => $payload['issued_at'],
-            'meta.expires_at' => $payload['expires_at'],
-            'meta.policy_content_sha256' => $payload['policy_content_sha256'],
+            'meta.schema' => $payload->schema ?? null,
+            'meta.space_id' => $payload->space_id ?? null,
+            'meta.subject' => $payload->subject ?? null,
+            'meta.policy_epoch' => $payload->policy_epoch ?? null,
+            'meta.issued_at' => $payload->issued_at ?? null,
+            'meta.expires_at' => $payload->expires_at ?? null,
+            'meta.policy_content_sha256' => $payload->policy_content_sha256 ?? null,
         ];
-        /** @var array<string, mixed> $features */
-        $features = is_array($payload['features'] ?? null) ? $payload['features'] : [];
+        $features = ($payload->features ?? null) instanceof stdClass ? get_object_vars($payload->features) : [];
         ksort($features, SORT_STRING);
         foreach ($features as $key => $value) {
-            $leaves['features.'.$key] = $value;
+            $leaves['features.'.(string) $key] = $value;
         }
-        /** @var array<string, mixed> $quotas */
-        $quotas = is_array($payload['quotas'] ?? null) ? $payload['quotas'] : [];
+        $quotas = ($payload->quotas ?? null) instanceof stdClass ? get_object_vars($payload->quotas) : [];
         ksort($quotas, SORT_STRING);
         foreach ($quotas as $key => $value) {
-            $leaves['quotas.'.$key] = $value;
+            $leaves['quotas.'.(string) $key] = $value;
         }
 
         $leafKeys = array_keys($leaves);
@@ -470,6 +498,56 @@ final readonly class SignedSnapshotExporter
     private static function nodeHash(string $left, string $right): string
     {
         return hash('sha256', "\x01".$left.$right, true);
+    }
+
+    /**
+     * @param  array<string, array{leaf_hash: string, index: int, siblings: list<array{position: 'left'|'right', hash: string}>}>  $expected
+     * @param  array<mixed>  $actual
+     */
+    private static function sameMerkleProofs(array $expected, array $actual): bool
+    {
+        if (count($expected) !== count($actual)) {
+            return false;
+        }
+        foreach ($expected as $leafKey => $proof) {
+            if (! array_key_exists($leafKey, $actual) || ! self::sameDecodedPayload($proof, $actual[$leafKey])) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static function sameDecodedPayload(mixed $expected, mixed $actual): bool
+    {
+        if (! is_array($expected) || ! is_array($actual)) {
+            return $expected === $actual;
+        }
+        if (count($expected) !== count($actual)) {
+            return false;
+        }
+        if ($expected === []) {
+            return true;
+        }
+        if (array_is_list($expected) !== array_is_list($actual)) {
+            return false;
+        }
+        if (array_is_list($expected)) {
+            foreach ($expected as $index => $item) {
+                if (! self::sameDecodedPayload($item, $actual[$index])) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        foreach ($expected as $key => $value) {
+            if (! array_key_exists($key, $actual) || ! self::sameDecodedPayload($value, $actual[$key])) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static function assertSodium(): void

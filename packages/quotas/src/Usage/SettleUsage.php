@@ -71,7 +71,7 @@ final readonly class SettleUsage
         $space = $identity->space->externalId;
         $receipt = $this->store->runRevision(
             $identity, $query, $proof,
-            fn (PostgresConnection $db) => $this->store->lockFact($db, $space, $fact->source, $fact->factId),
+            static function (): void {},
             fn (PostgresConnection $db): CommandEffect => $this->settleLocked($db, $space, $query, $prepared->reservationId, $fact),
         );
 
@@ -102,6 +102,7 @@ final readonly class SettleUsage
     {
         $windows = $this->store->lockReservationWindows($db, $space, $reservation, exclusive: true);
         $row = $this->store->reservation($db, $space, $reservation, lock: true);
+        $this->store->lockFact($db, $space, $fact->source, $fact->factId);
         if ($row === null) {
             return UsageStore::reject('reservation_unavailable');
         }

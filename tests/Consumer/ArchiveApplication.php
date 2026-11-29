@@ -153,11 +153,13 @@ final readonly class ArchiveApplication
             $expected[] = 'trf_coverages';
         }
         if (in_array($profile, ['core+quotas', 'runtime-all', 'external-meter'], true)) {
-            array_push($expected, 'trf_meters', 'trf_pools', 'trf_pool_bindings', 'trf_consents', 'trf_pool_balances', 'trf_grants',
-                'trf_binding_windows', 'trf_consent_windows', 'trf_movements', 'trf_decision_snapshots', 'trf_reservations',
-                'trf_reservation_parts', 'trf_stream_windows', 'trf_window_work', 'trf_usage_revisions', 'trf_usage_allocations',
-                'trf_resolutions', 'trf_window_sources', 'trf_source_inputs', 'trf_source_attestations', 'trf_outbox_sequences',
-                'trf_outbox', 'trf_window_manifests', 'trf_seat_allocations', 'trf_gauge_samples', 'trf_window_series');
+            array_push($expected, 'trf_meters', 'trf_pools', 'trf_pool_bindings', 'trf_pool_binding_pools', 'trf_consents',
+                'trf_pool_balances', 'trf_grants', 'trf_grant_freezes', 'trf_binding_windows', 'trf_consent_windows',
+                'trf_movements', 'trf_decision_snapshots', 'trf_reservations', 'trf_reservation_parts',
+                'trf_stream_windows', 'trf_window_work', 'trf_usage_revisions', 'trf_usage_allocations',
+                'trf_resolutions', 'trf_window_sources', 'trf_source_inputs', 'trf_source_attestations',
+                'trf_outbox_sequences', 'trf_outbox', 'trf_window_manifests', 'trf_seat_allocations',
+                'trf_gauge_samples', 'trf_window_series');
         }
         $expected = array_map(static fn (string $table): string => $prefix.$table, $expected);
         sort($expected);

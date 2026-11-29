@@ -46,11 +46,28 @@ final class S21MigrationGuardTest extends TestCase
             $provider->boot();
         }
 
+        $expectedPaths = [
+            realpath(dirname(__DIR__, 2).'/packages/core/database/migrations'),
+            realpath(dirname(__DIR__, 2).'/packages/quotas/database/migrations'),
+            realpath(dirname(__DIR__, 2).'/packages/sponsorship/database/migrations'),
+        ];
+        foreach ($expectedPaths as $expectedPath) {
+            self::assertIsString($expectedPath);
+        }
+
         /** @var Migrator $migrator */
         $migrator = $app->make('migrator');
-        $leaked = array_values(array_filter(
+        $resolvedPaths = array_map(
+            static fn (string $path): string => realpath($path) ?: $path,
             $migrator->paths(),
-            static fn (string $path): bool => str_contains(strtolower($path), 'tariffler'),
+        );
+        $packagesRoot = realpath(dirname(__DIR__, 2).'/packages');
+        self::assertIsString($packagesRoot);
+
+        $leaked = array_values(array_filter(
+            $resolvedPaths,
+            static fn (string $path): bool => in_array($path, $expectedPaths, true)
+                || str_starts_with($path, $packagesRoot.DIRECTORY_SEPARATOR),
         ));
         self::assertSame([], $leaked);
 

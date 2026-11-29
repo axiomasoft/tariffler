@@ -50,6 +50,7 @@ return new class extends Migration
                 id uuid NOT NULL,
                 pool_id uuid NOT NULL,
                 grant_id uuid NOT NULL,
+                effective_grant_id uuid NOT NULL,
                 operation_key text NOT NULL CHECK (operation_key <> ''),
                 amount_minor numeric(38,0) NOT NULL CHECK (amount_minor > 0),
                 state text NOT NULL CHECK (state IN ('frozen', 'committed', 'released')),
@@ -57,18 +58,20 @@ return new class extends Migration
                 reason text NOT NULL CHECK (reason <> ''),
                 evidence_ref jsonb NOT NULL,
                 source_ref jsonb NOT NULL,
+                source_key text GENERATED ALWAYS AS ({trf_ref_key}(source_ref)) STORED NOT NULL,
                 created_at timestamptz NOT NULL,
                 resolved_at timestamptz,
                 PRIMARY KEY (space_id, id),
-                UNIQUE (space_id, grant_id, operation_key),
+                UNIQUE (space_id, source_key, operation_key),
                 FOREIGN KEY (space_id, pool_id, grant_id) REFERENCES {trf_grants}(space_id, pool_id, id),
+                FOREIGN KEY (space_id, pool_id, effective_grant_id) REFERENCES {trf_grants}(space_id, pool_id, id),
                 FOREIGN KEY (space_id, pool_id, reissued_grant_id) REFERENCES {trf_grants}(space_id, pool_id, id),
                 CHECK ((state = 'frozen' AND resolved_at IS NULL AND reissued_grant_id IS NULL)
                     OR (state IN ('committed', 'released') AND resolved_at IS NOT NULL))
             );
             SQL,
             <<<'SQL'
-            CREATE INDEX {trf_grant_freezes_grant} ON {trf_grant_freezes} (space_id, grant_id, state, id);
+            CREATE INDEX {trf_grant_freezes_grant} ON {trf_grant_freezes} (space_id, effective_grant_id, state, id);
             SQL);
     }
 

@@ -27,6 +27,7 @@ use Tariffler\Quotas\Data\ReservationReceipt;
 use Tariffler\Quotas\Enums\PoolMode;
 use Tariffler\Quotas\Funding\ConfigureFunding;
 use Tariffler\Quotas\Funding\MinorUnits;
+use Tariffler\Quotas\Storage\LockOrder;
 use Tariffler\Quotas\Storage\QuotaStore;
 use Tariffler\Quotas\Storage\UsageStore;
 
@@ -171,6 +172,7 @@ final readonly class ReserveUsage
             return UsageStore::reject('meter_incompatible');
         }
 
+        $applicableBindings = $this->funding->applicableBindings($db, $space, $decision, $meter, $at, $query->coveragePath, $binding);
         $consent = $this->consent($db, $space, $decision, $meter, $at);
         $paidBasis = $decision->overageFunding;
         $windows = $this->store->lockWindows($db, $space, $paidBasis === null ? [$includedBasis] : [$includedBasis, $paidBasis], $at);
@@ -180,12 +182,8 @@ final readonly class ReserveUsage
         if ($primaryBalance === null || $primaryBalance->mode === PoolMode::Seats->value) {
             return UsageStore::reject('pool_unavailable');
         }
-        $limit = $binding->sublimit_minor === null ? null : array_values(
-            $this->funding->materializeBindingWindows($db, $space, $epoch, $binding->id, [$at]),
-        )[0];
-        $hierarchy = $query->coveragePath === null
-            ? ['available' => null, 'windows' => [], 'bindings' => []]
-            : $this->funding->hierarchicalSublimits($db, $space, $decision, $meter, $at, $query->coveragePath);
+        // D6 Level 6: materialize and lock all applicable binding windows (selected + ancestors) together in id ASC order.
+        $bindingWindows = $this->funding->materializeBindingWindowsBatch($db, $space, $epoch, $applicableBindings, $at);
         $finitePoolIds = [];
         foreach ($poolIds as $poolId) {
             $bal = $balances[$poolId] ?? null;
@@ -207,22 +205,30 @@ final readonly class ReserveUsage
         if ($failure !== null) {
             throw new CatalogRejection($failure->value);
         }
-        if ($this->funding->bindingAt($db, $space, $decision, $meter, $now, coveragePath: $query->coveragePath)['binding']?->id !== $binding->id) {
+        $nowBinding = $this->funding->bindingAt($db, $space, $decision, $meter, $now, coveragePath: $query->coveragePath)['binding'];
+        if ($nowBinding?->id !== $binding->id) {
             throw new CatalogRejection('stale_coverage');
         }
+        $nowBindings = $this->funding->applicableBindings($db, $space, $decision, $meter, $now, $query->coveragePath, $nowBinding);
+        if (array_column($nowBindings, 'id') !== array_column($applicableBindings, 'id')) {
+            throw new CatalogRejection('stale_coverage');
+        }
+
         $target = MinorUnits::min($maximum, MinorUnits::validate($decision->limitMinor ?? $maximum));
-        if ($limit !== null) {
-            $target = MinorUnits::min($target, MinorUnits::validate($limit['available']));
+        $primaryWindowId = null;
+        foreach ($bindingWindows as $winId => $win) {
+            $target = MinorUnits::min($target, MinorUnits::validate($win['available']));
+            if (in_array($binding->id, $win['binding_ids'], true)) {
+                $primaryWindowId = $winId;
+            }
         }
-        if ($hierarchy['available'] !== null) {
-            $target = MinorUnits::min($target, $hierarchy['available']);
-        }
+        $applicableWindowIds = LockOrder::sortIds(array_keys($bindingWindows));
         $parts = $this->includedPartsForPools(
             $meter,
             $poolIds,
             $balances,
             $binding->pool_id,
-            $limit['id'] ?? null,
+            $primaryWindowId,
             $target,
             $grantsByPool,
             $now,
@@ -272,9 +278,11 @@ final readonly class ReserveUsage
             }
             $admittedUntil = min($admittedUntil, new DateTimeImmutable($window->ends_at));
         }
-        if ($limit !== null) {
-            $calendar = QuotaStore::calendar($binding->sublimit_calendar_ref, $binding->sublimit_calendar_version, $binding->sublimit_calendar_rules);
-            $admittedUntil = min($admittedUntil, $calendar->period($at)['end']);
+        foreach ($applicableBindings as $subBinding) {
+            if ($subBinding->sublimit_minor !== null) {
+                $calendar = QuotaStore::calendar($subBinding->sublimit_calendar_ref, $subBinding->sublimit_calendar_version, $subBinding->sublimit_calendar_rules);
+                $admittedUntil = min($admittedUntil, $calendar->period($at)['end']);
+            }
         }
         if ($billable !== '0') {
             $calendar = QuotaStore::calendar($consent->calendar_ref, $consent->calendar_version, $consent->calendar_rules);
@@ -287,7 +295,7 @@ final readonly class ReserveUsage
         $lease = min($admittedUntil, $now->modify('+'.self::LEASE_SECONDS.' seconds'));
         $originalBasis = $paid ?? $includedBasis;
         $originalWindow = UsageStore::workWindows($windows, $originalBasis, null)[0];
-        $snapshot = $this->snapshot($query, $decision, $binding, $meterRow, $parts, $windows, $included, $billable, $admittedUntil);
+        $snapshot = $this->snapshot($query, $decision, $binding, $meterRow, $parts, $windows, $included, $billable, $admittedUntil, $applicableWindowIds);
         if ($billable !== '0') {
             $snapshot['consent'] = UsageStore::consentSnapshot($consent);
             $snapshot['consent_window_limit'] = $cap['limit'];
@@ -297,7 +305,7 @@ final readonly class ReserveUsage
         }
 
         return $this->store->hold($db, $identity, $at, $epoch, $originalBasis, $originalWindow->period_ref,
-            $windows, $snapshot, $parts, $lease, $included, $billable);
+            $windows, $snapshot, $parts, $lease, $included, $billable, $applicableWindowIds);
     }
 
     /** @return Meter|null */
@@ -397,11 +405,12 @@ final readonly class ReserveUsage
      * @param  Meter  $meter
      * @param  list<Part>  $parts
      * @param  list<Window>  $windows
+     * @param  list<string>  $bindingWindowIds
      * @return array<string, mixed>
      */
     private function snapshot(
         AccessQuery $query, CoverageDecision $decision, stdClass $binding, stdClass $meter, array $parts,
-        array $windows, string $included, string $billable, DateTimeImmutable $admittedUntil,
+        array $windows, string $included, string $billable, DateTimeImmutable $admittedUntil, array $bindingWindowIds = [],
     ): array {
         return [
             'query' => UsageStore::context($query),
@@ -419,6 +428,6 @@ final readonly class ReserveUsage
             'allocator_version' => '1', 'included_max' => $included, 'billable_max' => $billable, 'parts' => $parts,
             'windows' => array_map(static fn (stdClass $window): array => array_diff_key((array) $window, ['basis_refs' => true]), $windows),
             'admitted_until' => CatalogStore::timestamp($admittedUntil),
-        ];
+        ] + ($bindingWindowIds === [] ? [] : ['binding_windows' => $bindingWindowIds]);
     }
 }
