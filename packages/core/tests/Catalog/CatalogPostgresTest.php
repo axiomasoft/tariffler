@@ -5,11 +5,13 @@ declare(strict_types=1);
 namespace Tariffler\Tests\Catalog;
 
 use DateTimeImmutable;
+use Illuminate\Database\Migrations\Migrator;
 use Illuminate\Database\PostgresConnection;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
+use Orchestra\Testbench\Attributes\DefineEnvironment;
 use Orchestra\Testbench\TestCase;
 use Packman\Plugins\Contracts\Contributions\Extensions;
 use Packman\Plugins\Exceptions\Graph\MissingExtensionException;
@@ -26,6 +28,7 @@ use Tariffler\Core\Contracts\FeatureEvaluator;
 use Tariffler\Core\Data\AdminProof;
 use Tariffler\Core\Data\CatalogResult;
 use Tariffler\Core\Data\Ref;
+use Tariffler\Core\Database\CentralConnection;
 use Tariffler\Core\Enums\FeatureKind;
 use Tariffler\Core\Enums\OverrideAction;
 use Tariffler\Core\Enums\OverridePolicy;
@@ -49,6 +52,8 @@ final class CatalogPostgresTest extends TestCase
 
     private PostgresConnection $database;
 
+    private PostgresConnection $migrationDatabase;
+
     private string $schema;
 
     private Ref $actor;
@@ -71,6 +76,10 @@ final class CatalogPostgresTest extends TestCase
         $this->store = $this->app->make(CatalogStore::class);
         $this->database = $this->store->connection();
         $this->database->setTablePrefix(self::PREFIX);
+        $migrationDatabase = $this->app->make(Migrator::class)->resolveConnection($this->database->getName());
+        self::assertInstanceOf(PostgresConnection::class, $migrationDatabase);
+        $this->migrationDatabase = $migrationDatabase;
+        $this->migrationDatabase->setTablePrefix(self::PREFIX);
         $this->schema = $this->createSchema();
         $this->migrateCatalog($this->schema);
         $this->actor = new Ref('commerce', 'operator', 'catalog-admin');
@@ -92,13 +101,26 @@ final class CatalogPostgresTest extends TestCase
         }
     }
 
+    protected function configureDirectMigrationConnection($app): void
+    {
+        $connection = 'database.connections.'.CentralConnection::name();
+        $config = $app['config'];
+        if (! $config->get($connection.'.direct')) {
+            $config->set($connection.'.direct', ['host' => $config->get($connection.'.host')]);
+        }
+    }
+
+    #[DefineEnvironment('configureDirectMigrationConnection')]
     public function test_fixture_migrations_and_cleanup_preserve_a_preexisting_catalog(): void
     {
+        self::assertNotSame($this->database->scalar('SELECT pg_backend_pid()'), $this->migrationDatabase->scalar('SELECT pg_backend_pid()'));
         $version = $this->draft(1, self::V1);
         $isolated = $this->createSchema();
         try {
             $this->migrateCatalog($isolated);
             self::assertSame($isolated, $this->database->scalar('SELECT current_schema()'));
+            self::assertSame($isolated, $this->migrationDatabase->scalar('SELECT current_schema()'));
+            self::assertTrue($this->database->scalar('SELECT to_regclass(?) IS NOT NULL', [self::PREFIX.'migrations']));
             self::assertTrue($this->database->scalar('SELECT to_regclass(?) IS NOT NULL', [self::PREFIX.'trf_plan_versions']));
             self::assertSame(0, $this->database->table('trf_plan_versions')->count());
             self::assertSame(0, Artisan::call('migrate:rollback', [
@@ -109,7 +131,7 @@ final class CatalogPostgresTest extends TestCase
             self::assertFalse($this->database->scalar('SELECT to_regprocedure(?) IS NOT NULL', [self::PREFIX.'trf_guard_plan_term()']));
         } finally {
             $this->dropSchema($isolated);
-            $this->database->statement("SET search_path TO {$this->schema}");
+            $this->useCatalogSchema($this->schema);
         }
 
         self::assertSame($version, $this->versionRow($version)->id);
@@ -609,11 +631,19 @@ final class CatalogPostgresTest extends TestCase
 
     private function migrateCatalog(string $schema): void
     {
-        $this->database->statement("SET search_path TO $schema");
+        $this->useCatalogSchema($schema);
         self::assertSame(0, Artisan::call('migrate', [
             '--database' => $this->database->getName(),
             '--force' => true,
         ]), Artisan::output());
+    }
+
+    private function useCatalogSchema(string $schema): void
+    {
+        $this->database->statement("SET search_path TO $schema");
+        if ($this->migrationDatabase !== $this->database) {
+            $this->migrationDatabase->statement("SET search_path TO $schema");
+        }
     }
 
     private function dropSchema(string $schema): void
