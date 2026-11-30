@@ -63,15 +63,18 @@ final class TestkitTest extends TestCase
 
     public function test_worker_signal_requires_a_complete_line_before_deadline(): void
     {
-        [$input, $output] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
-        fwrite($output, 'commit');
+        // Keep stdout open after writing a partial line, just like a real worker.
+        $worker = proc_open([PHP_BINARY, '-r', 'echo "commit"; fflush(STDOUT); fgets(STDIN);'],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w']], $pipes);
+        self::assertIsResource($worker);
         try {
             $this->expectException(RuntimeException::class);
             $this->expectExceptionMessage('Worker did not receive commit.');
-            Barrier::awaitSignal($input, 'commit', 1);
+            Barrier::awaitSignal($pipes[1], 'commit', 1);
         } finally {
-            fclose($input);
-            fclose($output);
+            fclose($pipes[0]);
+            fclose($pipes[1]);
+            proc_close($worker);
         }
     }
 }

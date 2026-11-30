@@ -161,20 +161,21 @@ final readonly class ReadUsage
                 return array_replace($result, ['outcome' => DecisionOutcome::Unresolved, 'reason' => $reason]);
             }
 
-            $primaryBalance = $this->quotas->balance($db, $space, $binding->pool_id) ?? throw new CatalogRejection('pool_unavailable');
-            $primaryMode = PoolMode::from($primaryBalance->mode);
             $poolIds = $this->funding->bindingPools($db, $space, $binding);
+            $primaryPoolId = $poolIds[0] ?? $binding->pool_id;
+            $primaryBalance = $this->quotas->balance($db, $space, $primaryPoolId) ?? throw new CatalogRejection('pool_unavailable');
+            $primaryMode = PoolMode::from($primaryBalance->mode);
 
             $eligible = '0';
             $hasUnlimited = false;
             foreach ($poolIds as $poolId) {
-                $balance = $poolId === $binding->pool_id ? $primaryBalance : $this->quotas->balance($db, $space, $poolId);
+                $balance = $poolId === $primaryPoolId ? $primaryBalance : $this->quotas->balance($db, $space, $poolId);
                 if ($balance === null) {
                     continue;
                 }
                 $mode = PoolMode::from($balance->mode);
                 if ($mode === PoolMode::Seats) {
-                    if ($poolId === $binding->pool_id && count($poolIds) === 1) {
+                    if ($poolId === $primaryPoolId && count($poolIds) === 1) {
                         $eligible = MinorUnits::max('0', bcsub($balance->granted ?? throw new LogicException('Missing pool capacity.'), bcadd($balance->held, $balance->used, 0), 0));
                     }
 

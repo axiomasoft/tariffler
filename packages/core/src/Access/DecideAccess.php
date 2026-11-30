@@ -12,6 +12,7 @@ use LogicException;
 use Packman\Plugins\Exceptions\Graph\MissingExtensionException;
 use Tariffler\Core\Contracts\AuthorityVerifier;
 use Tariffler\Core\Contracts\FeatureEvaluator;
+use Tariffler\Core\Data\AccessBatchQuery;
 use Tariffler\Core\Data\AccessQuery;
 use Tariffler\Core\Data\AuthorityEvidence;
 use Tariffler\Core\Data\AuthorityProof;
@@ -19,6 +20,7 @@ use Tariffler\Core\Data\CoverageCandidate;
 use Tariffler\Core\Data\CoverageDecision;
 use Tariffler\Core\Data\DecisionBatch;
 use Tariffler\Core\Data\SubjectRef;
+use Tariffler\Core\Database\CentralConnection;
 use Tariffler\Core\Enums\DecisionOutcome;
 use Tariffler\Core\Enums\DecisionReason;
 use Tariffler\Core\Enums\FundingMode;
@@ -41,8 +43,10 @@ final readonly class DecideAccess
 
     public function decide(AccessQuery $query): CoverageDecision
     {
+        $proof = $this->readProof($query);
+
         return PolicyView::snapshot($this->catalog, fn (PostgresConnection $database): CoverageDecision => $this->onSnapshot(
-            $database, $query, $this->verifier->verify($query, self::ACTION),
+            $database, $query, $proof,
             self::ACTION, Config::boolean('tariffler.authority.require_proof_for_read', true),
         ));
     }
@@ -53,8 +57,14 @@ final readonly class DecideAccess
      * @param  list<string>  $featureKeys
      * @param  array<string, mixed>  $context
      */
-    public function decideMany(SubjectRef $subject, array $featureKeys, array $context = []): DecisionBatch
+    public function decideMany(SubjectRef|AccessBatchQuery $subject, array $featureKeys = [], array $context = []): DecisionBatch
     {
+        if ($subject instanceof AccessBatchQuery) {
+            $featureKeys = $subject->featureKeys;
+            $context = ['service_context' => $subject->serviceContext, 'effective_at' => $subject->effectiveAt,
+                'known_at' => $subject->knownAt, 'known_epoch' => $subject->knownEpoch, 'coverage_path' => $subject->coveragePath];
+            $subject = new SubjectRef($subject->space, $subject->beneficiary, $subject->actor, $subject->viewer, $subject->seller, $subject->environment);
+        }
         $serviceContext = self::contextString($context, 'service_context', 'serviceContext');
         $effectiveAt = self::contextDateTime($context, 'effective_at', 'effectiveAt');
         $knownAt = self::contextDateTime($context, 'known_at', 'knownAt');
@@ -81,9 +91,10 @@ final readonly class DecideAccess
         foreach ($keys as $key) {
             $queries[] = $subject->toAccessQuery($key, $serviceContext, $effectiveAt, $knownAt, $knownEpoch, $coveragePath);
         }
+        $proof = $queries === [] ? null : $this->readProof($anchor);
         $required = Config::boolean('tariffler.authority.require_proof_for_read', true);
 
-        return PolicyView::snapshot($this->catalog, function (PostgresConnection $database) use ($anchor, $queries, $required, $effectiveAt, $knownAt): DecisionBatch {
+        return PolicyView::snapshot($this->catalog, function (PostgresConnection $database) use ($anchor, $queries, $proof, $required, $effectiveAt, $knownAt): DecisionBatch {
             $epoch = PolicyView::spaceEpoch($database, $anchor);
             $now = CommandJournal::now($database);
             $policy = $epoch === null ? null : PolicyView::at($database, $this->catalog, $anchor, $epoch, $now);
@@ -91,8 +102,7 @@ final readonly class DecideAccess
             $decisions = [];
             foreach ($queries as $query) {
                 $key = $query->featureKey;
-                $proof = $this->verifier->verify($query, self::ACTION);
-                if (! AuthorityHeads::binds($proof, $query, self::ACTION)) {
+                if ($proof === null || ! AuthorityHeads::binds($proof, $query, self::ACTION)) {
                     $decisions[$key] = self::failure(DecisionReason::AuthorityUnavailable);
 
                     continue;
@@ -122,7 +132,7 @@ final readonly class DecideAccess
                     $required,
                     lock: false,
                     operationKey: null,
-                    historical: false,
+                    historical: $query->knownEpoch !== null || $query->knownAt !== null,
                     trace: null,
                 );
             }
@@ -134,6 +144,15 @@ final readonly class DecideAccess
                 $decisions,
             );
         });
+    }
+
+    private function readProof(AccessQuery $query): AuthorityProof
+    {
+        if ($this->catalog->connection()->transactionLevel() !== 0 || CentralConnection::database(direct: true)->transactionLevel() !== 0) {
+            throw new LogicException('Public access reads require an independent transaction.');
+        }
+
+        return $this->verifier->verify($query, self::ACTION);
     }
 
     /**
@@ -186,7 +205,7 @@ final readonly class DecideAccess
             return self::failure(DecisionReason::HistoryUnavailable);
         }
 
-        return $this->evaluateOnPolicy($database, $query, $proof, $policy, $action, $required, $lock, $operationKey, $historical, $trace);
+        return $this->evaluateOnPolicy($database, $query, $proof, $policy, $action, $required, $lock, $operationKey, $historical || $query->knownEpoch !== null || $query->knownAt !== null, $trace);
     }
 
     private function evaluateOnPolicy(
@@ -294,6 +313,8 @@ final readonly class DecideAccess
             $candidate->includedFunding, $candidate->overageFunding, $candidate->payerRef, $evidences,
             metadata: $metadata,
             attributes: $attributes,
+            meterPolicyRef: $term?->meterPolicyRef?->key(),
+            coveragePath: $candidate->coveragePath,
         );
     }
 

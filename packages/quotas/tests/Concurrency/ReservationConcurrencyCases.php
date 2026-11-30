@@ -38,10 +38,13 @@ use Tariffler\Quotas\Funding\ConfigureFunding;
 use Tariffler\Quotas\Funding\FundingCalendar;
 use Tariffler\Quotas\Funding\GrantLedger;
 use Tariffler\Quotas\QuotasServiceProvider;
+use Tariffler\Quotas\Storage\VerifyProjections;
 use Tariffler\Quotas\Tests\Concurrency\ReservationHarness as Fixture;
 use Tariffler\Quotas\Tests\Delivery\DeliveryCases;
 use Tariffler\Quotas\Tests\Meters\MeterCases;
+use Tariffler\Quotas\Tests\Revisions\SplitPhaseCases;
 use Tariffler\Quotas\Tests\Revisions\UsageRevisionCases;
+use Tariffler\Quotas\Usage\CapacityOccupancy;
 use Tariffler\Quotas\Usage\DispatchReservation;
 use Tariffler\Quotas\Usage\ReadUsage;
 use Tariffler\Quotas\Usage\ReserveUsage;
@@ -49,12 +52,13 @@ use Tariffler\Testkit\Barrier;
 
 require_once __DIR__.'/ReservationHarness.php';
 require_once __DIR__.'/../Revisions/UsageRevisionCases.php';
+require_once __DIR__.'/../Revisions/SplitPhaseCases.php';
 require_once __DIR__.'/../Delivery/DeliveryCases.php';
 require_once __DIR__.'/../Meters/MeterCases.php';
 
 abstract class ReservationConcurrencyCases extends TestCase
 {
-    use DeliveryCases, MeterCases, UsageRevisionCases;
+    use DeliveryCases, MeterCases, SplitPhaseCases, UsageRevisionCases;
 
     private PostgresConnection $db;
 
@@ -108,10 +112,14 @@ abstract class ReservationConcurrencyCases extends TestCase
                     $worker->stop(0);
                 }
                 DB::purge('pgsql::direct');
-                // Only this test's schema and its migrations were created by setUp.
-                self::assertSame(0, Artisan::call('migrate:reset', ['--database' => 'pgsql', '--force' => true]), Artisan::output());
-                $this->db->getSchemaBuilder()->dropIfExists('migrations');
-                $this->db->statement("DROP SCHEMA $this->schema");
+                if ($this->db->table('trf_pools')->where('mode', PoolMode::Capacity->value)->exists()) {
+                    // The pre-capacity schema cannot represent a populated capacity pool.
+                    $this->db->statement("DROP SCHEMA $this->schema CASCADE");
+                } else {
+                    self::assertSame(0, Artisan::call('migrate:reset', ['--database' => 'pgsql', '--force' => true]), Artisan::output());
+                    $this->db->getSchemaBuilder()->dropIfExists('migrations');
+                    $this->db->statement("DROP SCHEMA $this->schema");
+                }
                 DB::purge('pgsql');
             }
         } finally {
@@ -127,7 +135,7 @@ abstract class ReservationConcurrencyCases extends TestCase
         [$a, $aInput] = $this->worker('A', 'reserve-a', ReserveUsage::ACTION, $this->meter, '800', 'pause');
         (new Barrier($a))->awaitLine('/^holding$/');
         [$b, , $bPid] = $this->worker('B', 'reserve-b', ReserveUsage::ACTION, $this->meter, '500');
-        $this->awaitLock($b, $bPid, 'trf_pool_balances');
+        $this->awaitLock($b, $bPid, 'trf_pools');
         $aInput->write("commit\n");
         $aInput->close();
         $resultA = $this->workerResult($a);
@@ -159,7 +167,7 @@ abstract class ReservationConcurrencyCases extends TestCase
             self::assertSame('0', $this->db->table('trf_consent_windows')->sole()->held);
         }
         $this->assertOrder($resultB['locks'], ['trf_spaces', 'trf_authority_heads', 'trf_stream_windows', 'trf_pool_balances',
-            'trf_binding_windows', 'trf_grants', 'trf_consent_windows']);
+            'trf_grants', 'trf_binding_windows', 'trf_consent_windows']);
     }
 
     public function test_different_pools_serialize_on_the_shared_consent_window(): void
@@ -224,7 +232,7 @@ abstract class ReservationConcurrencyCases extends TestCase
         $released = $this->workerResult($collector);
         self::assertSame(ReservationState::Released->value, $released['body']['state']);
         $this->assertOrder($released['locks'], ['trf_spaces', 'trf_authority_heads', 'trf_stream_windows', 'trf_reservations',
-            'trf_pool_balances', 'trf_binding_windows', 'trf_grants', 'trf_consent_windows']);
+            'trf_pool_balances', 'trf_grants', 'trf_binding_windows', 'trf_consent_windows']);
         self::assertSame('0', $this->db->table('trf_grants')->sole()->held);
         self::assertSame('0', $this->db->table('trf_pool_balances')->sole()->held);
         self::assertSame('0', $this->db->table('trf_binding_windows')->sole()->held);
@@ -271,7 +279,11 @@ abstract class ReservationConcurrencyCases extends TestCase
     public function test_missing_pool_binding_is_unresolved_before_recording_work(): void
     {
         $this->seedFunding('300', '200');
-        $this->db->table('trf_pool_bindings')->where('binding_key', 'bind-A')->delete();
+        $this->db->transaction(function (): void {
+            $bindings = $this->db->table('trf_pool_bindings')->where('binding_key', 'bind-A');
+            $this->db->table('trf_pool_binding_pools')->whereIn('binding_id', (clone $bindings)->select('id'))->delete();
+            $bindings->delete();
+        });
         $rejected = $this->hold('200');
         self::assertSame(DecisionOutcome::Unresolved, $rejected->outcome);
         self::assertSame('missing_pool_binding', $rejected->reason);
@@ -319,6 +331,62 @@ abstract class ReservationConcurrencyCases extends TestCase
         self::assertSame('settled', $row->value('state'));
         self::assertSame(0, $this->db->table('trf_movements')->where('kind', 'reservation_release')->count());
         $this->assertOrder($result['locks'], ['trf_stream_windows', 'trf_reservations']);
+    }
+
+    public function test_capacity_holds_compete_for_one_limit_and_only_the_holder_can_release_once(): void
+    {
+        $this->seedFunding('0', '0');
+        $args = [Fixture::ref('owner', 'rack'), $this->meter, PoolMode::Capacity, $this->calendar, '5'];
+        $pool = $this->app->make(ConfigureFunding::class)->registerPool(
+            $this->proof(ConfigureFunding::REGISTER_POOL, 'rack', 'pool-rack', ConfigureFunding::poolInput(...$args)), ...$args)->resultRef;
+        $workers = [];
+        for ($i = 0; $i < 10; $i++) {
+            $workers[$i] = $this->worker("holder-$i", "hold-$i", CapacityOccupancy::RESERVE, $pool, '1', waitForStart: true);
+        }
+        self::assertCount(10, array_unique(array_column($workers, 2)));
+        $this->db->beginTransaction();
+        try {
+            $this->db->table('trf_pools')->where('id', $pool)->lock('for no key update')->sole();
+            foreach ($workers as [$worker, $pipe]) {
+                $pipe->write("run\n");
+                $pipe->close();
+                $worker->isRunning();
+            }
+            foreach ($workers as [$worker, , $pid]) {
+                $this->awaitLock($worker, $pid, 'trf_pools');
+            }
+        } finally {
+            $this->db->rollBack();
+        }
+        $held = [];
+        foreach ($workers as $i => [$worker]) {
+            $result = $this->workerResult($worker);
+            if ($result['code'] === 'succeeded') {
+                $held[$i] = $result['id'];
+            } else {
+                self::assertSame('capacity_exhausted', $result['body']['reason']);
+            }
+        }
+        self::assertCount(5, $held);
+        $owner = array_key_first($held);
+        $query = Fixture::query("holder-$owner");
+        $holdId = $held[$owner];
+        $service = $this->app->make(CapacityOccupancy::class);
+        $key = $this->fixture->identity($query, CapacityOccupancy::RESERVE, "hold-$owner", CapacityOccupancy::reserveInput($pool, $query->actor, '1'));
+        self::assertSame($holdId, $service->reserveCapacity($key, $pool, $query->actor, '1')->holdId);
+        $release = function ($subject, string $op, int $version = 1) use ($pool, $service, $holdId) {
+            $key = $this->fixture->identity($subject, CapacityOccupancy::RELEASE, $op, CapacityOccupancy::releaseInput($pool, $subject->actor, $holdId, $version));
+
+            return $service->releaseCapacity($key, $pool, $subject->actor, $holdId, $version);
+        };
+        self::assertSame(CommandResultCode::Rejected, $release(Fixture::query('foreign'), 'other')->command->resultCode);
+        self::assertSame(CommandResultCode::Rejected, $release($query, 'bad-version', 2)->command->resultCode);
+        self::assertSame('5', $this->db->table('trf_pool_balances')->where('pool_id', $pool)->value('used'));
+        self::assertSame(2, $release($query, 'release')->version);
+        self::assertTrue($release($query, 'release')->command->replayed);
+        self::assertSame(CommandResultCode::Rejected, $release($query, 'again', 2)->command->resultCode);
+        self::assertSame('4', $this->db->table('trf_pool_balances')->where('pool_id', $pool)->value('used'));
+        self::assertSame([], $this->app->make(VerifyProjections::class)->verify(Fixture::SPACE));
     }
 
     private function seedFunding(string $cap, string $initial, bool $separatePools = false, ?string $deliveryWindow = null): void
@@ -451,17 +519,20 @@ abstract class ReservationConcurrencyCases extends TestCase
     }
 
     /** @return array{Process, InputStream, int} */
-    private function worker(string $school, string $key, string $action, string $target, string $value, string $pause = ''): array
+    private function worker(string $school, string $key, string $action, string $target, string $value, string $pause = '', bool $waitForStart = false): array
     {
         $pipe = new InputStream;
         $worker = new Process([
             PHP_BINARY, __DIR__.'/reservation-worker.php', $this->schema, $school, $key, $action, $target, $value, $pause,
-        ], input: $pipe, timeout: 15);
+        ], input: $pipe, timeout: $waitForStart ? 60 : 15);
         $this->workers[] = $worker;
         $worker->start();
         $pid = (int) (new Barrier($worker))->awaitLine('/^\d+$/');
         self::assertGreaterThan(0, $pid);
         self::assertNotSame($this->db->scalar('SELECT pg_backend_pid()'), $pid);
+        if ($waitForStart) {
+            return [$worker, $pipe, $pid];
+        }
         $pipe->write("run\n");
         if ($pause === '') {
             $pipe->close();

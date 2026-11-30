@@ -20,7 +20,7 @@ use Tariffler\Quotas\Funding\FundingCalendar;
 /**
  * @phpstan-type Balance stdClass&object{pool_id: string, meter_id: string, mode: string, granted: ?numeric-string, held: numeric-string, used: numeric-string, expired: numeric-string, frozen: numeric-string}
  * @phpstan-type Grant stdClass&object{id: string, pool_id: string, granted: numeric-string, held: numeric-string, used: numeric-string, expired: numeric-string, frozen: numeric-string, priority: int, starts_at: string, expires_at: ?string, voided_at: ?string, void_source_ref: ?string, schedule_ref: ?string, funding_evidence: string, agreement_revision: string, beneficiary_ref: string}
- * @phpstan-type Binding stdClass&object{id: string, binding_key: string, revision: int, pool_id: string, meter_id: string, coverage_selector: string, scope_ref: string, sublimit_key: ?string, sublimit_minor: ?numeric-string, sublimit_calendar_ref: ?string, sublimit_calendar_version: ?string, sublimit_calendar_rules: ?string}
+ * @phpstan-type Binding stdClass&object{scope_mode: string, id: string, binding_key: string, revision: int, pool_id: string, meter_id: string, coverage_selector: string, scope_ref: string, sublimit_key: ?string, sublimit_minor: ?numeric-string, sublimit_calendar_ref: ?string, sublimit_calendar_version: ?string, sublimit_calendar_rules: ?string}
  * @phpstan-type Consent stdClass&object{id: string, consent_key: string, revision: int, bucket_key: string, overage_basis_ref: string, payer_ref: string, meter_id: string, cap_minor: numeric-string, calendar_ref: string, calendar_version: string, calendar_rules: string, price_ref: ?string, billing_route_version: ?string, unit: string, mode: string, agreement_ref: string, agreement_revision: string, component_ref: string, signer_ref: string, evidence_ref: string, evidence_digest: string, valid: string}
  * @phpstan-type Window stdClass&object{id: string, period_key: string, starts_at: string, ends_at: string, held: numeric-string, used: numeric-string}
  * @phpstan-type Table 'trf_meters'|'trf_pools'|'trf_pool_balances'|'trf_pool_bindings'|'trf_pool_binding_pools'|'trf_consents'|'trf_grants'|'trf_grant_freezes'|'trf_binding_windows'|'trf_consent_windows'|'trf_movements'|'trf_spaces'|'trf_assignments'
@@ -88,6 +88,9 @@ final class QuotaStore
         if ($sorted === []) {
             return [];
         }
+
+        $this->query($database, 'trf_pools', $space)->whereIn('id', $sorted)
+            ->orderBy('id')->lock('for no key update')->get(['id']);
 
         /** @var array<string, Balance> */
         return $this->query($database, 'trf_pool_balances', $space)
@@ -225,7 +228,7 @@ final class QuotaStore
     public static function calendar(?string $ref, ?string $version, ?string $rules): FundingCalendar
     {
         $reference = Ref::fromKey($ref) ?? throw new LogicException('Missing calendar reference.');
-        /** @var stdClass&object{timezone: string, anchor_day: int, anchor_time: string, dst_policy: string, cadence?: string, anchor_month?: int} $rules */
+        /** @var stdClass&object{timezone: string, anchor_day: int, anchor_time: string, dst_policy: string, cadence?: string, anchor_month?: int, week_start?: int, annual_key_version?: int} $rules */
         $rules = CanonicalJson::decodeStoredObject($rules ?? throw new LogicException('Missing calendar rules.'));
         if ($rules->dst_policy !== FundingCalendar::DST_POLICY) {
             throw new LogicException('Unsupported funding calendar DST policy.');
@@ -238,7 +241,9 @@ final class QuotaStore
             $rules->anchor_day,
             $rules->anchor_time,
             $rules->cadence ?? 'monthly',
-            $rules->anchor_month ?? 1,
+            $rules->anchor_month ?? null,
+            $rules->week_start ?? 1,
+            legacyAnnualKey: ! isset($rules->annual_key_version),
         );
     }
 

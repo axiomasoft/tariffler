@@ -6,6 +6,7 @@ namespace Tariffler\Core\Storage;
 
 use DateTimeImmutable;
 use DateTimeZone;
+use Illuminate\Database\DeadlockException;
 use Illuminate\Database\PostgresConnection;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\Config;
@@ -62,6 +63,18 @@ final class CommandJournal
             return $this->participate($database, $identity, $callback, $legacyDigest);
         }
 
+        return $this->standalone($identity, fn (PostgresConnection $db): CommandReceipt => $this->record($db, $identity, $callback, $legacyDigest));
+    }
+
+    /** @internal Run a participant with the standalone command retry policy.
+     * @param  callable(PostgresConnection): CommandReceipt  $participant
+     */
+    public function standalone(CommandIdentity $identity, callable $participant): CommandReceipt
+    {
+        $database = CentralConnection::database();
+        if ($database->transactionLevel() !== 0) {
+            throw new LogicException('Standalone commands require an independent transaction.');
+        }
         $attempts = Config::integer('tariffler.retry.max_attempts', 3);
         $backoff = Config::integer('tariffler.retry.backoff_ms', 25);
         if ($attempts < 1 || $backoff < 0) {
@@ -70,11 +83,11 @@ final class CommandJournal
 
         for ($attempt = 1; ; $attempt++) {
             try {
-                return $database->transaction(function () use ($database, $identity, $callback, $legacyDigest): CommandReceipt {
+                return $database->transaction(function () use ($database, $participant): CommandReceipt {
                     $database->statement('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
                     $this->setLockTimeout($database);
 
-                    return $this->record($database, $identity, $callback, $legacyDigest);
+                    return $participant($database);
                 });
             } catch (Throwable $exception) {
                 if (! self::hasSqlState($exception, '40P01', '55P03')) {
@@ -95,7 +108,16 @@ final class CommandJournal
      */
     public function runInTransaction(PostgresConnection $database, CommandIdentity $identity, callable $callback): CommandReceipt
     {
-        return $this->participate($database, $identity, $callback, null);
+        try {
+            return $this->participate($database, $identity, $callback, null);
+        } catch (DeadlockException $exception) {
+            // Laravel wraps errors from nested transactions. Preserve the driver's SQLSTATE for the host.
+            $cause = $exception;
+            while ($cause instanceof DeadlockException && $cause->getPrevious() !== null) {
+                $cause = $cause->getPrevious();
+            }
+            throw $cause;
+        }
     }
 
     /**

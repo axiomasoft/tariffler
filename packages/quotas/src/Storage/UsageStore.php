@@ -34,6 +34,8 @@ use Tariffler\Quotas\Data\AllocationResult;
 use Tariffler\Quotas\Data\BillingRouteProof;
 use Tariffler\Quotas\Data\PreparedCommit;
 use Tariffler\Quotas\Data\PreparedReservation;
+use Tariffler\Quotas\Data\PreparedReserveCommand;
+use Tariffler\Quotas\Data\PreparedSettleCommand;
 use Tariffler\Quotas\Data\ReservationReceipt;
 use Tariffler\Quotas\Data\UsageFact;
 use Tariffler\Quotas\Enums\ReservationState;
@@ -47,7 +49,7 @@ use Tariffler\Quotas\Funding\MinorUnits;
  * @phpstan-import-type Balance from QuotaStore
  *
  * @phpstan-type Reservation stdClass&object{id: string, space_id: string, source_ref: string, operation_key: string, work_ref: string, snapshot_id: string, state: string, lease_until: string, fence: int, state_version: int, dispatch_attempt: ?string}
- * @phpstan-type Part array{meter_id: string, pool_id: ?string, grant_id: ?string, binding_window_id: ?string, consent_window_id: ?string, included_max: numeric-string, billable_max: numeric-string}
+ * @phpstan-type Part array{rank?: ?int, role?: string, grant_expires_at?: ?string, grant_version?: ?string, ancestor_binding_window_ids?: list<string>, meter_id: string, pool_id: ?string, grant_id: ?string, binding_window_id: ?string, consent_window_id: ?string, included_max: numeric-string, billable_max: numeric-string}
  * @phpstan-type StoredPart stdClass&object{id: ?string, pool_id: ?string, grant_id: ?string, binding_window_id: ?string, consent_window_id: ?string, included_max: numeric-string, billable_max: numeric-string}
  * @phpstan-type Window stdClass&object{space_id: string, id: string, export_partition: string, period_ref: string,
  *     starts_at: string, ends_at: string, status: string, basis_refs: string, required_inputs: string,
@@ -64,7 +66,12 @@ use Tariffler\Quotas\Funding\MinorUnits;
  */
 final readonly class UsageStore
 {
-    public function __construct(private QuotaStore $quotas, private AuthorityHeads $authority, private CommandJournal $journal) {}
+    use IssuesPreparedCommands;
+
+    public function __construct(private QuotaStore $quotas, private AuthorityHeads $authority, private CommandJournal $journal)
+    {
+        $this->issued = new \WeakMap;
+    }
 
     public function table(PostgresConnection $db, string $table, string $space): Builder
     {
@@ -93,23 +100,20 @@ final readonly class UsageStore
         string $meter,
         string $maximum,
         ?Closure $qualify = null,
-    ): PreparedReservation {
+    ): PreparedReserveCommand {
+        $direct = $this->outsideTransaction();
         $meter = self::uuid($meter);
         $maximum = MinorUnits::validate($maximum);
-        self::matchIdentity($identity, $query, 'reserve_usage', self::context($query) + ['meter_id' => $meter, 'maximum' => $maximum]);
-        $direct = $this->outsideTransaction();
-        $proof = $verifier->verify($query, 'reserve_usage', $identity->operationKey);
-        if (($failure = $this->checkProof($direct, $identity, $query, $proof)) !== null) {
-            return new PreparedReservation($identity, $query, $meter, $maximum, receipt: self::refused($direct, $identity, $failure));
-        }
-        if (($previous = $this->journal->lookup($identity)) !== null) {
-            return new PreparedReservation($identity, $query, $meter, $maximum, $proof, receipt: new ReservationReceipt($previous));
+        [$proof, $previous] = $this->prepareAuthority($verifier, $identity, $query, 'reserve_usage',
+            self::context($query) + ['meter_id' => $meter, 'maximum' => $maximum]);
+        if ($previous !== null) {
+            return $this->issue(new PreparedReserveCommand($identity, $query, $meter, $maximum, $proof, receipt: new ReservationReceipt($previous)));
         }
         [$consentId, $capability] = ($maximum === '0' || $qualify === null)
             ? [null, null]
             : $qualify($direct, $identity, $query, $proof, $meter);
 
-        return new PreparedReservation($identity, $query, $meter, $maximum, $proof, $consentId, $capability);
+        return $this->issue(new PreparedReserveCommand($identity, $query, $meter, $maximum, $proof, $consentId, $capability));
     }
 
     /**
@@ -122,21 +126,18 @@ final readonly class UsageStore
         PreparedReservation $prepared,
         Closure $reserveLocked,
     ): ReservationReceipt {
-        if ($db->transactionLevel() === 0) {
-            throw new LogicException('Prepared reservation execution requires an active host transaction.');
-        }
-        if ($prepared->receipt !== null) {
-            return $prepared->receipt;
-        }
-        $receipt = $this->journal->runInTransaction($db, $prepared->identity, function (PostgresConnection $tx) use ($prepared, $reserveLocked): CommandEffect {
-            try {
-                return $tx->transaction(fn (): CommandEffect => $reserveLocked($tx, $prepared));
-            } catch (CatalogRejection $rejection) {
-                return self::reject($rejection->getMessage());
-            }
-        });
+        $this->requireIssued($prepared);
 
-        return new ReservationReceipt($receipt);
+        return new ReservationReceipt($this->runRevisionInTransaction(
+            $db, $prepared->identity, $prepared->query, $prepared->proof, $prepared->receipt?->command,
+            static function (PostgresConnection $tx) use ($reserveLocked, $prepared): CommandEffect {
+                try {
+                    return $tx->transaction(fn (): CommandEffect => $reserveLocked($tx, $prepared));
+                } catch (CatalogRejection $rejection) {
+                    return self::reject($rejection->getMessage());
+                }
+            },
+        ));
     }
 
     /**
@@ -148,26 +149,16 @@ final readonly class UsageStore
         AccessQuery $query,
         string $reservationId,
         UsageFact $fact,
-    ): PreparedCommit {
+    ): PreparedSettleCommand {
+        $this->outsideTransaction();
         if ($fact->revision !== 1 || $fact->source->key() !== $identity->source->key()) {
             throw new InvalidArgumentException('Initial usage requires revision one from the command source.');
         }
         $reservationId = self::uuid($reservationId);
-        $proof = $this->authorizeRevision(
-            $verifier,
-            $identity,
-            $query,
-            'settle_usage',
-            self::context($query) + ['reservation_id' => $reservationId, 'fact' => $fact->input()],
-        );
-        if ($proof instanceof CommandReceipt) {
-            return new PreparedCommit($identity, $query, $reservationId, $fact, receipt: $proof);
-        }
-        if (($previous = $this->journal->lookup($identity)) !== null) {
-            return new PreparedCommit($identity, $query, $reservationId, $fact, $proof, receipt: $previous);
-        }
+        [$proof, $previous] = $this->prepareAuthority($verifier, $identity, $query, 'settle_usage',
+            self::context($query) + ['reservation_id' => $reservationId, 'fact' => $fact->input()]);
 
-        return new PreparedCommit($identity, $query, $reservationId, $fact, $proof);
+        return $this->issue(new PreparedSettleCommand($identity, $query, $reservationId, $fact, $proof, receipt: $previous));
     }
 
     /**
@@ -180,35 +171,56 @@ final readonly class UsageStore
         PreparedCommit $prepared,
         Closure $commitLocked,
     ): AllocationResult {
-        if ($db->transactionLevel() === 0) {
-            throw new LogicException('Prepared commit execution requires an active host transaction.');
-        }
-        if ($prepared->receipt !== null) {
-            return new AllocationResult($prepared->receipt);
-        }
-        $proof = $prepared->proof ?? throw new LogicException('Prepared commit requires authority proof.');
-        $space = $prepared->identity->space->externalId;
-        $receipt = $this->journal->runInTransaction($db, $prepared->identity, function (PostgresConnection $tx) use ($prepared, $proof, $space, $commitLocked): CommandEffect {
-            try {
-                return $tx->transaction(function () use ($tx, $prepared, $proof, $space, $commitLocked): CommandEffect {
-                    $this->quotas->policyEpoch($tx, $space, lock: true);
-                    $failure = $this->checkProof($tx, $prepared->identity, $prepared->query, $proof, lock: true);
-                    if ($failure !== null) {
-                        throw new CatalogRejection($failure->value);
-                    }
-                    $result = $commitLocked($tx, $prepared);
-                    if (($failure = $this->checkProof($tx, $prepared->identity, $prepared->query, $proof)) !== null) {
-                        throw new CatalogRejection($failure->value);
-                    }
+        $this->requireIssued($prepared);
 
-                    return $result;
-                });
-            } catch (CatalogRejection $rejection) {
-                return self::reject($rejection->getMessage());
+        return new AllocationResult($this->runRevisionInTransaction(
+            $db, $prepared->identity, $prepared->query, $prepared->proof, $prepared->receipt,
+            fn (PostgresConnection $tx): CommandEffect => $commitLocked($tx, $prepared),
+        ));
+    }
+
+    /** @param Closure(PostgresConnection, int): CommandEffect $write */
+    public function runRevisionInTransaction(
+        PostgresConnection $db, CommandIdentity $identity, AccessQuery $query, ?AuthorityProof $proof,
+        ?CommandReceipt $immediate, Closure $write,
+    ): CommandReceipt {
+        if ($db->transactionLevel() < 1) {
+            throw new LogicException('Prepared execution requires an active host transaction.');
+        }
+        if ($proof === null || ($immediate?->resultCode === CommandResultCode::Rejected && ! $immediate->replayed)) {
+            return $immediate ?? throw new LogicException('Missing prepared authority proof.');
+        }
+        $authorize = function (PostgresConnection $tx) use ($identity, $query, $proof): int {
+            $epoch = $this->quotas->policyEpoch($tx, $identity->space->externalId, lock: true);
+            if (($failure = $this->checkProof($tx, $identity, $query, $proof, lock: true)) !== null) {
+                throw new CatalogRejection($failure->value);
             }
-        });
 
-        return new AllocationResult($receipt);
+            return $epoch;
+        };
+        try {
+            if ($immediate !== null) {
+                $authorize($db);
+
+                return $immediate;
+            }
+            $receipt = $this->journal->runInTransaction($db, $identity, function (PostgresConnection $tx) use ($write, $authorize, $identity, $query, $proof): CommandEffect {
+                $epoch = $authorize($tx);
+                $result = $write($tx, $epoch);
+                if (($failure = $this->checkProof($tx, $identity, $query, $proof)) !== null) {
+                    throw new CatalogRejection($failure->value);
+                }
+
+                return $result;
+            });
+            if ($receipt->replayed || $receipt->resultCode === CommandResultCode::IdempotencyConflict) {
+                $authorize($db);
+            }
+
+            return $receipt;
+        } catch (CatalogRejection $rejection) {
+            return self::refused($db, $identity, $rejection->getMessage())->command;
+        }
     }
 
     public static function uuid(string $id): string
@@ -265,12 +277,34 @@ final readonly class UsageStore
     public function authorizeRevision(
         AuthorityVerifier $verifier, CommandIdentity $identity, AccessQuery $query, string $action, array $input,
     ): AuthorityProof|CommandReceipt {
-        self::matchIdentity($identity, $query, $action, $input);
+        [$proof, $denied] = $this->verifyAuthority($verifier, $identity, $query, $action, $input);
+
+        return $denied ?? $proof;
+    }
+
+    /**
+     * @param  array<string, mixed>  $input
+     * @return array{AuthorityProof, ?CommandReceipt}
+     */
+    public function prepareAuthority(AuthorityVerifier $verifier, CommandIdentity $identity, AccessQuery $query, string $action, array $input): array
+    {
+        [$proof, $denied] = $this->verifyAuthority($verifier, $identity, $query, $action, $input);
+
+        return [$proof, $denied ?? $this->journal->lookup($identity)];
+    }
+
+    /**
+     * @param  array<string, mixed>  $input
+     * @return array{AuthorityProof, ?CommandReceipt}
+     */
+    private function verifyAuthority(AuthorityVerifier $verifier, CommandIdentity $identity, AccessQuery $query, string $action, array $input): array
+    {
         $direct = $this->outsideTransaction();
+        self::matchIdentity($identity, $query, $action, $input);
         $proof = $verifier->verify($query, $action, $identity->operationKey);
         $failure = $this->checkProof($direct, $identity, $query, $proof);
 
-        return $failure === null ? $proof : self::refused($direct, $identity, $failure)->command;
+        return [$proof, $failure === null ? null : self::refused($direct, $identity, $failure)->command];
     }
 
     /**
@@ -580,6 +614,7 @@ final readonly class UsageStore
         $partsHeldByWindow = [];
         foreach ($parts as $ordinal => $part) {
             $row = QuotaStore::row($space, $part + ['reservation_id' => $id, 'ordinal' => $ordinal + 1]);
+            $row['ancestor_binding_window_ids'] = CanonicalJson::encode($part['ancestor_binding_window_ids'] ?? []);
             $db->table('trf_reservation_parts')->insert($row);
             /** @var StoredPart $stored */
             $stored = (object) $row;
@@ -610,7 +645,7 @@ final readonly class UsageStore
         $totalHeldDelta = '0';
         /** @var array<string, numeric-string> $partsHeldByWindow */
         $partsHeldByWindow = [];
-        foreach ($parts as $part) {
+        foreach (array_reverse($parts) as $part) {
             $grant = $grants[$part->grant_id] ?? null;
             $expired = self::closed($grant, $at);
             $heldDelta = bcsub('0', $part->included_max, 0);
@@ -656,10 +691,10 @@ final readonly class UsageStore
     public function lockParts(PostgresConnection $db, string $space, array $parts, array $bindingWindowIds = []): array
     {
         $pools = $this->quotas->lockPools($db, $space, self::resourceIds($parts, 'pool_id'));
-        /** @var LockedParts['bindings'] $bindings */
-        $bindings = $this->lockResource($db, $space, 'trf_binding_windows', array_merge(self::resourceIds($parts, 'binding_window_id'), $bindingWindowIds));
         /** @var LockedParts['grants'] $grants */
         $grants = $this->lockResource($db, $space, 'trf_grants', self::resourceIds($parts, 'grant_id'));
+        /** @var LockedParts['bindings'] $bindings */
+        $bindings = $this->lockResource($db, $space, 'trf_binding_windows', array_merge(self::resourceIds($parts, 'binding_window_id'), $bindingWindowIds));
         /** @var LockedParts['consents'] $consents */
         $consents = $this->lockResource($db, $space, 'trf_consent_windows', self::resourceIds($parts, 'consent_window_id'));
 
@@ -766,8 +801,8 @@ final readonly class UsageStore
     ): void {
         foreach ([
             'trf_pool_balances' => ['pool_id', $part->pool_id, $included, $includedUsed, $expired],
-            'trf_binding_windows' => ['id', $part->binding_window_id, $included, $includedUsed, '0'],
             'trf_grants' => ['id', $part->grant_id, $included, $includedUsed, $expired],
+            'trf_binding_windows' => ['id', $part->binding_window_id, $included, $includedUsed, '0'],
             'trf_consent_windows' => ['id', $part->consent_window_id, $billable, $billableUsed, '0'],
         ] as $table => [$key, $id, $held, $used, $closed]) {
             if ($id !== null) {

@@ -93,6 +93,9 @@ final readonly class ExplainAccess
             payerRef: $funding ? $decision->payerRef : null,
             verifiedEvidences: $evidence ? $decision->verifiedEvidences : [],
             metadata: $metadata,
+            attributes: $details ? $decision->evaluatedAttributes : [],
+            meterPolicyRef: $details ? $decision->meterPolicyRef : null,
+            coveragePath: $details ? $decision->coveragePath : [],
         );
     }
 }

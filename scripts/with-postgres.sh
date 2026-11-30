@@ -3,11 +3,24 @@ set -euo pipefail
 
 unset DB_URL
 
+php -r 'if (PHP_VERSION_ID < 80600) { fwrite(STDERR, "PostgreSQL CI requires PHP 8.6+.\n"); exit(1); }'
+
+check_server() {
+    php -r '
+        $dsn = sprintf("pgsql:host=%s;port=%s;dbname=%s", getenv("DB_HOST"), getenv("DB_PORT"), getenv("DB_DATABASE"));
+        $db = new PDO($dsn, getenv("DB_USERNAME"), getenv("DB_PASSWORD"));
+        if ((int) $db->query("SHOW server_version_num")->fetchColumn() < 190000) {
+            fwrite(STDERR, "PostgreSQL CI requires PostgreSQL 19+.\n");
+            exit(1);
+        }'
+}
+
 if [[ -v DB_CONNECTION || -v DB_HOST || -v DB_PORT || -v DB_DATABASE || -v DB_USERNAME || -v DB_PASSWORD ]]; then
     if [[ ${DB_CONNECTION:-} != pgsql || -z ${DB_HOST:-} || -z ${DB_PORT:-} || -z ${DB_DATABASE:-} || -z ${DB_USERNAME:-} || ! -v DB_PASSWORD ]]; then
         echo 'Provide DB_CONNECTION=pgsql and all PostgreSQL DB_* settings.' >&2
         exit 1
     fi
+    check_server
     exec "$@"
 fi
 
@@ -20,13 +33,14 @@ if [[ ! -v DOCKER_HOST && ! -v DOCKER_CONTEXT && ! -S /var/run/docker.sock &&
 fi
 container=$(docker run --detach --rm --publish "$DB_HOST::5432" \
     --env POSTGRES_DB="$DB_DATABASE" --env POSTGRES_USER="$DB_USERNAME" \
-    --env POSTGRES_PASSWORD="$DB_PASSWORD" postgres:16-alpine)
+    --env POSTGRES_PASSWORD="$DB_PASSWORD" postgres:19-alpine)
 trap 'docker stop "$container" >/dev/null' EXIT
 binding=$(docker port "$container" 5432/tcp)
 export DB_PORT=${binding##*:}
 
 for ((attempt = 0; attempt < 30; attempt++)); do
     if docker exec "$container" pg_isready -h 127.0.0.1 -U "$DB_USERNAME" -d "$DB_DATABASE" >/dev/null; then
+        check_server
         "$@"
         exit
     fi

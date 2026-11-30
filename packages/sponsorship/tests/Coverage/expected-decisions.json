@@ -3,7 +3,7 @@
         "outcome": "allow",
         "reason": "delegated",
         "selector": "mixed",
-        "included": "ministry-budget",
+        "included": "sponsor-budget",
         "overage": "school-contract",
         "payer": "B",
         "candidates": [

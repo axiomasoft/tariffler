@@ -13,6 +13,7 @@ use Tariffler\Core\Data\AuthorityEvidence;
 use Tariffler\Core\Data\AuthorityProof;
 use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\CoverageCandidate;
+use Tariffler\Core\Data\CoverageHop;
 use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Enums\EvidenceOutcome;
 use Tariffler\Core\Enums\FundingMode;
@@ -35,7 +36,7 @@ final readonly class DelegatedCoverage implements CoverageContributor
         $candidates = [];
         $visited = [$query->beneficiary->key() => true];
         foreach ($this->store->incoming($policyView, $query, $query->beneficiary) as $edge) {
-            $this->follow($query, $policyView, $edge, $edge, $visited, $proofs, [], 0, $candidates);
+            $this->follow($query, $policyView, $edge, $edge, $visited, $proofs, [], [], 0, $candidates);
         }
 
         return $candidates;
@@ -46,6 +47,7 @@ final readonly class DelegatedCoverage implements CoverageContributor
      * @param  EdgeRow  $terminal
      * @param  array<string, true>  $visited
      * @param  array<string, list<AuthorityEvidence>>  $proofs
+     * @param  list<CoverageHop>  $path
      * @param  list<AuthorityEvidence>  $pathEvidence
      * @param  list<CoverageCandidate>  $candidates
      */
@@ -57,6 +59,7 @@ final readonly class DelegatedCoverage implements CoverageContributor
         array $visited,
         array $proofs,
         array $pathEvidence,
+        array $path,
         int $specificity,
         array &$candidates,
     ): void {
@@ -68,6 +71,8 @@ final readonly class DelegatedCoverage implements CoverageContributor
 
             return;
         }
+        $beneficiary = Ref::fromKey($edge->beneficiary_ref) ?? throw new LogicException('Coverage requires a beneficiary.');
+        array_unshift($path, new CoverageHop($edge->coverage_key, $from, $beneficiary));
         $visited[$node] = true;
         $specificity |= ($edge->service_context !== null ? 2 : 0) | ($edge->feature_selector === '*' ? 0 : 1);
         array_push($pathEvidence, ...$proofs[$relationship]);
@@ -80,7 +85,7 @@ final readonly class DelegatedCoverage implements CoverageContributor
                     $term->id, $root->assignment_id, $root->id, $root->plan_version_id,
                     $terminal->coverage_key, $query->beneficiary, $terminal->priority, count($visited) - 1, $specificity,
                     FundingMode::Delegated, Ref::fromKey($terminal->included_basis_ref), Ref::fromKey($terminal->overage_basis_ref),
-                    Ref::fromKey($terminal->payer_ref), evidences: $pathEvidence,
+                    Ref::fromKey($terminal->payer_ref), evidences: $pathEvidence, coveragePath: $path,
                 );
             }
 
@@ -95,7 +100,7 @@ final readonly class DelegatedCoverage implements CoverageContributor
             $policy->reportUnresolvedCoverageChain();
         }
         foreach ($parents as $parent) {
-            $this->follow($query, $policy, $parent, $terminal, $visited, $proofs, $pathEvidence, $specificity, $candidates);
+            $this->follow($query, $policy, $parent, $terminal, $visited, $proofs, $pathEvidence, $path, $specificity, $candidates);
         }
     }
 }

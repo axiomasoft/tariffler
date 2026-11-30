@@ -21,6 +21,7 @@ final readonly class CoverageCandidate
     public array $evidences;
 
     /**
+     * @param  list<CoverageHop>  $coveragePath
      * @param  array<string, mixed>  $conditions
      * @param  array<array-key, mixed>  $evidences
      */
@@ -40,6 +41,7 @@ final readonly class CoverageCandidate
         public ?Ref $payerRef = null,
         public array $conditions = [],
         array $evidences = [],
+        public array $coveragePath = [],
     ) {
         if ($pathLength < 0 || $specificity < 0 || (($overageFunding === null) !== ($payerRef === null))) {
             throw new InvalidArgumentException('Invalid coverage rank or funding.');

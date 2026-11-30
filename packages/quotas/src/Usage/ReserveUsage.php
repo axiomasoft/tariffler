@@ -23,10 +23,12 @@ use Tariffler\Core\Storage\CommandJournal;
 use Tariffler\Quotas\Contracts\BillingRouteSupport;
 use Tariffler\Quotas\Data\BillingRouteProof;
 use Tariffler\Quotas\Data\PreparedReservation;
+use Tariffler\Quotas\Data\PreparedReserveCommand;
 use Tariffler\Quotas\Data\ReservationReceipt;
 use Tariffler\Quotas\Enums\PoolMode;
 use Tariffler\Quotas\Funding\ConfigureFunding;
 use Tariffler\Quotas\Funding\MinorUnits;
+use Tariffler\Quotas\Storage\IssuesPreparedCommands;
 use Tariffler\Quotas\Storage\LockOrder;
 use Tariffler\Quotas\Storage\QuotaStore;
 use Tariffler\Quotas\Storage\UsageStore;
@@ -42,6 +44,8 @@ use Tariffler\Quotas\Storage\UsageStore;
  */
 final readonly class ReserveUsage
 {
+    use IssuesPreparedCommands;
+
     public const string ACTION = 'reserve_usage';
 
     public const int LEASE_SECONDS = 30;
@@ -57,7 +61,9 @@ final readonly class ReserveUsage
         private QuotaStore $quotas,
         private UsageStore $store,
         private ?BillingRouteSupport $billing = null,
-    ) {}
+    ) {
+        $this->issued = new \WeakMap;
+    }
 
     /** @return array<string, mixed> */
     public static function input(AccessQuery $query, string $meter, string $maximum): array
@@ -68,45 +74,27 @@ final readonly class ReserveUsage
     public function reserve(CommandIdentity $identity, AccessQuery $query, string $meter, string $maximum): ReservationReceipt
     {
         $prepared = $this->prepareReserve($identity, $query, $meter, $maximum);
-        if ($prepared->receipt !== null) {
-            return $prepared->receipt;
-        }
-        $proof = $prepared->proof ?? throw new \LogicException('Prepared reservation requires authority proof.');
-        $receipt = $this->journal->run($identity, function (PostgresConnection $db) use ($prepared, $proof): CommandEffect {
-            try {
-                // A rejection rolls back any newly materialized budget windows while retaining the command outcome.
-                return $db->transaction(fn (): CommandEffect => $this->reserveLocked(
-                    $db,
-                    $prepared->identity,
-                    $prepared->query,
-                    $proof,
-                    $prepared->meterId,
-                    $prepared->maximum,
-                    $prepared->consentId,
-                    $prepared->billingProof,
-                ));
-            } catch (CatalogRejection $rejection) {
-                return UsageStore::reject($rejection->getMessage());
-            }
-        });
 
-        return new ReservationReceipt($receipt);
+        return new ReservationReceipt($this->journal->standalone($identity,
+            fn (PostgresConnection $db) => $this->executePreparedReserve($db, $prepared)->command));
     }
 
-    public function prepareReserve(CommandIdentity $identity, AccessQuery $query, string $meter, string $maximum): PreparedReservation
+    public function prepareReserve(CommandIdentity $identity, AccessQuery $query, string $meter, string $maximum): PreparedReserveCommand
     {
-        return $this->store->prepareReserve(
+        return $this->issue($this->store->prepareReserve(
             $this->verifier,
             $identity,
             $query,
             $meter,
             $maximum,
             fn (PostgresConnection $direct, CommandIdentity $id, AccessQuery $q, AuthorityProof $proof, string $meterId): array => $this->qualify($direct, $id, $q, $proof, $meterId),
-        );
+        ));
     }
 
-    public function executePreparedReserve(PostgresConnection $db, PreparedReservation $prepared): ReservationReceipt
+    public function executePreparedReserve(PostgresConnection $db, PreparedReserveCommand $prepared): ReservationReceipt
     {
+        $this->requireIssued($prepared);
+
         return $this->store->executePreparedReserve($db, $prepared, function (PostgresConnection $tx, PreparedReservation $item): CommandEffect {
             $proof = $item->proof ?? throw new \LogicException('Prepared reservation requires authority proof.');
 
@@ -176,14 +164,13 @@ final readonly class ReserveUsage
         $consent = $this->consent($db, $space, $decision, $meter, $at);
         $paidBasis = $decision->overageFunding;
         $windows = $this->store->lockWindows($db, $space, $paidBasis === null ? [$includedBasis] : [$includedBasis, $paidBasis], $at);
-        $poolIds = $this->funding->bindingPools($db, $space, $binding);
-        $balances = $this->quotas->lockPools($db, $space, $poolIds);
-        $primaryBalance = $balances[$binding->pool_id] ?? null;
+        $rankedPools = $this->funding->rankedPools($db, $space, $binding);
+        $poolIds = array_values($rankedPools);
+        $balances = $this->quotas->lockPools($db, $space, [...$poolIds, ...array_column($applicableBindings, 'pool_id')]);
+        $primaryBalance = $balances[$poolIds[0] ?? $binding->pool_id] ?? null;
         if ($primaryBalance === null || $primaryBalance->mode === PoolMode::Seats->value) {
             return UsageStore::reject('pool_unavailable');
         }
-        // D6 Level 6: materialize and lock all applicable binding windows (selected + ancestors) together in id ASC order.
-        $bindingWindows = $this->funding->materializeBindingWindowsBatch($db, $space, $epoch, $applicableBindings, $at);
         $finitePoolIds = [];
         foreach ($poolIds as $poolId) {
             $bal = $balances[$poolId] ?? null;
@@ -194,6 +181,7 @@ final readonly class ReserveUsage
         $grantsByPool = $finitePoolIds === []
             ? []
             : $this->quotas->activeGrantsForPools($db, $space, $finitePoolIds, CommandJournal::now($db), lock: true);
+        $bindingWindows = $this->funding->materializeBindingWindowsBatch($db, $space, $epoch, $applicableBindings, $at);
         $cap = null;
         if ($consent !== null && $capability !== null && $consent->id === $consentId && $consent->billing_route_version === $capability->version
             && $consent->unit === $meterRow->unit && $consent->mode === 'postpaid' && $capability->validUntil > CommandJournal::now($db)) {
@@ -216,8 +204,18 @@ final readonly class ReserveUsage
 
         $target = MinorUnits::min($maximum, MinorUnits::validate($decision->limitMinor ?? $maximum));
         $primaryWindowId = null;
+        $ancestorBindingIds = [];
+        foreach ($applicableBindings as $applicable) {
+            if ($applicable->id !== $binding->id || $applicable->scope_mode === 'ancestor_hop') {
+                $ancestorBindingIds[] = $applicable->id;
+            }
+        }
+        $ancestorWindowIds = [];
         foreach ($bindingWindows as $winId => $win) {
             $target = MinorUnits::min($target, MinorUnits::validate($win['available']));
+            if (array_intersect($ancestorBindingIds, $win['binding_ids']) !== []) {
+                $ancestorWindowIds[] = $winId;
+            }
             if (in_array($binding->id, $win['binding_ids'], true)) {
                 $primaryWindowId = $winId;
             }
@@ -295,6 +293,25 @@ final readonly class ReserveUsage
         $lease = min($admittedUntil, $now->modify('+'.self::LEASE_SECONDS.' seconds'));
         $originalBasis = $paid ?? $includedBasis;
         $originalWindow = UsageStore::workWindows($windows, $originalBasis, null)[0];
+        $ranks = array_flip($rankedPools);
+        $grantSnapshots = [];
+        foreach ($grantsByPool as $grants) {
+            foreach ($grants as $grant) {
+                $grantSnapshots[$grant->id] = $grant;
+            }
+        }
+        foreach ($parts as &$part) {
+            $rank = $part['pool_id'] === null ? null : $ranks[$part['pool_id']];
+            $grant = $part['grant_id'] === null ? null : $grantSnapshots[$part['grant_id']];
+            $part['rank'] = $rank;
+            $part['role'] = match ($rank) {
+                null => 'overage_consent', 1 => 'primary_included', default => 'secondary_topup'
+            };
+            $part['grant_expires_at'] = $grant?->expires_at;
+            $part['grant_version'] = $grant?->agreement_revision;
+            $part['ancestor_binding_window_ids'] = $ancestorWindowIds;
+        }
+        unset($part);
         $snapshot = $this->snapshot($query, $decision, $binding, $meterRow, $parts, $windows, $included, $billable, $admittedUntil, $applicableWindowIds);
         if ($billable !== '0') {
             $snapshot['consent'] = UsageStore::consentSnapshot($consent);
@@ -415,6 +432,7 @@ final readonly class ReserveUsage
         return [
             'query' => UsageStore::context($query),
             'coverage' => UsageStore::coverageKey($decision),
+            'coverage_path' => array_map(static fn ($hop): array => (array) $hop, $decision->coveragePath),
             'policy' => $decision->metadata, 'limit_minor' => $decision->limitMinor,
             'authority_proofs' => array_map(static fn ($proof): array => [
                 'authority_ref' => $proof->authorityRef, 'stream_scope_ref' => $proof->streamScopeRef,

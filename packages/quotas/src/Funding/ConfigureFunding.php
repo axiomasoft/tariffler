@@ -26,6 +26,7 @@ use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Quotas\Contracts\MeterDefinition;
 use Tariffler\Quotas\Enums\MeterAggregation;
 use Tariffler\Quotas\Enums\PoolMode;
+use Tariffler\Quotas\Storage\LockOrder;
 use Tariffler\Quotas\Storage\QuotaStore;
 
 /**
@@ -118,10 +119,10 @@ final readonly class ConfigureFunding
         AdminProof $proof, int $expectedRevision, string $assignmentId, Ref $includedBasis, string $coverageSelector,
         Ref $scope, string $meterId, string $poolId, DateTimeImmutable $from, ?DateTimeImmutable $until = null,
         ?string $sublimitKey = null, ?string $sublimitMinor = null, ?FundingCalendar $calendar = null,
-        array $spilloverPoolIds = [],
+        array $spilloverPoolIds = [], string $scopeMode = 'exact_leaf',
     ): CommandReceipt {
         $input = self::bindingInput($assignmentId, $includedBasis, $coverageSelector, $scope, $meterId, $poolId,
-            $from, $until, $sublimitKey, $sublimitMinor, $calendar, $spilloverPoolIds);
+            $from, $until, $sublimitKey, $sublimitMinor, $calendar, $spilloverPoolIds, $scopeMode);
         $space = $proof->spaceId;
 
         return $this->command($proof, self::BIND_POOL, $expectedRevision, $input, function (PostgresConnection $db, int $epoch, string $at) use (
@@ -143,20 +144,21 @@ final readonly class ConfigureFunding
                 throw new CatalogRejection('sublimit_scope_conflict');
             }
 
+            $input['scope_mode'] ??= 'exact_leaf';
             $bindingId = $this->replacePolicy($db, 'trf_pool_bindings', 'binding_key', $proof, $expectedRevision, $input, $epoch, $at);
-            if ($spillover !== []) {
-                $poolRows = [];
-                foreach ($spillover as $priority => $orderedPoolId) {
-                    $poolRows[] = [
-                        'space_id' => $space,
-                        'binding_id' => $bindingId,
-                        'priority' => $priority,
-                        'pool_id' => $orderedPoolId,
-                        'meter_id' => $input['meter_id'],
-                    ];
-                }
-                $this->store->insert($db, 'trf_pool_binding_pools', $poolRows);
+            $poolRows = [];
+            foreach ($allPools as $priority => $orderedPoolId) {
+                $poolRows[] = [
+                    'space_id' => $space,
+                    'binding_id' => $bindingId,
+                    'rank' => $priority + 1,
+                    'role' => $priority === 0 ? 'primary_included' : 'secondary_topup',
+                    'sublimit_key' => $priority === 0 ? $input['sublimit_key'] : null,
+                    'pool_id' => $orderedPoolId,
+                    'meter_id' => $input['meter_id'],
+                ];
             }
+            $this->store->insert($db, 'trf_pool_binding_pools', $poolRows);
 
             return $bindingId;
         });
@@ -250,22 +252,20 @@ final readonly class ConfigureFunding
      */
     public function bindingPools(PostgresConnection $db, string $space, stdClass $binding): array
     {
-        /** @var list<string> $pools */
+        return array_values($this->rankedPools($db, $space, $binding));
+    }
+
+    /**
+     * @param  Binding  $binding
+     * @return array<int,string> Pool IDs keyed by their persisted rank.
+     */
+    public function rankedPools(PostgresConnection $db, string $space, stdClass $binding): array
+    {
+        /** @var array<int,string> $pools */
         $pools = $this->store->query($db, 'trf_pool_binding_pools', $space)
-            ->where('binding_id', $binding->id)
-            ->orderBy('priority')
-            ->orderBy('pool_id')
-            ->pluck('pool_id')
-            ->all();
+            ->where('binding_id', $binding->id)->orderBy('rank')->pluck('pool_id', 'rank')->all();
 
-        if ($pools === []) {
-            return [$binding->pool_id];
-        }
-        if (! in_array($binding->pool_id, $pools, true)) {
-            $pools[] = $binding->pool_id;
-        }
-
-        return $pools;
+        return $pools === [] ? [1 => $binding->pool_id] : $pools;
     }
 
     /**
@@ -313,6 +313,23 @@ final readonly class ConfigureFunding
                 }
             }
         }
+        if ($decision->coveragePath !== [] && $decision->assignmentId !== null && $decision->includedFunding !== null) {
+            $epoch = $decision->policyEpoch ?? $this->store->policyEpoch($db, $space);
+            foreach ($decision->coveragePath as $hop) {
+                /** @var list<Binding> $ancestors */
+                $ancestors = $this->store->policyAt($this->store->query($db, 'trf_pool_bindings', $space), $at, $epoch)
+                    ->where('scope_mode', 'ancestor_hop')->where('assignment_id', $decision->assignmentId)
+                    ->where('included_basis_ref', $decision->includedFunding->key())->where('meter_id', $meterId)
+                    ->where('coverage_selector', $hop->coverageKey)->whereIn('scope_ref', [$hop->fromRef->key(), $hop->beneficiaryRef->key()])
+                    ->get()->all();
+                foreach ($ancestors as $ancestor) {
+                    if (! isset($seen[$ancestor->id])) {
+                        $bindings[] = $ancestor;
+                        $seen[$ancestor->id] = true;
+                    }
+                }
+            }
+        }
         if ($selectedBinding !== null && ! isset($seen[$selectedBinding->id])) {
             $bindings[] = $selectedBinding;
         }
@@ -335,6 +352,7 @@ final readonly class ConfigureFunding
         array $bindings,
         DateTimeImmutable $at,
     ): array {
+        LockOrder::lockByColumn($db, $space, 'trf_pool_bindings', 'id', array_column($bindings, 'id'));
         $entries = [];
         foreach ($bindings as $binding) {
             if ($binding->sublimit_key === null || $binding->sublimit_minor === null) {
@@ -358,6 +376,7 @@ final readonly class ConfigureFunding
                 'calendar_version' => $calendar->version,
                 'limit' => $binding->sublimit_minor,
                 'binding_ids' => [$binding->id],
+                'ancestor' => $binding->scope_mode === 'ancestor_hop',
             ];
         }
         if ($entries === []) {
@@ -368,6 +387,7 @@ final readonly class ConfigureFunding
         $rows = [];
         foreach ($entries as $entry) {
             $rows[] = QuotaStore::row($space, [
+                'ancestor' => $entry['ancestor'],
                 'pool_id' => $entry['pool_id'],
                 'sublimit_key' => $entry['sublimit_key'],
                 'period_key' => $entry['period_key'],
@@ -391,7 +411,7 @@ final readonly class ConfigureFunding
                     });
                 }
             })
-            ->orderBy('id')
+            ->orderBy('ancestor')->orderBy('id')
             ->lock('for no key update')
             ->get()
             ->all();
@@ -582,7 +602,7 @@ final readonly class ConfigureFunding
             $this->store->lockPools($db, $space, [$binding->pool_id]);
         }
         $calendar = QuotaStore::calendar($binding->sublimit_calendar_ref, $binding->sublimit_calendar_version, $binding->sublimit_calendar_rules);
-        $key = ['pool_id' => $binding->pool_id, 'sublimit_key' => $binding->sublimit_key];
+        $key = ['pool_id' => $binding->pool_id, 'sublimit_key' => $binding->sublimit_key, 'ancestor' => $binding->scope_mode === 'ancestor_hop'];
         $periods = [];
         foreach ($dates as $date) {
             $this->checkEffective($db, 'trf_pool_bindings', $space, $binding->id, $date, $epoch);
@@ -652,7 +672,7 @@ final readonly class ConfigureFunding
     /**
      * @param  'trf_binding_windows'|'trf_consent_windows'  $table
      * @param  'limit_minor'|'cap_minor'  $limitColumn
-     * @param  array<string, string>  $key
+     * @param  array<string, string|bool>  $key
      * @param  array<string, array{key: string, start: DateTimeImmutable, end: DateTimeImmutable, limit: numeric-string}>  $periods
      * @return array<string, OpenWindow>
      */
@@ -673,6 +693,8 @@ final readonly class ConfigureFunding
             ]);
         }
         $this->store->insert($db, $table, $rows, ignoreConflicts: true);
+        // A pool, sublimit and period identify the window across binding revisions.
+        unset($key['ancestor']);
         $query = $this->store->query($db, $table, $space)->where($key);
         $selected = (clone $query)->whereRaw(
             'period_key = ANY (ARRAY(SELECT jsonb_array_elements_text(?::jsonb)))',
@@ -769,8 +791,8 @@ final readonly class ConfigureFunding
         if ($table === 'trf_pool_bindings') {
             $pools = $db->getQueryGrammar()->wrapTable('trf_pool_binding_pools');
             // Each retained interval is contained in exactly one superseded segment.
-            $db->insert("INSERT INTO $pools (space_id, binding_id, priority, pool_id, meter_id)
-                SELECT pools.space_id, retained.id, pools.priority, pools.pool_id, pools.meter_id
+            $db->insert("INSERT INTO $pools (space_id, binding_id, rank, role, sublimit_key, pool_id, meter_id)
+                SELECT pools.space_id, retained.id, pools.rank, pools.role, pools.sublimit_key, pools.pool_id, pools.meter_id
                 FROM $relation AS retained
                 JOIN $relation AS original ON original.space_id = retained.space_id
                     AND original.binding_key = retained.binding_key AND original.valid @> retained.valid
@@ -835,18 +857,21 @@ final readonly class ConfigureFunding
      * @param  list<string>  $spilloverPoolIds
      * @return array{assignment_id: string, included_basis_ref: string, coverage_selector: string, scope_ref: string,
      *     meter_id: string, pool_id: string, sublimit_key: ?string, sublimit_minor: ?numeric-string, sublimit_calendar_ref: ?string,
-     *     sublimit_calendar_version: ?string, sublimit_calendar_rules: ?string, valid: string, spillover_pool_ids?: list<string>}
+     *     sublimit_calendar_version: ?string, sublimit_calendar_rules: ?string, valid: string, scope_mode?: string, spillover_pool_ids?: list<string>}
      */
     public static function bindingInput(
         string $assignmentId, Ref $includedBasis, string $coverageSelector, Ref $scope, string $meterId, string $poolId,
         DateTimeImmutable $from, ?DateTimeImmutable $until = null, ?string $sublimitKey = null,
-        ?string $sublimitMinor = null, ?FundingCalendar $calendar = null, array $spilloverPoolIds = [],
+        ?string $sublimitMinor = null, ?FundingCalendar $calendar = null, array $spilloverPoolIds = [], string $scopeMode = 'exact_leaf',
     ): array {
         if ($coverageSelector === '' || $sublimitKey === '' || ($sublimitKey !== null) !== ($sublimitMinor !== null)
             || ($sublimitKey !== null) !== ($calendar !== null)) {
             throw new InvalidArgumentException('A binding requires a selector and a complete sublimit when specified.');
         }
 
+        if (! in_array($scopeMode, ['exact_leaf', 'ancestor_hop'], true)) {
+            throw new InvalidArgumentException('Unknown binding scope mode.');
+        }
         $primaryPool = Ref::normalizeId($poolId);
         $input = [
             'assignment_id' => Ref::normalizeId($assignmentId), 'included_basis_ref' => $includedBasis->key(),
@@ -858,6 +883,9 @@ final readonly class ConfigureFunding
             'valid' => CatalogStore::validRange($from, $until),
         ];
 
+        if ($scopeMode !== 'exact_leaf') {
+            $input['scope_mode'] = $scopeMode;
+        }
         if ($spilloverPoolIds !== []) {
             $ordered = [$primaryPool];
             foreach ($spilloverPoolIds as $spilloverPoolId) {

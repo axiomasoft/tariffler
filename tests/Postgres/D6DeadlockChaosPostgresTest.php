@@ -33,6 +33,7 @@ use Tariffler\Core\Enums\RuleState;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Core\Storage\CommandJournal;
 use Tariffler\Core\TarifflerServiceProvider;
+use Tariffler\Quotas\Console\SweepReservations;
 use Tariffler\Quotas\Data\UsageFact;
 use Tariffler\Quotas\Enums\PoolMode;
 use Tariffler\Quotas\Funding\ConfigureFunding;
@@ -40,6 +41,7 @@ use Tariffler\Quotas\Funding\FundingCalendar;
 use Tariffler\Quotas\Funding\GrantLedger;
 use Tariffler\Quotas\QuotasServiceProvider;
 use Tariffler\Quotas\Storage\VerifyProjections;
+use Tariffler\Quotas\Usage\CorrectUsage;
 use Tariffler\Quotas\Usage\DispatchReservation;
 use Tariffler\Quotas\Usage\ReserveUsage;
 use Tariffler\Quotas\Usage\SettleUsage;
@@ -187,9 +189,11 @@ final class D6DeadlockChaosPostgresTest extends TestCase
                 $this->proof(AssignPlan::ACTION, $name, 'a-'.$name, $assignInput), $evidence,
                 slot: $name, fundingMode: FundingMode::Direct, includedBasis: $basis,
             );
-            $bindRoot = [$assigned->resultRef, $basis, 'org', $subject, $meter, $firstPool, $this->start, null, 'org-'.$name, '600', $this->calendar];
+            $bindRoot = [$assigned->resultRef, $basis, 'org', $subject, $meter, $firstPool, $this->start, null, 'org-'.$name, '600', $this->calendar, [], 'ancestor_hop'];
             $funding->bindPool($this->proof(ConfigureFunding::BIND_POOL, 'b-root-'.$name, 'b-root-'.$name, ConfigureFunding::bindingInput(...$bindRoot)), 0, ...$bindRoot);
-            $bind = [$assigned->resultRef, $basis, 'org.team', $subject, $meter, $firstPool, $this->start, null, 'team-'.$name, '500', $this->calendar, [$secondPool, $poolC]];
+            $dept = [$assigned->resultRef, $basis, 'org.dept', $subject, $meter, $firstPool, $this->start, null, 'dept-'.$name, '550', $this->calendar, [], 'ancestor_hop'];
+            $funding->bindPool($this->proof(ConfigureFunding::BIND_POOL, 'b-dept-'.$name, 'b-dept-'.$name, ConfigureFunding::bindingInput(...$dept)), 0, ...$dept);
+            $bind = [$assigned->resultRef, $basis, 'org.dept.team', $subject, $meter, $firstPool, $this->start, null, 'team-'.$name, '500', $this->calendar, [$secondPool, $poolC]];
             $funding->bindPool($this->proof(ConfigureFunding::BIND_POOL, 'b-'.$name, 'b-'.$name, ConfigureFunding::bindingInput(...$bind)), 0, ...$bind);
             $this->db->table('trf_authority_heads')->insert([
                 'space_id' => self::SPACE, 'authority_ref' => (new Ref('commerce', 'authority', 'id'))->key(),
@@ -284,6 +288,9 @@ final class D6DeadlockChaosPostgresTest extends TestCase
         self::assertGreaterThan(0, $reserveSucceeded);
         self::assertGreaterThan(0, $commitSucceeded);
         self::assertGreaterThan(0, $freezeSucceeded);
+        self::assertTrue($this->db->table('trf_reservations')->where('state', 'expired')->exists());
+        self::assertTrue($this->db->table('trf_usage_revisions')->where('revision', 2)->exists());
+        self::assertFalse($this->db->table('trf_binding_windows')->whereRaw('held + used > limit_minor')->exists());
         self::assertGreaterThan(
             0,
             $this->db->table('trf_reservation_parts')->where('space_id', self::SPACE)->where('ordinal', '>', 1)->count(),
@@ -509,7 +516,7 @@ final class D6DeadlockChaosPostgresTest extends TestCase
 
         $subjectName = $workerIdx % 2 === 0 ? 'sub-ab' : 'sub-ba';
         $subject = new Ref('acme', 'workspace', $subjectName);
-        $query = new AccessQuery(new Ref('tariffler', 'space', self::SPACE), $subject, $subject, 'tokens', coveragePath: 'org.team');
+        $query = new AccessQuery(new Ref('tariffler', 'space', self::SPACE), $subject, $subject, 'tokens', coveragePath: 'org.dept.team');
 
         fwrite($readyPipe, "ready\n");
         fclose($readyPipe);
@@ -574,6 +581,17 @@ final class D6DeadlockChaosPostgresTest extends TestCase
                 }
                 if ($res->command->resultCode === CommandResultCode::Succeeded && $res->reservationId !== null) {
                     $reserveSucceeded++;
+                    if ($iter === 0 && $workerIdx % 4 === 1) {
+                        $db->table('trf_reservations')->where('id', $res->reservationId)
+                            ->update(['lease_until' => CatalogStore::timestamp(CommandJournal::now($db)->modify('-1 second'))]);
+                        foreach (($this->app->make(SweepReservations::class))() as $swept) {
+                            if ($swept->command->resultCode === CommandResultCode::Busy) {
+                                $busyReceipts++;
+                            }
+                        }
+
+                        continue;
+                    }
                     $dispIn = DispatchReservation::input($query, $res->reservationId, 1, 1, 'att-1');
                     $dispId = $this->commandIdentity($query, "w{$workerIdx}", DispatchReservation::AUTHORIZE, "d-{$opKey}", $dispIn);
                     $disp = $dispatch->authorizeDispatch($dispId, $query, $res->reservationId, 1, 1, 'att-1');
@@ -595,6 +613,14 @@ final class D6DeadlockChaosPostgresTest extends TestCase
                             }
                             if ($settled->command->resultCode === CommandResultCode::Succeeded) {
                                 $commitSucceeded++;
+                                if ($workerIdx % 4 === 0) {
+                                    $replacement = new UsageFact($fact->source, $fact->factId, $fact->attempt, $meter, 'token', '15',
+                                        $fact->from, $fact->until, $fact->evidence, workRef: $opKey, revision: 2, predecessorDigest: $settled->digest);
+                                    $reason = new Ref('acme', 'adjustment', $opKey);
+                                    $identity = $this->commandIdentity($query, "w{$workerIdx}", CorrectUsage::ACTION, "c-{$opKey}", CorrectUsage::input($query, $replacement, $reason));
+                                    $correction = $this->app->make(CorrectUsage::class)->correct($identity, $query, $replacement, $reason);
+                                    self::assertSame(CommandResultCode::Succeeded, $correction->command->resultCode);
+                                }
                             }
                         } catch (Throwable $e) {
                             if ($db->transactionLevel() > 0) {

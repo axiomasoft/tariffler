@@ -10,7 +10,7 @@ use InvalidArgumentException;
 use Tariffler\Core\Data\Ref;
 use Tariffler\Quotas\Enums\CalendarCadence;
 
-/** A versioned contractual period calendar (monthly, quarterly, or annual). Short months clamp the anchor to their last day. */
+/** A versioned contractual period calendar. Short months clamp the anchor to their last day. */
 final readonly class FundingCalendar
 {
     public const string DST_POLICY = 'shift_forward_first_occurrence';
@@ -19,6 +19,8 @@ final readonly class FundingCalendar
 
     public CalendarCadence $cadence;
 
+    public int $anchorMonth;
+
     public function __construct(
         public Ref $ref,
         public string $version,
@@ -26,12 +28,15 @@ final readonly class FundingCalendar
         public int $anchorDay = 1,
         public string $anchorTime = '00:00:00',
         CalendarCadence|string $cadence = CalendarCadence::Monthly,
-        public int $anchorMonth = 1,
+        ?int $anchorMonth = null,
+        public int $weekStart = 1,
+        private bool $legacyAnnualKey = false,
     ) {
         $resolvedCadence = is_string($cadence) ? CalendarCadence::tryFrom($cadence) : $cadence;
+        $this->anchorMonth = $anchorMonth ?? ($resolvedCadence === CalendarCadence::AcademicYear ? 9 : 1);
         if ($version === '' || ! in_array($timezone, DateTimeZone::listIdentifiers(DateTimeZone::ALL_WITH_BC), true)
             || $anchorDay < 1 || $anchorDay > 31
-            || $anchorMonth < 1 || $anchorMonth > 12
+            || $this->anchorMonth < 1 || $this->anchorMonth > 12 || $weekStart < 1 || $weekStart > 7
             || $resolvedCadence === null
             || preg_match('/^(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$/D', $anchorTime) !== 1) {
             throw new InvalidArgumentException('A funding calendar needs an IANA zone, version, cadence and valid local anchor.');
@@ -47,6 +52,27 @@ final readonly class FundingCalendar
         $local = $at->setTimezone($this->zone);
         $year = (int) $local->format('Y');
         $monthNum = (int) $local->format('n');
+
+        if ($this->cadence === CalendarCadence::Daily || $this->cadence === CalendarCadence::Weekly) {
+            $date = new DateTimeImmutable($local->format('Y-m-d'), $utc);
+            $weekly = $this->cadence === CalendarCadence::Weekly;
+            $days = $weekly ? 7 : 1;
+            if ($weekly) {
+                $offset = ((int) $date->format('N') - $this->weekStart + 7) % 7;
+                $date = $date->modify("-$offset days");
+            }
+            $start = $this->localBoundary($date);
+            if ($at < $start) {
+                $date = $date->modify("-$days days");
+                $start = $this->localBoundary($date);
+            }
+
+            return [
+                'key' => $weekly ? $date->format('o-\\WW').'-D'.$this->weekStart : $date->format('Y-m-d'),
+                'start' => $start,
+                'end' => $this->localBoundary($date->modify("+$days days")),
+            ];
+        }
 
         if ($this->cadence === CalendarCadence::Monthly) {
             $month = new DateTimeImmutable($local->format('Y-m-01'), $utc);
@@ -88,7 +114,13 @@ final readonly class FundingCalendar
             $anchor = $anchor->modify('-1 year');
             $start = $this->boundary($anchor);
         }
-        $key = $this->anchorMonth === 1 ? $anchor->format('Y') : $anchor->format('Y-m').'-12m';
+        $key = $this->cadence === CalendarCadence::AcademicYear
+            ? 'AY'.$anchor->format('Y').'-'.$anchor->modify('+1 year')->format('Y')
+            : sprintf('Y%s-M%02dD%02d', $anchor->format('Y'), $this->anchorMonth, $this->anchorDay);
+
+        if ($this->cadence === CalendarCadence::Annual && $this->legacyAnnualKey) {
+            $key = $this->anchorMonth === 1 ? $anchor->format('Y') : $anchor->format('Y-m').'-12m';
+        }
 
         return [
             'key' => $key,
@@ -97,7 +129,7 @@ final readonly class FundingCalendar
         ];
     }
 
-    /** @return array{timezone: string, anchor_day: int, anchor_time: string, dst_policy: string, cadence?: string, anchor_month?: int} */
+    /** @return array{timezone: string, anchor_day: int, anchor_time: string, dst_policy: string, cadence?: string, anchor_month?: int, week_start?: int, annual_key_version?: int} */
     public function rules(): array
     {
         $rules = [
@@ -113,13 +145,27 @@ final readonly class FundingCalendar
             $rules['anchor_month'] = $this->anchorMonth;
         }
 
+        if ($this->cadence === CalendarCadence::Weekly) {
+            $rules['week_start'] = $this->weekStart;
+        }
+
+        if ($this->cadence === CalendarCadence::Annual && ! $this->legacyAnnualKey) {
+            $rules['annual_key_version'] = 2;
+        }
+
         return $rules;
     }
 
     private function boundary(DateTimeImmutable $month): DateTimeImmutable
     {
         $day = min($this->anchorDay, (int) $month->format('t'));
-        $wall = $month->modify(sprintf('+%d days', $day - 1))->modify($this->anchorTime);
+
+        return $this->localBoundary($month->modify(sprintf('+%d days', $day - 1)));
+    }
+
+    private function localBoundary(DateTimeImmutable $date): DateTimeImmutable
+    {
+        $wall = $date->modify($this->anchorTime);
         $seconds = $wall->getTimestamp();
         $transitions = $this->zone->getTransitions($seconds - 172800, $seconds + 172800);
         // Use the first instant in a fold and shift forward by the gap in a skipped hour.

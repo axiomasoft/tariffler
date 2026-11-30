@@ -114,7 +114,7 @@ final readonly class ResolveCoverage
             $winner->ruleRef, $winner->assignmentId, $winner->assignmentRevisionId, $winner->planVersionId,
             $winner->coverageSelector, $winner->scopeRef, $winner->priority, $winner->pathLength, $winner->specificity,
             $winner->fundingMode, $winner->includedFunding, $winner->overageFunding, $winner->payerRef,
-            $winner->conditions, $evidences,
+            $winner->conditions, $evidences, $winner->coveragePath,
         );
     }
 

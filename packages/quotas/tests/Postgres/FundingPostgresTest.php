@@ -167,7 +167,7 @@ final class FundingPostgresTest extends TestCase
     public function test_transfer_is_atomic_idempotent_and_preserves_provenance_and_lock_order(): void
     {
         $meter = $this->meter();
-        $donor = $this->pool('ministry', $meter);
+        $donor = $this->pool('sponsor', $meter);
         $recipient = $this->pool('school', $meter);
         $third = $this->pool('school-return', $meter);
         $at = self::at('2026-11-20T00:00:00Z');

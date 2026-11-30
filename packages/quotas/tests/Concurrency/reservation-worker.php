@@ -10,6 +10,7 @@ use Tariffler\Core\Database\CentralConnection;
 use Tariffler\Core\TarifflerServiceProvider;
 use Tariffler\Quotas\QuotasServiceProvider;
 use Tariffler\Quotas\Tests\Concurrency\ReservationHarness;
+use Tariffler\Quotas\Usage\CapacityOccupancy;
 use Tariffler\Quotas\Usage\DispatchReservation;
 use Tariffler\Quotas\Usage\ReserveUsage;
 use Tariffler\Testkit\Barrier;
@@ -39,8 +40,14 @@ DB::listen(static function (QueryExecuted $event) use ($database, $pause, $pause
     }
 });
 echo $database->scalar('SELECT pg_backend_pid()', [], false).PHP_EOL;
-Barrier::awaitSignal(STDIN, 'run');
+Barrier::awaitSignal(STDIN, 'run', $action === CapacityOccupancy::RESERVE ? 60 : 10);
 
+if ($action === CapacityOccupancy::RESERVE) {
+    $identity = $fixture->identity($query, $action, $key, CapacityOccupancy::reserveInput($target, $query->actor, $value));
+    $hold = $app->make(CapacityOccupancy::class)->reserveCapacity($identity, $target, $query->actor, $value);
+    echo json_encode(['code' => $hold->command->resultCode->value, 'id' => $hold->holdId, 'body' => $hold->command->resultBody], JSON_THROW_ON_ERROR).PHP_EOL;
+    exit(0);
+}
 if ($action === ReserveUsage::ACTION) {
     $identity = $fixture->identity($query, $action, $key, ReserveUsage::input($query, $target, $value));
     $receipt = $app->make(ReserveUsage::class)->reserve($identity, $query, $target, $value);

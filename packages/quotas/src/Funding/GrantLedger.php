@@ -196,7 +196,7 @@ final readonly class GrantLedger
         return $this->command($proof, self::PREPARE_REFUND_FREEZE, $input, function (PostgresConnection $db) use (
             $proof, $space, $pool, $grantId, $input,
         ): CommandEffect {
-            // D6 lock order: Level 1 (trf_spaces via command) -> Level 5 (trf_pool_balances) -> Level 7 (trf_grants) -> Level 8 (trf_grant_freezes).
+            // The command holds the space fence before balances, grants and refund freezes.
             $balance = $this->store->lockPools($db, $space, [$pool])[$pool] ?? null;
             $grant = $balance === null ? null : $this->store->lockGrant($db, $space, $pool, $grantId);
             if ($balance === null || $grant === null || $balance->mode !== PoolMode::FiniteGrants->value) {
@@ -261,7 +261,7 @@ final readonly class GrantLedger
         return $this->command($proof, self::COMMIT_REFUND_VOID_REISSUE, $input, function (PostgresConnection $db) use (
             $proof, $space, $pool, $grantId, $targetFreezeId, $effectiveAt, $input,
         ): CommandEffect {
-            // D6 lock order: Level 1 (trf_spaces via command) -> Level 5 (trf_pool_balances) -> Level 7 (trf_grants) -> Level 8 (trf_grant_freezes).
+            // The command holds the space fence before balances, grants and refund freezes.
             $balance = $this->store->lockPools($db, $space, [$pool])[$pool] ?? null;
             /** @var object{pool_id: string, grant_id: string, effective_grant_id: string}|null $header */
             $header = $balance === null
@@ -405,7 +405,7 @@ final readonly class GrantLedger
         return $this->command($proof, self::RELEASE_REFUND_FREEZE, $input, function (PostgresConnection $db) use (
             $proof, $space, $pool, $grantId, $targetFreezeId,
         ): CommandEffect {
-            // D6 lock order: Level 1 -> Level 5 (trf_pool_balances) -> Level 7 (trf_grants) -> Level 8 (trf_grant_freezes).
+            // The command holds the space fence before balances, grants and refund freezes.
             $balance = $this->store->lockPools($db, $space, [$pool])[$pool] ?? null;
             /** @var object{pool_id: string, grant_id: string, effective_grant_id: string}|null $header */
             $header = $balance === null

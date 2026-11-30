@@ -24,6 +24,7 @@ use Tariffler\Core\Catalog\PublishPlanVersion;
 use Tariffler\Core\Contracts\AuthorityVerifier;
 use Tariffler\Core\Contracts\CoverageContributor;
 use Tariffler\Core\Contracts\FeatureEvaluator;
+use Tariffler\Core\Data\AccessBatchQuery;
 use Tariffler\Core\Data\AccessQuery;
 use Tariffler\Core\Data\AdminProof;
 use Tariffler\Core\Data\AuthorityEvidence;
@@ -167,8 +168,9 @@ final class UpstreamContractsPostgresTest extends TestCase
                 'config_schema_ref' => (new Ref('commerce', 'schema', 'v1'))->key(), 'config_schema_version' => '1',
             ],
         ]);
+        $meterPolicy = new Ref('acme', 'meter-policy', 'seats-v1');
         $draft = $this->app->make(CatalogStore::class)->createDraft(self::SPACE, $planId, 1, terms: [
-            'seats.limit' => ['featureId' => $f1, 'ruleState' => RuleState::Limited, 'limitMinor' => '25', 'overridePolicy' => OverridePolicy::Forbidden],
+            'seats.limit' => ['featureId' => $f1, 'ruleState' => RuleState::Limited, 'limitMinor' => '25', 'overridePolicy' => OverridePolicy::Forbidden, 'meterPolicyRef' => $meterPolicy],
             'api.access' => ['featureId' => $f2, 'ruleState' => RuleState::Unlimited, 'overridePolicy' => OverridePolicy::Forbidden],
         ]);
         $publisher = $this->app->make(PublishPlanVersion::class);
@@ -213,7 +215,41 @@ final class UpstreamContractsPostgresTest extends TestCase
         self::assertFalse($batch->allows('missing.feature'));
         self::assertFalse($batch->allows('42'));
         self::assertSame(['seat_cap' => 25, 'region' => 'eu'], $batch->get('seats.limit')?->attributes);
+        self::assertSame($meterPolicy->key(), $batch->get('seats.limit')->meterPolicyRef);
         self::assertNull($batch->get('api.access')?->limitMinor);
+
+        $queries = [];
+        $authority = $this->createStub(AuthorityVerifier::class);
+        $authority->method('verify')->willReturnCallback(function (AccessQuery $query, string $action) use (&$queries): AuthorityProof {
+            self::assertSame(0, $this->db->transactionLevel());
+            self::assertSame(0, CentralConnection::database(direct: true)->transactionLevel());
+            $queries[] = $query;
+
+            return new AuthorityProof($action, $query->actor, $query->beneficiary, $query->serviceContext, null, []);
+        });
+        $this->app->instance(AuthorityVerifier::class, $authority);
+        $reader = $this->app->make(DecideAccess::class);
+        $viewer = new Ref('acme', 'viewer', 'auditor');
+        $seller = new Ref('commerce', 'seller', 'seller-1');
+        $actor = new Ref('acme', 'actor', 'operator');
+        $effective = CommandJournal::now($this->db);
+        foreach ([[$effective, null], [null, $batch->get('api.access')->policyEpoch]] as [$knownAt, $epoch]) {
+            $queries = [];
+            $keys = ['seats.limit', 'api.access'];
+            $request = new AccessBatchQuery($subject->space, $actor, $subjectRef, $keys, 'dashboard', $effective,
+                $knownAt, $epoch, $viewer, $seller, 'test', 'org.team');
+            $historical = $reader->decideMany($request);
+            self::assertCount(1, $queries);
+            foreach ($keys as $feature) {
+                $single = new AccessQuery($subject->space, $actor, $subjectRef, $feature, 'dashboard', $effective,
+                    $knownAt, $epoch, $viewer, $seller, 'test', 'org.team');
+                if ($feature === $keys[0]) {
+                    self::assertEquals($single, $queries[0]);
+                }
+                self::assertEquals($reader->decide($single), $historical->get($feature));
+            }
+            self::assertSame(['seat_cap' => 25, 'region' => 'eu'], $historical->get('seats.limit')->evaluatedAttributes);
+        }
 
         $delegate = new SubjectRef($subject->space, $delegateRef);
         foreach ([['missing.feature', 'api.access'], ['api.access', 'missing.feature']] as $keys) {
@@ -307,6 +343,17 @@ final class UpstreamContractsPostgresTest extends TestCase
         self::assertCount(3, $parts);
         self::assertSame([$pool1, $pool2, $pool3], array_column($parts, 'pool_id'));
         self::assertSame(['30', '50', '10'], array_column($parts, 'included_max'));
+        self::assertSame([1, 2, 3], array_column($parts, 'rank'));
+        self::assertSame(['primary_included', 'secondary_topup', 'secondary_topup'], array_column($parts, 'role'));
+        foreach ($parts as $part) {
+            self::assertCount(2, json_decode($part->ancestor_binding_window_ids, true, flags: JSON_THROW_ON_ERROR));
+            if ($part->grant_id !== null) {
+                self::assertNotNull($part->grant_expires_at);
+                self::assertSame('v1', $part->grant_version);
+            }
+        }
+        // Change the live chain before settlement. The reservation still consumes its original grants.
+        $this->db->table('trf_pool_binding_pools')->where('rank', 3)->delete();
 
         // Dispatch and split-phase prepareCommit -> executePreparedCommit inside host transaction.
         $dispInput = DispatchReservation::input($query, $res->reservationId, 1, 1, 'att-1');
@@ -327,6 +374,50 @@ final class UpstreamContractsPostgresTest extends TestCase
         self::assertSame(CommandResultCode::Succeeded, $settled->command->resultCode);
         self::assertSame('85', $settled->included);
         self::assertSame([], $this->app->make(VerifyProjections::class)->verify(self::SPACE));
+    }
+
+    public function test_single_pool_upgrade_and_deferred_primary_constraints(): void
+    {
+        [$meter, $assignment, $basis, $subject] = $this->seedAccessCatalog();
+        $pool = $this->createPool('included', $meter, PoolMode::FiniteGrants);
+        $topup = $this->createPool('topup', $meter, PoolMode::FiniteGrants);
+        $args = [$assignment, $basis, 'direct', $subject, $meter, $pool, $this->start, null, 'limit', '80', $this->calendar];
+        $receipt = $this->app->make(ConfigureFunding::class)->bindPool(
+            $this->proof(ConfigureFunding::BIND_POOL, 'direct', 'direct', ConfigureFunding::bindingInput(...$args)), 0, ...$args);
+        self::assertSame(CommandResultCode::Succeeded, $receipt->resultCode);
+        $binding = $this->db->table('trf_pool_bindings')->sole()->id;
+        $chain = $this->db->table('trf_pool_binding_pools')->where('binding_id', $binding);
+        $migration = require dirname(__DIR__, 2).'/packages/quotas/database/migrations/2026_12_02_000001_add_spillover_hierarchical_cadence_capacity.php';
+        $this->app->make('migrator')->usingConnection('pgsql', function () use ($migration, $chain): void {
+            $this->db->transaction(fn () => $migration->down());
+            $chain->delete();
+            $this->db->transaction(fn () => $migration->up());
+        });
+        $primary = $chain->sole();
+        self::assertSame([$pool, 1, 'primary_included', 'limit'], [$primary->pool_id, $primary->rank, $primary->role, $primary->sublimit_key]);
+
+        $row = ['space_id' => self::SPACE, 'binding_id' => $binding, 'rank' => 2, 'pool_id' => $topup, 'role' => 'secondary_topup'];
+        foreach ([
+            ['23514', fn () => $chain->delete()],
+            ['23514', fn () => $this->db->table('trf_pool_binding_pools')->insert(array_replace($row, ['role' => 'primary_included']))],
+            ['23503', fn () => $this->db->table('trf_pool_binding_pools')->insert(array_replace($row, ['space_id' => (string) Str::uuid(), 'meter_id' => $meter]))],
+        ] as [$state, $invalid]) {
+            try {
+                $this->db->transaction($invalid);
+                self::fail('A malformed active pool chain was committed.');
+            } catch (\PDOException $e) {
+                self::assertTrue(CommandJournal::hasSqlState($e, $state), $e->getMessage());
+            }
+            self::assertSame($pool, $chain->sole()->pool_id);
+        }
+        $this->db->transaction(function () use ($chain, $row, $pool): void {
+            $chain->delete();
+            $this->db->table('trf_pool_binding_pools')->insert([
+                array_replace($row, ['rank' => 1, 'role' => 'primary_included']),
+                array_replace($row, ['pool_id' => $pool]),
+            ]);
+        });
+        self::assertSame([$topup, $pool], $chain->orderBy('rank')->pluck('pool_id')->all());
     }
 
     public function test_pr9_e2e14_partial_refund_freeze_blocks_concurrent_reserve_and_release_or_commit_works(): void
@@ -495,7 +586,7 @@ final class UpstreamContractsPostgresTest extends TestCase
 
         $bwLocks = array_values(array_filter($reserveQueries, static fn (string $sql): bool => str_contains($sql, 'trf_binding_windows') && str_contains($sql, 'for no key update')));
         self::assertCount(1, $bwLocks);
-        self::assertStringContainsString('order by "id" asc', strtolower($bwLocks[0]));
+        self::assertStringContainsString('order by "ancestor" asc, "id" asc', strtolower($bwLocks[0]));
 
         // Every applicable window (org, dept_1, team_a) tracks the full 50 hold including spillover!
         foreach (['org', 'org.dept_1', 'org.dept_1.team_a'] as $key) {
@@ -548,8 +639,8 @@ final class UpstreamContractsPostgresTest extends TestCase
         $commitLocks = array_values(array_filter($commitQueries, static fn (string $sql): bool => str_contains($sql, 'pg_advisory_xact_lock')
             || str_contains($sql, 'for share') || str_contains($sql, 'for no key update')));
         $this->assertLockSequence($commitLocks, [
-            'trf_spaces', 'trf_authority_heads', 'trf_stream_windows', 'trf_reservations',
-            'pg_advisory_xact_lock', 'trf_pool_balances', 'trf_binding_windows', 'trf_grants',
+            'trf_spaces', 'trf_authority_heads', 'trf_stream_windows', 'pg_advisory_xact_lock',
+            'trf_reservations', 'trf_pools', 'trf_pool_balances', 'trf_grants', 'trf_binding_windows',
         ]);
 
         foreach (['org', 'org.dept_1', 'org.dept_1.team_a'] as $key) {

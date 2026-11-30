@@ -13,7 +13,6 @@ use Tariffler\Core\Contracts\AuthorityVerifier;
 use Tariffler\Core\Data\AccessQuery;
 use Tariffler\Core\Data\CommandEffect;
 use Tariffler\Core\Data\CommandIdentity;
-use Tariffler\Core\Data\CommandReceipt;
 use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Core\Storage\CommandJournal;
@@ -22,9 +21,12 @@ use Tariffler\Quotas\Data\AllocationResult;
 use Tariffler\Quotas\Data\BillingRouteProof;
 use Tariffler\Quotas\Data\PreapprovedBasis;
 use Tariffler\Quotas\Data\PreparedCommit;
+use Tariffler\Quotas\Data\PreparedRecordCommand;
+use Tariffler\Quotas\Data\PreparedSettleCommand;
 use Tariffler\Quotas\Data\UsageFact;
 use Tariffler\Quotas\Enums\ReservationState;
 use Tariffler\Quotas\Funding\ConfigureFunding;
+use Tariffler\Quotas\Storage\IssuesPreparedCommands;
 use Tariffler\Quotas\Storage\QuotaStore;
 use Tariffler\Quotas\Storage\StreamStore;
 use Tariffler\Quotas\Storage\UsageRevisions;
@@ -37,6 +39,8 @@ use Tariffler\Quotas\Storage\UsageStore;
  */
 final readonly class SettleUsage
 {
+    use IssuesPreparedCommands;
+
     public const string SETTLE = 'settle_usage';
 
     public const string RECORD = 'record_usage';
@@ -53,6 +57,8 @@ final readonly class SettleUsage
         private ?BillingRouteSupport $billing = null,
         ?StreamStore $streams = null,
     ) {
+        $this->issued = new \WeakMap;
+
         $this->streams = $streams ?? new StreamStore($store);
     }
 
@@ -64,28 +70,31 @@ final readonly class SettleUsage
 
     public function settle(CommandIdentity $identity, AccessQuery $query, string $reservation, UsageFact $fact): AllocationResult
     {
-        $prepared = $this->prepareCommit($identity, $query, $reservation, $fact);
-        if ($prepared->receipt !== null) {
-            return new AllocationResult($prepared->receipt);
-        }
-        $proof = $prepared->proof ?? throw new \LogicException('Prepared commit requires authority proof.');
-        $space = $identity->space->externalId;
-        $receipt = $this->store->runRevision(
-            $identity, $query, $proof,
-            static function (): void {},
-            fn (PostgresConnection $db): CommandEffect => $this->settleLocked($db, $space, $query, $prepared->reservationId, $fact),
-        );
+        $prepared = $this->prepareSettle($identity, $query, $reservation, $fact);
 
-        return new AllocationResult($receipt);
+        return new AllocationResult($this->journal->standalone($identity,
+            fn (PostgresConnection $db) => $this->executePreparedSettle($db, $prepared)->command));
+    }
+
+    public function prepareSettle(CommandIdentity $identity, AccessQuery $query, string $reservation, UsageFact $fact): PreparedSettleCommand
+    {
+        return $this->issue($this->store->prepareCommit($this->verifier, $identity, $query, $reservation, $fact));
+    }
+
+    public function executePreparedSettle(PostgresConnection $db, PreparedSettleCommand $prepared): AllocationResult
+    {
+        return $this->executePreparedCommit($db, $prepared);
     }
 
     public function prepareCommit(CommandIdentity $identity, AccessQuery $query, string $reservation, UsageFact $fact): PreparedCommit
     {
-        return $this->store->prepareCommit($this->verifier, $identity, $query, $reservation, $fact);
+        return $this->prepareSettle($identity, $query, $reservation, $fact);
     }
 
     public function executePreparedCommit(PostgresConnection $db, PreparedCommit $prepared): AllocationResult
     {
+        $this->requireIssued($prepared);
+
         return $this->store->executePreparedCommit(
             $db,
             $prepared,
@@ -102,8 +111,8 @@ final readonly class SettleUsage
     private function settleLocked(PostgresConnection $db, string $space, AccessQuery $query, string $reservation, UsageFact $fact): CommandEffect
     {
         $windows = $this->store->lockReservationWindows($db, $space, $reservation, exclusive: true);
-        $row = $this->store->reservation($db, $space, $reservation, lock: true);
         $this->store->lockFact($db, $space, $fact->source, $fact->factId);
+        $row = $this->store->reservation($db, $space, $reservation, lock: true);
         if ($row === null) {
             return UsageStore::reject('reservation_unavailable');
         }
@@ -153,28 +162,38 @@ final readonly class SettleUsage
 
     public function record(CommandIdentity $identity, AccessQuery $query, PreapprovedBasis $basis, UsageFact $fact): AllocationResult
     {
-        self::validateFact($identity, $fact);
-        $proof = $this->store->authorizeRevision($this->verifier, $identity, $query, self::RECORD, self::recordInput($query, $basis, $fact));
-        if ($proof instanceof CommandReceipt) {
-            return new AllocationResult($proof);
-        }
-        if (($previous = $this->journal->lookup($identity)) !== null) {
-            return new AllocationResult($previous);
-        }
-        $space = $identity->space->externalId;
+        $prepared = $this->prepareRecord($identity, $query, $basis, $fact);
+
+        return new AllocationResult($this->journal->standalone($identity,
+            fn (PostgresConnection $db) => $this->executePreparedRecord($db, $prepared)->command));
+    }
+
+    public function prepareRecord(CommandIdentity $identity, AccessQuery $query, PreapprovedBasis $basis, UsageFact $fact): PreparedRecordCommand
+    {
         $direct = $this->store->outsideTransaction();
+        self::validateFact($identity, $fact);
+        [$proof, $previous] = $this->store->prepareAuthority($this->verifier, $identity, $query, self::RECORD,
+            self::recordInput($query, $basis, $fact));
+        $space = $identity->space->externalId;
         $capability = null;
-        if ($basis->allowsPostpaidWithoutReservation && ! $basis->requiresHardLimit && $fact->final && ! self::isReservedGaugeId($fact->factId)
+        if ($previous === null && $basis->allowsPostpaidWithoutReservation && ! $basis->requiresHardLimit && $fact->final && ! self::isReservedGaugeId($fact->factId)
             && $this->revisions->revision($direct, $space, $fact->source, $fact->factId, 1) === null) {
             $capability = $this->qualifyRecord($direct, $space, $basis, $fact);
         }
-        $receipt = $this->store->runRevision(
-            $identity, $query, $proof,
-            static function (): void {},
-            fn (PostgresConnection $db, int $epoch): CommandEffect => $this->recordLocked($db, $space, $query, $basis, $fact, $epoch, $capability),
-        );
 
-        return new AllocationResult($receipt);
+        return $this->issue(new PreparedRecordCommand($identity, $query, $proof, $basis, $fact, $capability,
+            $previous === null ? null : new AllocationResult($previous)));
+    }
+
+    public function executePreparedRecord(PostgresConnection $db, PreparedRecordCommand $prepared): AllocationResult
+    {
+        $this->requireIssued($prepared);
+
+        return new AllocationResult($this->store->runRevisionInTransaction(
+            $db, $prepared->identity, $prepared->query, $prepared->proof, $prepared->immediateResult?->command,
+            fn (PostgresConnection $tx, int $epoch) => $this->recordLocked($tx, $prepared->identity->space->externalId,
+                $prepared->query, $prepared->basis, $prepared->fact, $epoch, $prepared->capability),
+        ));
     }
 
     /** @internal Runs after authorization and billing qualification, with the gauge window gate held when provided.

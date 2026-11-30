@@ -3,7 +3,7 @@
     "schema_version": 1,
     "name": "axiomasoft/tariffler-monorepo",
     "profile": "modular-platform",
-    "php": ">=8.4 <8.6",
+    "php": ">=8.4 <8.7",
     "phpstan_level": "max",
     "packages": [
         {
@@ -13,6 +13,31 @@
             "profile": "laravel-package",
             "layer": "L1",
             "type": "kernel"
+        },
+        {
+            "name": "axiomasoft/tariffler-sponsorship",
+            "path": "packages/sponsorship",
+            "namespace": "Tariffler\\Sponsorship\\",
+            "profile": "laravel-package",
+            "layer": "L2",
+            "type": "addon"
+        },
+        {
+            "name": "axiomasoft/tariffler-quotas",
+            "path": "packages/quotas",
+            "namespace": "Tariffler\\Quotas\\",
+            "profile": "laravel-package",
+            "layer": "L2",
+            "type": "addon"
+        },
+        {
+            "name": "axiomasoft/tariffler-testkit",
+            "path": "packages/testkit",
+            "namespace": "Tariffler\\Testkit\\",
+            "profile": "php-library",
+            "layer": "L4",
+            "type": "dev",
+            "dev_only": true
         }
     ]
 }
