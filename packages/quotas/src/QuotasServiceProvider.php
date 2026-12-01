@@ -29,7 +29,8 @@ final class QuotasServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
-        if (config('packman.schema.auto_load_migrations', true) === true) {
+        // S21: Never auto-load vendor migrations by default in host applications.
+        if (config('packman.schema.auto_load_migrations', false) === true) {
             $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
         }
     }
