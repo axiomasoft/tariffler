@@ -7,11 +7,14 @@
         "packman": {
             "type": "composer",
             "url": "https://raw.githubusercontent.com/axiomasoft/packman/v0.1.2/resources/distribution/packages.json",
-            "only": ["axiomasoft/packman", "axiomasoft/packman-plugins"]
+            "only": [
+                "axiomasoft/packman",
+                "axiomasoft/packman-plugins"
+            ]
         }
     },
     "require": {
-        "php": ">=8.4 <8.6",
+        "php": ">=8.4 <8.7",
         "laravel/framework": "^13.0"
     }
 }

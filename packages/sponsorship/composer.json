@@ -4,7 +4,7 @@
     "type": "library",
     "license": "proprietary",
     "require": {
-        "php": ">=8.4 <8.6",
+        "php": ">=8.4 <8.7",
         "axiomasoft/packman": "^0.1.2",
         "axiomasoft/packman-plugins": "^0.1.2",
         "axiomasoft/tariffler": "^0.1.0",
