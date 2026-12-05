@@ -148,7 +148,10 @@ final class SignedSnapshotExporterTest extends TestCase
         $publicKey = sodium_crypto_sign_publickey($keypair);
 
         $exporter = $this->makeExporter(
-            static fn (): array => ['used_bytes' => '2147483648', 'max_storage_bytes' => '107374182400'],
+            storageGaugeReader: static fn (): array => ['used_bytes' => '2147483648', 'max_storage_bytes' => '107374182400'],
+            finiteGrantsReader: static fn (): array => [
+                ['grant_id' => 'grant-ai-01', 'limit_minor' => '50000000', 'remaining_minor' => '42000000'],
+            ],
         );
         $spaceId = '01940000-0000-7000-8000-000000000001';
         $subject = new Ref('org', 'account', '01JEC9Q7K1M4N8P2R6S9T3V5WX');
@@ -798,6 +801,107 @@ final class SignedSnapshotExporterTest extends TestCase
             $secretKey,
             storageGauge: ['used_bytes' => '1024'],
         ), 'Commercial snapshot with StorageGauge lacking max_storage_bytes must fail closed.');
+
+        // 16. R4 #2: Direct exportCommercialSnapshot WITHOUT finiteGrantsReader MUST fail closed even when
+        // caller supplies self-consistent monthly_ai_credits_minor and finiteGrants.
+        $this->assertRejectsInvalidArgument(static fn () => $exporter->exportCommercialSnapshot(
+            $spaceId,
+            $subject->beneficiary,
+            'trf_rev_0009',
+            9,
+            'direct',
+            ['app:accounting'],
+            $issuedAt,
+            $expiresAt,
+            ['max_storage_bytes' => '107374182400', 'monthly_ai_credits_minor' => '50000000'],
+            'svc-key-1',
+            $secretKey,
+            finiteGrants: [
+                ['grant_id' => 'forged-ai-grant', 'limit_minor' => '50000000', 'remaining_minor' => '50000000'],
+            ],
+        ), 'Direct exportCommercialSnapshot without authoritative FiniteGrants reader must fail closed.');
+
+        // 17. R4 #2: Direct exportCommercialSnapshot when finiteGrantsReader returns null MUST fail closed.
+        $exporterNullGrants = $this->makeExporter(
+            storageGaugeReader: static fn (): array => [
+                'used_bytes' => '1024',
+                'max_storage_bytes' => '107374182400',
+            ],
+            finiteGrantsReader: static fn (): ?array => null,
+        );
+        $this->assertRejectsInvalidArgument(static fn () => $exporterNullGrants->exportCommercialSnapshot(
+            $spaceId,
+            $subject->beneficiary,
+            'trf_rev_0009',
+            9,
+            'direct',
+            ['app:accounting'],
+            $issuedAt,
+            $expiresAt,
+            ['max_storage_bytes' => '107374182400', 'monthly_ai_credits_minor' => '50000000'],
+            'svc-key-1',
+            $secretKey,
+            finiteGrants: [
+                ['grant_id' => 'forged-ai-grant', 'limit_minor' => '50000000', 'remaining_minor' => '50000000'],
+            ],
+        ), 'Direct exportCommercialSnapshot when finiteGrantsReader returns null must fail closed.');
+
+        // 18. R4 #2: exportCommercialFromBatch when finiteGrantsReader returns null MUST also fail closed.
+        $this->assertRejectsInvalidArgument(static fn () => $exporterNullGrants->exportCommercialFromBatch(
+            subject: $subject,
+            batch: $batch,
+            assignmentRevisionId: 'trf_rev_0009',
+            fundingMode: 'direct',
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+            expiresAt: $expiresAt,
+            quotas: $validQuotas,
+            finiteGrants: [
+                ['grant_id' => 'forged-ai-grant', 'limit_minor' => '50000000', 'remaining_minor' => '50000000'],
+            ],
+            activeRevisions: $activeRevisions,
+        ), 'Batch export when finiteGrantsReader returns null must fail closed.');
+
+        // 19. R4 #2: Direct exportCommercialSnapshot with mismatched caller finiteGrants or monthly_ai_credits_minor
+        // against authoritative finiteGrantsReader MUST fail closed.
+        $exporterWithGrants = $this->makeExporter(
+            storageGaugeReader: static fn (): array => [
+                'used_bytes' => '1024',
+                'max_storage_bytes' => '107374182400',
+            ],
+            finiteGrantsReader: static fn (): array => [
+                ['grant_id' => 'auth-ai-grant', 'limit_minor' => '10000000', 'remaining_minor' => '8000000'],
+            ],
+        );
+        $this->assertRejectsInvalidArgument(static fn () => $exporterWithGrants->exportCommercialSnapshot(
+            $spaceId,
+            $subject->beneficiary,
+            'trf_rev_0009',
+            9,
+            'direct',
+            ['app:accounting'],
+            $issuedAt,
+            $expiresAt,
+            ['max_storage_bytes' => '107374182400', 'monthly_ai_credits_minor' => '50000000'],
+            'svc-key-1',
+            $secretKey,
+            finiteGrants: [
+                ['grant_id' => 'forged-ai-grant', 'limit_minor' => '50000000', 'remaining_minor' => '50000000'],
+            ],
+        ), 'Direct exportCommercialSnapshot with forged finiteGrants must fail closed.');
+        $this->assertRejectsInvalidArgument(static fn () => $exporterWithGrants->exportCommercialSnapshot(
+            $spaceId,
+            $subject->beneficiary,
+            'trf_rev_0009',
+            9,
+            'direct',
+            ['app:accounting'],
+            $issuedAt,
+            $expiresAt,
+            ['max_storage_bytes' => '107374182400', 'monthly_ai_credits_minor' => '50000000'],
+            'svc-key-1',
+            $secretKey,
+        ), 'Direct exportCommercialSnapshot with forged monthly_ai_credits_minor must fail closed.');
     }
 
     public function test_reads_authoritative_storage_gauge_from_catalog_store_standard_schema_without_subject_ref_column(): void
@@ -809,21 +913,35 @@ final class SignedSnapshotExporterTest extends TestCase
         $pdo->exec('CREATE TABLE trf_pools (space_id TEXT NOT NULL, id TEXT NOT NULL, pool_key TEXT NOT NULL, owner_ref TEXT NOT NULL, meter_id TEXT NOT NULL, mode TEXT NOT NULL)');
         $pdo->exec('CREATE TABLE trf_pool_balances (space_id TEXT NOT NULL, pool_id TEXT NOT NULL, meter_id TEXT NOT NULL, mode TEXT NOT NULL, granted TEXT, held TEXT NOT NULL DEFAULT "0", used TEXT NOT NULL DEFAULT "0", expired TEXT NOT NULL DEFAULT "0")');
         $pdo->exec('CREATE TABLE trf_gauge_samples (space_id TEXT NOT NULL, id TEXT NOT NULL, series_ref TEXT NOT NULL, meter_id TEXT NOT NULL, sample_key TEXT NOT NULL, revision INTEGER NOT NULL, predecessor_id TEXT, input_partition TEXT NOT NULL, source_seq TEXT NOT NULL, observation_seq TEXT NOT NULL, event_at TEXT NOT NULL, state TEXT NOT NULL, byte_level TEXT)');
+        $pdo->exec('CREATE TABLE trf_grants (space_id TEXT NOT NULL, id TEXT NOT NULL, pool_id TEXT NOT NULL, granted TEXT NOT NULL, held TEXT NOT NULL DEFAULT "0", used TEXT NOT NULL DEFAULT "0", expired TEXT NOT NULL DEFAULT "0", priority INTEGER NOT NULL DEFAULT 1, starts_at TEXT NOT NULL, expires_at TEXT, voided_at TEXT, created_at TEXT NOT NULL)');
 
         $spaceId = '01940000-0000-7000-8000-000000000001';
         $meterId = '01940000-0000-7000-8000-000000000010';
+        $aiMeterId = '01940000-0000-7000-8000-000000000011';
         $poolId = '01940000-0000-7000-8000-000000000020';
+        $aiPoolId = '01940000-0000-7000-8000-000000000021';
         $beneficiary = new Ref('org', 'account', 'acc-schema-1');
         $beneficiaryKey = $beneficiary->key();
 
         $pdo->prepare('INSERT INTO trf_meters (space_id, id, meter_key, aggregation) VALUES (?, ?, ?, ?)')
             ->execute([$spaceId, $meterId, 'storage.bytes', 'storage_gauge']);
+        $pdo->prepare('INSERT INTO trf_meters (space_id, id, meter_key, aggregation) VALUES (?, ?, ?, ?)')
+            ->execute([$spaceId, $aiMeterId, 'ai.credits', 'additive']);
         $pdo->prepare('INSERT INTO trf_pools (space_id, id, pool_key, owner_ref, meter_id, mode) VALUES (?, ?, ?, ?, ?, ?)')
             ->execute([$spaceId, $poolId, 'pool:storage:acc-1', $beneficiaryKey, $meterId, 'capacity']);
+        $pdo->prepare('INSERT INTO trf_pools (space_id, id, pool_key, owner_ref, meter_id, mode) VALUES (?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $aiPoolId, 'pool:ai:acc-1', $beneficiaryKey, $aiMeterId, 'finite_grants']);
         $pdo->prepare('INSERT INTO trf_pool_balances (space_id, pool_id, meter_id, mode, granted, held, used, expired) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
             ->execute([$spaceId, $poolId, $meterId, 'capacity', '214748364800', '0', '1000', '0']);
+        $pdo->prepare('INSERT INTO trf_pool_balances (space_id, pool_id, meter_id, mode, granted, held, used, expired) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $aiPoolId, $aiMeterId, 'finite_grants', '1000000', '0', '0', '0']);
+        $pdo->prepare('INSERT INTO trf_grants (space_id, id, pool_id, granted, held, used, expired, priority, starts_at, expires_at, voided_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'grant-ai-schema-1', $aiPoolId, '1000000', '0', '200000', '0', 1, '2026-12-01T00:00:00.000000Z', '2027-01-01T00:00:00.000000Z', null, '2026-12-01T00:00:00.000000Z']);
         $pdo->prepare('INSERT INTO trf_gauge_samples (space_id, id, series_ref, meter_id, sample_key, revision, predecessor_id, input_partition, source_seq, observation_seq, event_at, state, byte_level) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-            ->execute([$spaceId, '01940000-0000-7000-8000-000000000030', $beneficiaryKey, $meterId, 's1', 1, null, 'p0', '1', '1', '2026-12-03T17:00:00Z', 'active', '8589934592']);
+            ->execute([$spaceId, '01940000-0000-7000-8000-000000000030', $beneficiaryKey, $meterId, 's1', 1, null, 'p0', '1', '1', '2026-12-03T17:00:00.000000Z', 'active', '8589934592']);
+        // R4 #5: A future gauge sample AFTER effectiveAt (2026-12-03T18:00:00Z) MUST NOT leak into historical used_bytes!
+        $pdo->prepare('INSERT INTO trf_gauge_samples (space_id, id, series_ref, meter_id, sample_key, revision, predecessor_id, input_partition, source_seq, observation_seq, event_at, state, byte_level) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, '01940000-0000-7000-8000-000000000031', $beneficiaryKey, $meterId, 's2', 1, null, 'p0', '2', '2', '2026-12-04T09:00:00.000000Z', 'active', '99999999999']);
 
         $executedSql = [];
         $connection = new class($pdo, $executedSql) extends PostgresConnection
@@ -884,10 +1002,244 @@ final class SignedSnapshotExporterTest extends TestCase
         self::assertTrue(SignedSnapshotExporter::verify($snapshot, $publicKey));
         self::assertSame('214748364800', $snapshot->payload['quotas']['max_storage_bytes']);
         self::assertSame('8589934592', $snapshot->payload['quotas']['storage_gauge']['used_bytes']);
+        self::assertSame('1000000', $snapshot->payload['quotas']['monthly_ai_credits_minor']);
         self::assertNotEmpty($executedSql);
         foreach ($executedSql as $sql) {
             self::assertStringNotContainsString('subject_ref', $sql);
         }
+
+        // R4 #5: Exporting at an earlier historical timestamp BEFORE any gauge sample MUST NOT leak later gauge samples or live balance.used.
+        $earlierSnapshot = $exporter->exportCommercialSnapshot(
+            spaceId: $spaceId,
+            subject: $beneficiary,
+            assignmentRevisionId: 'trf_rev_schema_1',
+            policyEpoch: 3,
+            fundingMode: 'direct',
+            activeSlots: ['app:accounting'],
+            issuedAt: new DateTimeImmutable('2026-12-03T16:00:00Z'),
+            expiresAt: new DateTimeImmutable('2027-01-03T18:00:00Z'),
+            quotas: ['monthly_ai_credits_minor' => '1000000'],
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+        );
+        self::assertTrue(SignedSnapshotExporter::verify($earlierSnapshot, $publicKey));
+        self::assertArrayNotHasKey('used_bytes', $earlierSnapshot->payload['quotas']['storage_gauge']);
+
+        // R4 #4: Adding a second storage pool for the same owner MUST fail closed (never pick first by pool_key).
+        $secondPoolId = '01940000-0000-7000-8000-000000000022';
+        $pdo->prepare('INSERT INTO trf_pools (space_id, id, pool_key, owner_ref, meter_id, mode) VALUES (?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $secondPoolId, 'pool:storage:aaa-other', $beneficiaryKey, $meterId, 'capacity']);
+        $pdo->prepare('INSERT INTO trf_pool_balances (space_id, pool_id, meter_id, mode, granted, held, used, expired) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $secondPoolId, $meterId, 'capacity', '999999999999', '0', '0', '0']);
+
+        $this->assertRejectsInvalidArgument(static fn () => $exporter->exportCommercialSnapshot(
+            spaceId: $spaceId,
+            subject: $beneficiary,
+            assignmentRevisionId: 'trf_rev_schema_1',
+            policyEpoch: 3,
+            fundingMode: 'direct',
+            activeSlots: ['app:accounting'],
+            issuedAt: new DateTimeImmutable('2026-12-03T18:00:00Z'),
+            expiresAt: new DateTimeImmutable('2027-01-03T18:00:00Z'),
+            quotas: ['monthly_ai_credits_minor' => '1000000'],
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+        ), 'Multiple owner storage pools in CatalogStore must fail closed instead of picking first by pool_key.');
+    }
+
+    public function test_catalog_store_pool_resolution_uses_binding_at_filters_and_rejects_wrong_assignment_or_selector(): void
+    {
+        $pdo = new \PDO('sqlite::memory:');
+        $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+        $pdo->exec('CREATE TABLE trf_meters (space_id TEXT NOT NULL, id TEXT NOT NULL, meter_key TEXT NOT NULL, aggregation TEXT NOT NULL)');
+        $pdo->exec('CREATE TABLE trf_pools (space_id TEXT NOT NULL, id TEXT NOT NULL, pool_key TEXT NOT NULL, owner_ref TEXT NOT NULL, meter_id TEXT NOT NULL, mode TEXT NOT NULL)');
+        $pdo->exec('CREATE TABLE trf_pool_balances (space_id TEXT NOT NULL, pool_id TEXT NOT NULL, meter_id TEXT NOT NULL, mode TEXT NOT NULL, granted TEXT, held TEXT NOT NULL DEFAULT "0", used TEXT NOT NULL DEFAULT "0", expired TEXT NOT NULL DEFAULT "0")');
+        $pdo->exec('CREATE TABLE trf_pool_bindings (space_id TEXT NOT NULL, id TEXT NOT NULL, binding_key TEXT NOT NULL, assignment_id TEXT NOT NULL, included_basis_ref TEXT NOT NULL, coverage_selector TEXT NOT NULL, scope_ref TEXT NOT NULL, meter_id TEXT NOT NULL, pool_id TEXT NOT NULL, valid_from TEXT NOT NULL, valid_to TEXT, known_from INTEGER NOT NULL, known_to INTEGER)');
+        $pdo->exec('CREATE TABLE trf_gauge_samples (space_id TEXT NOT NULL, id TEXT NOT NULL, series_ref TEXT NOT NULL, meter_id TEXT NOT NULL, sample_key TEXT NOT NULL, revision INTEGER NOT NULL, predecessor_id TEXT, input_partition TEXT NOT NULL, source_seq TEXT NOT NULL, observation_seq TEXT NOT NULL, event_at TEXT NOT NULL, state TEXT NOT NULL, byte_level TEXT)');
+
+        $spaceId = '01940000-0000-7000-8000-000000000001';
+        $meterId = '01940000-0000-7000-8000-000000000010';
+        $poolWrongKey = '01940000-0000-7000-8000-000000000020';
+        $poolRight = '01940000-0000-7000-8000-000000000021';
+        $beneficiary = new Ref('org', 'account', 'acc-bind-1');
+        $beneficiaryKey = $beneficiary->key();
+        $basisA = new Ref('billing', 'subscription', 'sub-A');
+        $basisB = new Ref('billing', 'subscription', 'sub-B');
+
+        $pdo->prepare('INSERT INTO trf_meters VALUES (?, ?, ?, ?)')
+            ->execute([$spaceId, $meterId, 'storage.bytes', 'storage_gauge']);
+        // poolWrongKey sorts alphabetically BEFORE poolRight by pool_key and binding_key!
+        $pdo->prepare('INSERT INTO trf_pools VALUES (?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $poolWrongKey, 'pool:aaa-wrong', $beneficiaryKey, $meterId, 'capacity']);
+        $pdo->prepare('INSERT INTO trf_pools VALUES (?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $poolRight, 'pool:zzz-right', $beneficiaryKey, $meterId, 'capacity']);
+        $pdo->prepare('INSERT INTO trf_pool_balances VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $poolWrongKey, $meterId, 'capacity', '999999999999', '0', '0', '0']);
+        $pdo->prepare('INSERT INTO trf_pool_balances VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $poolRight, $meterId, 'capacity', '53687091200', '0', '0', '0']);
+
+        // Wrong pool is bound to different assignment / different basis / different selector.
+        $pdo->prepare('INSERT INTO trf_pool_bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'b-1', 'bind:aaa-other-asg', 'asg-OTHER', $basisA->key(), 'app:accounting', $beneficiaryKey, $meterId, $poolWrongKey, '2026-01-01T00:00:00.000000Z', null, 1, null]);
+        $pdo->prepare('INSERT INTO trf_pool_bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'b-2', 'bind:aab-other-basis', 'asg-TARGET', $basisB->key(), 'app:accounting', $beneficiaryKey, $meterId, $poolWrongKey, '2026-01-01T00:00:00.000000Z', null, 1, null]);
+        $pdo->prepare('INSERT INTO trf_pool_bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'b-3', 'bind:aac-other-sel', 'asg-TARGET', $basisA->key(), 'conf:resto', $beneficiaryKey, $meterId, $poolWrongKey, '2026-01-01T00:00:00.000000Z', null, 1, null]);
+        // Right pool is bound to exact (asg-TARGET, basisA, app:accounting, beneficiary).
+        $pdo->prepare('INSERT INTO trf_pool_bindings VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'b-4', 'bind:zzz-exact', 'asg-TARGET', $basisA->key(), 'app:accounting', $beneficiaryKey, $meterId, $poolRight, '2026-01-01T00:00:00.000000Z', null, 1, null]);
+
+        $pdo->prepare('INSERT INTO trf_gauge_samples VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'g-1', $beneficiaryKey, $meterId, 's1', 1, null, 'p0', '1', '1', '2026-12-03T17:00:00.000000Z', 'active', '1048576']);
+        $pdo->prepare('INSERT INTO trf_gauge_samples VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'g-2', $beneficiaryKey, $meterId, 's2', 1, null, 'p0', '2', '2', '2026-12-05T12:00:00.000000Z', 'active', '88888888']);
+
+        $executedSql = [];
+        $connection = new class($pdo, $executedSql) extends PostgresConnection
+        {
+            /** @param list<string> $log */
+            public function __construct(\PDO $pdo, public array &$log)
+            {
+                parent::__construct($pdo);
+            }
+
+            /**
+             * @param  array<array-key, mixed>  $bindings
+             * @param  array<array-key, mixed>  $fetchUsing
+             * @return list<stdClass>
+             */
+            public function select($query, $bindings = [], $useReadPdo = true, array $fetchUsing = []): array
+            {
+                $this->log[] = (string) $query;
+                // Translate PostgreSQL tstzrange/int8range containment predicate for in-memory SQLite verification.
+                $translated = str_replace(
+                    'pb.valid @> ?::timestamptz AND pb.known @> ?::bigint',
+                    '(pb.valid_from <= ? AND (pb.valid_to IS NULL OR pb.valid_to > ?)) AND (pb.known_from <= ? AND (pb.known_to IS NULL OR pb.known_to > ?))',
+                    (string) $query,
+                );
+                if ($translated !== (string) $query) {
+                    $expanded = [];
+                    $idx = 0;
+                    $pos = strpos((string) $query, 'pb.valid @> ?::timestamptz AND pb.known @> ?::bigint');
+                    $beforeCount = substr_count(substr((string) $query, 0, (int) $pos), '?');
+                    foreach (array_values($bindings) as $bVal) {
+                        $expanded[] = $bVal;
+                        if ($idx === $beforeCount || $idx === $beforeCount + 1) {
+                            $expanded[] = $bVal;
+                        }
+                        $idx++;
+                    }
+
+                    return parent::select($translated, $expanded, $useReadPdo, $fetchUsing);
+                }
+
+                return parent::select($query, $bindings, $useReadPdo, $fetchUsing);
+            }
+        };
+
+        $this->app['config']->set('tariffler.connection', 'pgsql_binding_test');
+        $this->app['db']->extend('pgsql_binding_test_driver', static fn (): PostgresConnection => $connection);
+        $this->app['config']->set('database.connections.pgsql_binding_test', ['driver' => 'pgsql_binding_test_driver']);
+
+        $catalog = new CatalogStore(new CommandJournal);
+        $extensions = $this->createStub(Extensions::class);
+        $decide = new DecideAccess(
+            new UnavailableAuthorityVerifier,
+            new AuthorityHeads,
+            $catalog,
+            new ResolveCoverage($extensions),
+            new HandlerRegistry($extensions),
+        );
+        $exporter = new SignedSnapshotExporter(
+            $decide,
+            catalog: $catalog,
+            finiteGrantsReader: static fn (): array => [],
+        );
+
+        $keypair = sodium_crypto_sign_keypair();
+        $secretKey = sodium_crypto_sign_secretkey($keypair);
+        $publicKey = sodium_crypto_sign_publickey($keypair);
+        $subjectRef = new SubjectRef(new Ref('tariffler', 'space', $spaceId), $beneficiary);
+        $effectiveAt = new DateTimeImmutable('2026-12-03T18:00:00Z');
+        $expiresAt = new DateTimeImmutable('2027-01-03T18:00:00Z');
+
+        $batch = new DecisionBatch(
+            policyEpoch: 5,
+            effectiveAt: $effectiveAt,
+            knownAt: $effectiveAt,
+            decisions: [
+                'app:accounting' => new CoverageDecision(
+                    DecisionOutcome::Allow,
+                    DecisionReason::Allowed,
+                    planVersionId: 'pv-1',
+                    assignmentId: 'asg-TARGET',
+                    assignmentRevisionId: 'rev-target-1',
+                    ruleState: RuleState::Enabled,
+                    policyEpoch: 5,
+                    fundingMode: FundingMode::Direct,
+                    coverageSelector: 'app:accounting',
+                    scopeRef: $beneficiary,
+                    includedFunding: $basisA,
+                ),
+            ],
+        );
+
+        $snapshot = $exporter->exportCommercialFromBatch(
+            subject: $subjectRef,
+            batch: $batch,
+            assignmentRevisionId: 'rev-target-1',
+            fundingMode: 'direct',
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+            expiresAt: $expiresAt,
+            quotas: ['monthly_ai_credits_minor' => '0'],
+            activeRevisions: [
+                (object) ['id' => 'rev-target-1', 'assignment_id' => 'asg-TARGET', 'plan_version_id' => 'pv-1', 'funding_mode' => 'direct', 'included_basis_ref' => $basisA->key(), 'slot' => 'app:accounting'],
+            ],
+        );
+
+        self::assertTrue(SignedSnapshotExporter::verify($snapshot, $publicKey));
+        // MUST pick poolRight (53687091200) via exact bindingAt() match, NOT poolWrongKey (999999999999)!
+        self::assertSame('53687091200', $snapshot->payload['quotas']['max_storage_bytes']);
+        // MUST pick g-1 (1048576 at 17:00 <= 18:00), NOT g-2 (88888888 on Dec 5 > Dec 3)!
+        self::assertSame('1048576', $snapshot->payload['quotas']['storage_gauge']['used_bytes']);
+
+        // Querying for an assignment/selector that has NO matching binding MUST fail closed
+        // instead of falling back to another pool of the same owner.
+        $unmatchedBatch = new DecisionBatch(
+            policyEpoch: 5,
+            effectiveAt: $effectiveAt,
+            knownAt: $effectiveAt,
+            decisions: [
+                'app:accounting' => new CoverageDecision(
+                    DecisionOutcome::Allow,
+                    DecisionReason::Allowed,
+                    planVersionId: 'pv-1',
+                    assignmentId: 'asg-UNBOUND',
+                    assignmentRevisionId: 'rev-unbound-1',
+                    ruleState: RuleState::Enabled,
+                    policyEpoch: 5,
+                    fundingMode: FundingMode::Direct,
+                    coverageSelector: 'app:accounting',
+                    scopeRef: $beneficiary,
+                    includedFunding: $basisA,
+                ),
+            ],
+        );
+
+        $this->assertRejectsInvalidArgument(static fn () => $exporter->exportCommercialFromBatch(
+            subject: $subjectRef,
+            batch: $unmatchedBatch,
+            assignmentRevisionId: 'rev-unbound-1',
+            fundingMode: 'direct',
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+            expiresAt: $expiresAt,
+            quotas: ['monthly_ai_credits_minor' => '0'],
+            activeRevisions: [
+                (object) ['id' => 'rev-unbound-1', 'assignment_id' => 'asg-UNBOUND', 'plan_version_id' => 'pv-1', 'funding_mode' => 'direct', 'included_basis_ref' => $basisA->key(), 'slot' => 'app:accounting'],
+            ],
+        ), 'Unmatched assignment/basis/selector binding must fail closed instead of returning another owner pool.');
     }
 
     public function test_enforces_required_commercial_quotas_and_strict_64bit_bounds(): void
@@ -896,7 +1248,8 @@ final class SignedSnapshotExporterTest extends TestCase
         $secretKey = sodium_crypto_sign_secretkey($keypair);
         $publicKey = sodium_crypto_sign_publickey($keypair);
         $exporter = $this->makeExporter(
-            static fn (): array => ['used_bytes' => '0', 'max_storage_bytes' => '107374182400'],
+            storageGaugeReader: static fn (): array => ['used_bytes' => '0', 'max_storage_bytes' => '107374182400'],
+            finiteGrantsReader: static fn (): array => [],
         );
         $spaceId = '01940000-0000-7000-8000-000000000001';
         $subject = new Ref('org', 'account', 'acc-1');
@@ -1005,7 +1358,8 @@ final class SignedSnapshotExporterTest extends TestCase
         $keypair = sodium_crypto_sign_keypair();
         $secretKey = sodium_crypto_sign_secretkey($keypair);
         $exporter = $this->makeExporter(
-            static fn (): array => ['used_bytes' => '0', 'max_storage_bytes' => '107374182400'],
+            storageGaugeReader: static fn (): array => ['used_bytes' => '0', 'max_storage_bytes' => '107374182400'],
+            finiteGrantsReader: static fn (): array => [],
         );
         $issuedAt = new DateTimeImmutable('2026-12-03T18:00:00Z');
         $expiresAt = new DateTimeImmutable('2027-01-03T18:00:00Z');
@@ -1096,8 +1450,9 @@ final class SignedSnapshotExporterTest extends TestCase
 
     /**
      * @param  (Closure(SubjectRef, DecisionBatch, ?string): array<string, mixed>)|null  $storageGaugeReader
+     * @param  (Closure(SubjectRef, DecisionBatch, ?string): ?list<array<string, mixed>>)|null  $finiteGrantsReader
      */
-    private function makeExporter(?Closure $storageGaugeReader = null): SignedSnapshotExporter
+    private function makeExporter(?Closure $storageGaugeReader = null, ?Closure $finiteGrantsReader = null): SignedSnapshotExporter
     {
         $extensions = $this->createStub(Extensions::class);
         $handlers = new HandlerRegistry($extensions);
@@ -1109,6 +1464,10 @@ final class SignedSnapshotExporterTest extends TestCase
             $handlers,
         );
 
-        return new SignedSnapshotExporter($decide, storageGaugeReader: $storageGaugeReader);
+        return new SignedSnapshotExporter(
+            $decide,
+            storageGaugeReader: $storageGaugeReader,
+            finiteGrantsReader: $finiteGrantsReader,
+        );
     }
 }

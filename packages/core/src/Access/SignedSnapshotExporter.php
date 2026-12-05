@@ -7,6 +7,7 @@ namespace Tariffler\Core\Access;
 use Closure;
 use DateTimeImmutable;
 use DateTimeZone;
+use Illuminate\Database\PostgresConnection;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Database\Query\JoinClause;
 use InvalidArgumentException;
@@ -16,6 +17,7 @@ use RuntimeException;
 use stdClass;
 use Tariffler\Core\Catalog\SlotRegistry;
 use Tariffler\Core\Data\CanonicalJson;
+use Tariffler\Core\Data\CoveragePath;
 use Tariffler\Core\Data\DecisionBatch;
 use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Data\SignedSnapshot;
@@ -296,7 +298,14 @@ final readonly class SignedSnapshotExporter
         $subjectRef = new SubjectRef(new Ref('tariffler', 'space', $normalizedSpaceId), $subject);
         $syntheticBatch = new DecisionBatch($policyEpoch, $issuedAt, $issuedAt, []);
 
-        $authoritativeStorageGauge = $this->resolveAuthoritativeStorageGauge($subjectRef, $syntheticBatch, null);
+        $authoritativeStorageGauge = $this->resolveAuthoritativeStorageGauge(
+            $subjectRef,
+            $syntheticBatch,
+            null,
+            $assignmentRevisionId,
+            $activeRevisions,
+            $activeSlots,
+        );
         if ($storageGauge !== null
             && CanonicalJson::encode(self::toCanonicalValue($storageGauge)) !== CanonicalJson::encode(self::toCanonicalValue($authoritativeStorageGauge))) {
             throw new InvalidArgumentException('Supplied storage_gauge does not match authoritative StorageGauge reading.');
@@ -314,16 +323,22 @@ final readonly class SignedSnapshotExporter
             }
         }
 
-        $effectiveFiniteGrants = $finiteGrants;
-        if ($this->finiteGrantsReader !== null) {
-            $authoritativeGrants = ($this->finiteGrantsReader)($subjectRef, $syntheticBatch, null);
-            if ($authoritativeGrants !== null) {
-                if ($effectiveFiniteGrants !== null
-                    && CanonicalJson::encode(self::toCanonicalValue($effectiveFiniteGrants)) !== CanonicalJson::encode(self::toCanonicalValue($authoritativeGrants))) {
-                    throw new InvalidArgumentException('Supplied finite_grants does not match authoritative FiniteGrants reading.');
-                }
-                $effectiveFiniteGrants = $authoritativeGrants;
-            }
+        $authoritativeFiniteGrants = $this->resolveAuthoritativeFiniteGrants(
+            $subjectRef,
+            $syntheticBatch,
+            null,
+            $assignmentRevisionId,
+            $activeRevisions,
+            $activeSlots,
+        );
+        if ($finiteGrants !== null
+            && CanonicalJson::encode(self::toCanonicalValue($finiteGrants)) !== CanonicalJson::encode(self::toCanonicalValue($authoritativeFiniteGrants))) {
+            throw new InvalidArgumentException('Supplied finite_grants does not match authoritative FiniteGrants reading.');
+        }
+        if (! array_key_exists('monthly_ai_credits_minor', $quotas)
+            && $finiteGrants === null
+            && ! array_key_exists('finite_grants', $quotas)) {
+            throw new InvalidArgumentException('Plane C commercial snapshot quotas require [monthly_ai_credits_minor] as a non-negative 64-bit decimal string.');
         }
 
         return $this->signCommercialSnapshot(
@@ -343,7 +358,7 @@ final readonly class SignedSnapshotExporter
             $features,
             $effectiveSeatOccupancy,
             $authoritativeStorageGauge,
-            $effectiveFiniteGrants,
+            $authoritativeFiniteGrants,
             $metadata,
             $activeRevisions,
         );
@@ -749,7 +764,14 @@ final readonly class SignedSnapshotExporter
             $resolvedFundingMode = $derivedFundingMode;
         }
 
-        $authoritativeStorageGauge = $this->resolveAuthoritativeStorageGauge($subject, $batch, $serviceContext);
+        $authoritativeStorageGauge = $this->resolveAuthoritativeStorageGauge(
+            $subject,
+            $batch,
+            $serviceContext,
+            $resolvedRevisionId,
+            $activeRevisions,
+            $activeSlots,
+        );
         if ($storageGauge !== null
             && CanonicalJson::encode(self::toCanonicalValue($storageGauge)) !== CanonicalJson::encode(self::toCanonicalValue($authoritativeStorageGauge))) {
             throw new InvalidArgumentException('Supplied storage_gauge does not match authoritative StorageGauge reading.');
@@ -770,7 +792,26 @@ final readonly class SignedSnapshotExporter
         $effectiveFiniteGrants = $finiteGrants;
         if ($this->finiteGrantsReader !== null) {
             $authoritativeGrants = ($this->finiteGrantsReader)($subject, $batch, $serviceContext);
-            if ($authoritativeGrants !== null) {
+            if ($authoritativeGrants === null) {
+                throw new InvalidArgumentException('Authoritative FiniteGrants reader returned null; caller-supplied finite_grants or monthly_ai_credits_minor cannot be signed without authoritative FiniteGrants reading.');
+            }
+            if ($effectiveFiniteGrants !== null
+                && CanonicalJson::encode(self::toCanonicalValue($effectiveFiniteGrants)) !== CanonicalJson::encode(self::toCanonicalValue($authoritativeGrants))) {
+                throw new InvalidArgumentException('Supplied finite_grants does not match authoritative FiniteGrants reading.');
+            }
+            $effectiveFiniteGrants = $authoritativeGrants;
+        } elseif ($batchAiCreditsLimit === null) {
+            $callerCredits = $quotas['monthly_ai_credits_minor'] ?? null;
+            $hasCallerFiniteGrants = $effectiveFiniteGrants !== null || array_key_exists('finite_grants', $quotas);
+            if ($hasCallerFiniteGrants || ($callerCredits !== null && $callerCredits !== '0')) {
+                $authoritativeGrants = $this->resolveAuthoritativeFiniteGrants(
+                    $subject,
+                    $batch,
+                    $serviceContext,
+                    $resolvedRevisionId,
+                    $activeRevisions,
+                    $activeSlots,
+                );
                 if ($effectiveFiniteGrants !== null
                     && CanonicalJson::encode(self::toCanonicalValue($effectiveFiniteGrants)) !== CanonicalJson::encode(self::toCanonicalValue($authoritativeGrants))) {
                     throw new InvalidArgumentException('Supplied finite_grants does not match authoritative FiniteGrants reading.');
@@ -829,12 +870,17 @@ final readonly class SignedSnapshotExporter
      *
      * Never accepts caller-supplied quotas as a substitute for an authoritative StorageGauge read.
      *
+     * @param  list<object>|null  $activeRevisions
+     * @param  list<string>  $activeSlots
      * @return array<string, mixed>
      */
     private function resolveAuthoritativeStorageGauge(
         SubjectRef $subject,
         DecisionBatch $batch,
         ?string $serviceContext,
+        ?string $assignmentRevisionId = null,
+        ?array $activeRevisions = null,
+        array $activeSlots = [],
     ): array {
         if ($this->storageGaugeReader !== null) {
             $reading = ($this->storageGaugeReader)($subject, $batch, $serviceContext);
@@ -851,62 +897,31 @@ final readonly class SignedSnapshotExporter
             $beneficiaryKey = $subject->beneficiary->key();
             try {
                 $db = $this->catalog->connection();
-                /** @var object{pool_id?: string, meter_id?: string, granted?: ?string, used?: ?string}|null $pool */
-                $pool = $db->table('trf_pool_balances as b')
-                    ->join('trf_pools as p', static function (JoinClause $join): void {
-                        $join->on('p.space_id', '=', 'b.space_id')
-                            ->on('p.id', '=', 'b.pool_id');
-                    })
-                    ->join('trf_meters as m', static function (JoinClause $join): void {
-                        $join->on('m.space_id', '=', 'b.space_id')
-                            ->on('m.id', '=', 'b.meter_id');
-                    })
-                    ->where('b.space_id', $spaceId)
-                    ->where('m.aggregation', 'storage_gauge')
-                    ->where('p.owner_ref', $beneficiaryKey)
-                    ->whereNotNull('b.granted')
-                    ->orderBy('p.pool_key')
-                    ->first(['b.pool_id', 'b.meter_id', 'b.granted', 'b.used']);
+                $pool = $this->resolveAuthoritativePoolFromCatalog(
+                    $db,
+                    $spaceId,
+                    $subject,
+                    $batch,
+                    'storage_gauge',
+                    $assignmentRevisionId,
+                    $activeRevisions,
+                    $activeSlots,
+                );
 
-                if ($pool === null) {
-                    $bindingQuery = $db->table('trf_pool_balances as b')
-                        ->join('trf_pool_bindings as pb', static function (JoinClause $join): void {
-                            $join->on('pb.space_id', '=', 'b.space_id')
-                                ->on('pb.pool_id', '=', 'b.pool_id')
-                                ->on('pb.meter_id', '=', 'b.meter_id');
-                        })
-                        ->join('trf_meters as m', static function (JoinClause $join): void {
-                            $join->on('m.space_id', '=', 'b.space_id')
-                                ->on('m.id', '=', 'b.meter_id');
-                        })
-                        ->where('b.space_id', $spaceId)
-                        ->where('m.aggregation', 'storage_gauge')
-                        ->where('pb.scope_ref', $beneficiaryKey)
-                        ->whereNotNull('b.granted');
-                    if ($batch->policyEpoch !== null) {
-                        $bindingQuery->whereRaw(
-                            'pb.valid @> ?::timestamptz AND pb.known @> ?::bigint',
-                            [CatalogStore::timestamp($batch->effectiveAt), $batch->policyEpoch],
-                        );
-                    }
-                    /** @var object{pool_id?: string, meter_id?: string, granted?: ?string, used?: ?string}|null $pool */
-                    $pool = $bindingQuery
-                        ->orderBy('pb.binding_key')
-                        ->first(['b.pool_id', 'b.meter_id', 'b.granted', 'b.used']);
-                }
-
-                if ($pool !== null && is_string($pool->granted)) {
+                if ($pool !== null && isset($pool->granted)) {
                     self::assertInt64String($pool->granted, 'storage_gauge.max_storage_bytes');
                     $reading = ['max_storage_bytes' => $pool->granted];
 
                     $usedBytes = null;
-                    if (isset($pool->meter_id) && is_string($pool->meter_id)) {
+                    if (isset($pool->meter_id)) {
+                        $effectiveAt = CatalogStore::timestamp($batch->effectiveAt);
                         /** @var object{byte_level?: ?string}|null $latestGauge */
                         $latestGauge = $db->table('trf_gauge_samples')
                             ->where('space_id', $spaceId)
                             ->where('meter_id', $pool->meter_id)
                             ->where('series_ref', $beneficiaryKey)
                             ->where('state', 'active')
+                            ->where('event_at', '<=', $effectiveAt)
                             ->whereNotExists(static function (Builder $child): void {
                                 $child->from('trf_gauge_samples as successor')
                                     ->whereColumn('successor.space_id', 'trf_gauge_samples.space_id')
@@ -916,12 +931,21 @@ final readonly class SignedSnapshotExporter
                             ->orderByDesc('observation_seq')
                             ->orderByDesc('input_partition')
                             ->first(['byte_level']);
-                        if ($latestGauge !== null && is_string($latestGauge->byte_level)) {
+                        if ($latestGauge !== null && isset($latestGauge->byte_level)) {
                             $usedBytes = $latestGauge->byte_level;
+                        } else {
+                            // Never leak current live trf_pool_balances.used into a historical snapshot
+                            // when gauge samples exist for this series after effectiveAt.
+                            $hasAnyGaugeSample = $db->table('trf_gauge_samples')
+                                ->where('space_id', $spaceId)
+                                ->where('meter_id', $pool->meter_id)
+                                ->where('series_ref', $beneficiaryKey)
+                                ->exists();
+                            if (! $hasAnyGaugeSample && isset($pool->used)) {
+                                $usedBytes = $pool->used;
+                            }
                         }
-                    }
-
-                    if ($usedBytes === null && isset($pool->used) && is_string($pool->used)) {
+                    } elseif (isset($pool->used)) {
                         $usedBytes = $pool->used;
                     }
 
@@ -932,6 +956,8 @@ final readonly class SignedSnapshotExporter
 
                     return $reading;
                 }
+            } catch (InvalidArgumentException $e) {
+                throw $e;
             } catch (Throwable $e) {
                 throw new InvalidArgumentException(
                     'Unable to read authoritative StorageGauge from CatalogStore: '.$e->getMessage(),
@@ -943,6 +969,351 @@ final readonly class SignedSnapshotExporter
         throw new InvalidArgumentException(
             'Plane C commercial snapshot requires an authoritative StorageGauge reader; caller-supplied max_storage_bytes cannot be signed without reading StorageGauge.',
         );
+    }
+
+    /**
+     * Resolve authoritative FiniteGrants data from the configured reader or CatalogStore database.
+     *
+     * Fails closed when no authoritative FiniteGrants source is available or the reader returns null.
+     *
+     * @param  list<object>|null  $activeRevisions
+     * @param  list<string>  $activeSlots
+     * @return list<array<string, mixed>>
+     */
+    private function resolveAuthoritativeFiniteGrants(
+        SubjectRef $subject,
+        DecisionBatch $batch,
+        ?string $serviceContext,
+        ?string $assignmentRevisionId = null,
+        ?array $activeRevisions = null,
+        array $activeSlots = [],
+    ): array {
+        if ($this->finiteGrantsReader !== null) {
+            $reading = ($this->finiteGrantsReader)($subject, $batch, $serviceContext);
+            if ($reading === null) {
+                throw new InvalidArgumentException(
+                    'Authoritative FiniteGrants reader returned null; caller-supplied finite_grants or monthly_ai_credits_minor cannot be signed without authoritative FiniteGrants reading.',
+                );
+            }
+
+            return $reading;
+        }
+
+        if ($this->catalog !== null) {
+            $spaceId = Ref::normalizeId($subject->space->externalId);
+            try {
+                $db = $this->catalog->connection();
+                $pool = $this->resolveAuthoritativePoolFromCatalog(
+                    $db,
+                    $spaceId,
+                    $subject,
+                    $batch,
+                    'finite_grants',
+                    $assignmentRevisionId,
+                    $activeRevisions,
+                    $activeSlots,
+                );
+
+                if ($pool !== null && isset($pool->pool_id)) {
+                    $effectiveAt = CatalogStore::timestamp($batch->effectiveAt);
+                    /** @var list<object{id?: string, granted?: string, held?: string, used?: string, expired?: string}> $grantRows */
+                    $grantRows = $db->table('trf_grants')
+                        ->where('space_id', $spaceId)
+                        ->where('pool_id', $pool->pool_id)
+                        ->whereNull('voided_at')
+                        ->where('starts_at', '<=', $effectiveAt)
+                        ->where(static function (Builder $q) use ($effectiveAt): void {
+                            $q->whereNull('expires_at')
+                                ->orWhere('expires_at', '>', $effectiveAt);
+                        })
+                        ->orderBy('priority')
+                        ->orderBy('expires_at')
+                        ->orderBy('created_at')
+                        ->orderBy('id')
+                        ->get(['id', 'granted', 'held', 'used', 'expired'])
+                        ->all();
+
+                    $grants = [];
+                    foreach ($grantRows as $row) {
+                        if (! isset($row->id, $row->granted)) {
+                            continue;
+                        }
+                        self::assertInt64String($row->granted, 'finite_grants.limit_minor');
+                        $held = $row->held ?? '0';
+                        $used = $row->used ?? '0';
+                        $expired = $row->expired ?? '0';
+                        $consumed = self::addInt64Strings(
+                            self::addInt64Strings($held, $used, 'finite_grants.used_minor'),
+                            $expired,
+                            'finite_grants.expired',
+                        );
+                        $remaining = self::subtractInt64Strings($row->granted, $consumed, 'finite_grants.remaining_minor');
+                        $grants[] = [
+                            'grant_id' => $row->id,
+                            'limit_minor' => $row->granted,
+                            'remaining_minor' => $remaining,
+                        ];
+                    }
+
+                    return $grants;
+                }
+            } catch (InvalidArgumentException $e) {
+                throw $e;
+            } catch (Throwable $e) {
+                throw new InvalidArgumentException(
+                    'Unable to read authoritative FiniteGrants from CatalogStore: '.$e->getMessage(),
+                    previous: $e,
+                );
+            }
+        }
+
+        throw new InvalidArgumentException(
+            'Plane C commercial snapshot requires an authoritative FiniteGrants reader; caller-supplied finite_grants or monthly_ai_credits_minor cannot be signed without reading FiniteGrants.',
+        );
+    }
+
+    /**
+     * Resolve an unambiguous pool balance from CatalogStore following ConfigureFunding::bindingAt()
+     * selection semantics (assignment_id, included_basis_ref, coverage_selector + ancestors, scope_ref,
+     * bitemporal valid/known). Fails closed on ambiguous pools or missing bindings when binding
+     * criteria are present — never selects an arbitrary pool by pool_key or unfiltered binding_key.
+     *
+     * @param  'storage_gauge'|'finite_grants'  $poolFilterKind
+     * @param  list<object>|null  $activeRevisions
+     * @param  list<string>  $activeSlots
+     * @return object{pool_id?: string, meter_id?: string, granted?: ?string, used?: ?string}|null
+     */
+    private function resolveAuthoritativePoolFromCatalog(
+        PostgresConnection $db,
+        string $spaceId,
+        SubjectRef $subject,
+        DecisionBatch $batch,
+        string $poolFilterKind,
+        ?string $assignmentRevisionId = null,
+        ?array $activeRevisions = null,
+        array $activeSlots = [],
+    ): ?object {
+        $bindingTargets = self::collectPoolBindingTargets(
+            $subject,
+            $batch,
+            $assignmentRevisionId,
+            $activeRevisions,
+            $activeSlots,
+        );
+
+        if ($bindingTargets !== []) {
+            $matchedPools = [];
+            foreach ($bindingTargets as $target) {
+                $base = $db->table('trf_pool_balances as b')
+                    ->join('trf_pool_bindings as pb', static function (JoinClause $join): void {
+                        $join->on('pb.space_id', '=', 'b.space_id')
+                            ->on('pb.pool_id', '=', 'b.pool_id')
+                            ->on('pb.meter_id', '=', 'b.meter_id');
+                    })
+                    ->join('trf_pools as p', static function (JoinClause $join): void {
+                        $join->on('p.space_id', '=', 'b.space_id')
+                            ->on('p.id', '=', 'b.pool_id');
+                    })
+                    ->join('trf_meters as m', static function (JoinClause $join): void {
+                        $join->on('m.space_id', '=', 'b.space_id')
+                            ->on('m.id', '=', 'b.meter_id');
+                    })
+                    ->where('b.space_id', $spaceId)
+                    ->where('pb.assignment_id', $target['assignment_id'])
+                    ->where('pb.included_basis_ref', $target['included_basis_ref'])
+                    ->where('pb.scope_ref', $target['scope_ref'])
+                    ->whereNotNull('b.granted');
+
+                if ($poolFilterKind === 'storage_gauge') {
+                    $base->where('m.aggregation', 'storage_gauge');
+                } else {
+                    $base->where('p.mode', 'finite_grants');
+                }
+
+                if ($batch->policyEpoch !== null) {
+                    $base->whereRaw(
+                        'pb.valid @> ?::timestamptz AND pb.known @> ?::bigint',
+                        [CatalogStore::timestamp($batch->effectiveAt), $batch->policyEpoch],
+                    );
+                }
+
+                foreach ($target['selectors'] as $selector) {
+                    /** @var list<object{pool_id?: string, meter_id?: string, granted?: ?string, used?: ?string}> $rows */
+                    $rows = (clone $base)
+                        ->where('pb.coverage_selector', $selector)
+                        ->limit(2)
+                        ->get(['b.pool_id', 'b.meter_id', 'b.granted', 'b.used'])
+                        ->all();
+                    if ($rows !== []) {
+                        if (count($rows) > 1) {
+                            throw new InvalidArgumentException("Ambiguous [$poolFilterKind] pool bindings matched coverage_selector [$selector] in CatalogStore.");
+                        }
+                        $row = $rows[0];
+                        $poolIdentity = ((string) ($row->pool_id ?? '')).'|'.((string) ($row->meter_id ?? ''));
+                        $matchedPools[$poolIdentity] = $row;
+                        break;
+                    }
+                }
+            }
+
+            if (count($matchedPools) > 1) {
+                throw new InvalidArgumentException("Ambiguous [$poolFilterKind] pools resolved across bindings in CatalogStore; cannot choose pool deterministically.");
+            }
+
+            if (count($matchedPools) === 1) {
+                return array_values($matchedPools)[0];
+            }
+
+            // Binding criteria were present, yet no matching binding existed: fail closed
+            // rather than pulling an unrelated pool belonging to the same owner.
+            return null;
+        }
+
+        // No binding criteria available: accept owner pool ONLY when strictly unique (never pick first by pool_key).
+        $beneficiaryKey = $subject->beneficiary->key();
+        $ownerQuery = $db->table('trf_pool_balances as b')
+            ->join('trf_pools as p', static function (JoinClause $join): void {
+                $join->on('p.space_id', '=', 'b.space_id')
+                    ->on('p.id', '=', 'b.pool_id');
+            })
+            ->join('trf_meters as m', static function (JoinClause $join): void {
+                $join->on('m.space_id', '=', 'b.space_id')
+                    ->on('m.id', '=', 'b.meter_id');
+            })
+            ->where('b.space_id', $spaceId)
+            ->where('p.owner_ref', $beneficiaryKey)
+            ->whereNotNull('b.granted');
+
+        if ($poolFilterKind === 'storage_gauge') {
+            $ownerQuery->where('m.aggregation', 'storage_gauge');
+        } else {
+            $ownerQuery->where('p.mode', 'finite_grants');
+        }
+
+        /** @var list<object{pool_id?: string, meter_id?: string, granted?: ?string, used?: ?string}> $ownerPools */
+        $ownerPools = $ownerQuery
+            ->limit(2)
+            ->get(['b.pool_id', 'b.meter_id', 'b.granted', 'b.used'])
+            ->all();
+
+        if (count($ownerPools) > 1) {
+            throw new InvalidArgumentException(
+                "Ambiguous [$poolFilterKind] pools found for owner in CatalogStore; supply explicit pool bindings or a dedicated reader.",
+            );
+        }
+
+        return $ownerPools[0] ?? null;
+    }
+
+    /**
+     * Collect binding targets matching ConfigureFunding::bindingAt() criteria from DecisionBatch
+     * decisions or active bitemporal assignment revisions.
+     *
+     * @param  list<object>|null  $activeRevisions
+     * @param  list<string>  $activeSlots
+     * @return list<array{assignment_id: string, included_basis_ref: string, selectors: list<string>, scope_ref: string}>
+     */
+    private static function collectPoolBindingTargets(
+        SubjectRef $subject,
+        DecisionBatch $batch,
+        ?string $assignmentRevisionId,
+        ?array $activeRevisions,
+        array $activeSlots,
+    ): array {
+        $targets = [];
+        foreach ($batch->decisions as $decision) {
+            if ($decision->outcome !== DecisionOutcome::Allow) {
+                continue;
+            }
+            if ($decision->assignmentId === null || $decision->includedFunding === null
+                || $decision->coverageSelector === null || $decision->scopeRef === null) {
+                continue;
+            }
+            $selectors = self::expandCoverageSelectors([$decision->coverageSelector]);
+            if ($selectors === []) {
+                continue;
+            }
+            $targets[] = [
+                'assignment_id' => Ref::normalizeId($decision->assignmentId),
+                'included_basis_ref' => $decision->includedFunding->key(),
+                'selectors' => $selectors,
+                'scope_ref' => $decision->scopeRef->key(),
+            ];
+        }
+
+        if ($targets !== [] || $activeRevisions === null) {
+            return $targets;
+        }
+
+        $normalizedRevId = $assignmentRevisionId !== null && trim($assignmentRevisionId) !== ''
+            ? Ref::normalizeId(trim($assignmentRevisionId))
+            : null;
+        $normalizedSlots = $activeSlots !== [] ? SlotRegistry::normalizeActiveSlots($activeSlots) : [];
+
+        foreach ($activeRevisions as $row) {
+            if ($normalizedRevId !== null) {
+                if (! property_exists($row, 'id') || ! is_string($row->id) || trim($row->id) === ''
+                    || Ref::normalizeId(trim($row->id)) !== $normalizedRevId) {
+                    continue;
+                }
+            }
+            if (! property_exists($row, 'assignment_id') || ! is_string($row->assignment_id) || trim($row->assignment_id) === ''
+                || ! property_exists($row, 'included_basis_ref') || ! is_string($row->included_basis_ref) || trim($row->included_basis_ref) === '') {
+                continue;
+            }
+            $rawSelectors = [];
+            if (property_exists($row, 'slot') && is_string($row->slot) && trim($row->slot) !== '') {
+                $rawSelectors[] = trim($row->slot);
+            }
+            foreach ($normalizedSlots as $slot) {
+                if (! in_array($slot, $rawSelectors, true)) {
+                    $rawSelectors[] = $slot;
+                }
+            }
+            $selectors = self::expandCoverageSelectors($rawSelectors);
+            if ($selectors === []) {
+                continue;
+            }
+            $targets[] = [
+                'assignment_id' => Ref::normalizeId(trim($row->assignment_id)),
+                'included_basis_ref' => trim($row->included_basis_ref),
+                'selectors' => $selectors,
+                'scope_ref' => $subject->beneficiary->key(),
+            ];
+        }
+
+        return $targets;
+    }
+
+    /**
+     * Expand coverage selectors in most-specific-first order, appending ltree ancestors
+     * for valid CoveragePath values identically to ConfigureFunding::bindingAt().
+     *
+     * @param  list<string>  $rawSelectors
+     * @return list<string>
+     */
+    private static function expandCoverageSelectors(array $rawSelectors): array
+    {
+        $selectors = [];
+        foreach ($rawSelectors as $raw) {
+            $trimmed = trim($raw);
+            if ($trimmed === '') {
+                continue;
+            }
+            $normalized = Ref::normalizeId($trimmed);
+            if (! in_array($normalized, $selectors, true)) {
+                $selectors[] = $normalized;
+            }
+            if (preg_match('/\A[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*\z/', $normalized) === 1) {
+                foreach (array_reverse(CoveragePath::ancestors($normalized)) as $ancestor) {
+                    if (! in_array($ancestor, $selectors, true)) {
+                        $selectors[] = $ancestor;
+                    }
+                }
+            }
+        }
+
+        return $selectors;
     }
 
     /**
@@ -1717,6 +2088,42 @@ final readonly class SignedSnapshotExporter
         self::assertInt64String($result, $field);
 
         return $result;
+    }
+
+    /**
+     * Exact base-10 subtraction of two canonical non-negative signed 64-bit integer strings (left >= right).
+     */
+    private static function subtractInt64Strings(string $left, string $right, string $field): string
+    {
+        self::assertInt64String($left, $field);
+        self::assertInt64String($right, $field);
+        if (self::compareUnsignedDecimalStrings($left, $right) < 0) {
+            throw new InvalidArgumentException("Commercial quota [$field] cannot be negative.");
+        }
+
+        $i = strlen($left) - 1;
+        $j = strlen($right) - 1;
+        $borrow = 0;
+        $result = '';
+
+        while ($i >= 0) {
+            $diff = (ord($left[$i]) - 48) - $borrow - ($j >= 0 ? (ord($right[$j]) - 48) : 0);
+            if ($diff < 0) {
+                $diff += 10;
+                $borrow = 1;
+            } else {
+                $borrow = 0;
+            }
+            $result = chr($diff + 48).$result;
+            $i--;
+            $j--;
+        }
+
+        $trimmed = ltrim($result, '0');
+        $final = $trimmed === '' ? '0' : $trimmed;
+        self::assertInt64String($final, $field);
+
+        return $final;
     }
 
     /**
