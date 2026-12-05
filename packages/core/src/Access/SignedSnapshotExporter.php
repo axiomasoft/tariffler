@@ -66,6 +66,22 @@ final readonly class SignedSnapshotExporter
         'signatureEd25519',
     ];
 
+    /**
+     * Canonical `trf_meters.meter_key` identifiers designating an AI credits `finite_grants` pool
+     * eligible to back Plane C `monthly_ai_credits_minor` / `remaining_ai_credits_minor`.
+     *
+     * @var list<string>
+     */
+    public const array AI_CREDITS_METER_KEYS = [
+        'ai_credits',
+        'ai_credits_minor',
+        'ai.credits',
+        'ai:credits',
+        'monthly_ai_credits',
+        'monthly_ai_credits_minor',
+        'ai.credits.monthly',
+    ];
+
     /** @var list<string> */
     private const array REQUIRED_COMMERCIAL_QUOTA_FIELDS = [
         'max_storage_bytes',
@@ -1016,21 +1032,24 @@ final readonly class SignedSnapshotExporter
 
                 if ($pool !== null && isset($pool->pool_id)) {
                     $effectiveAt = CatalogStore::timestamp($batch->effectiveAt);
-                    /** @var list<object{id?: string, granted?: string, held?: string, used?: string, expired?: string}> $grantRows */
+                    /** @var list<object{id?: string, granted?: string, held?: string, used?: string, expired?: string, frozen?: string}> $grantRows */
                     $grantRows = $db->table('trf_grants')
                         ->where('space_id', $spaceId)
                         ->where('pool_id', $pool->pool_id)
-                        ->whereNull('voided_at')
                         ->where('starts_at', '<=', $effectiveAt)
                         ->where(static function (Builder $q) use ($effectiveAt): void {
                             $q->whereNull('expires_at')
                                 ->orWhere('expires_at', '>', $effectiveAt);
                         })
+                        ->where(static function (Builder $q) use ($effectiveAt): void {
+                            $q->whereNull('voided_at')
+                                ->orWhere('voided_at', '>', $effectiveAt);
+                        })
                         ->orderBy('priority')
-                        ->orderBy('expires_at')
+                        ->orderByRaw('expires_at ASC NULLS LAST')
                         ->orderBy('created_at')
                         ->orderBy('id')
-                        ->get(['id', 'granted', 'held', 'used', 'expired'])
+                        ->get(['id', 'granted', 'held', 'used', 'expired', 'frozen'])
                         ->all();
 
                     $grants = [];
@@ -1042,10 +1061,15 @@ final readonly class SignedSnapshotExporter
                         $held = $row->held ?? '0';
                         $used = $row->used ?? '0';
                         $expired = $row->expired ?? '0';
+                        $frozen = $row->frozen ?? '0';
                         $consumed = self::addInt64Strings(
-                            self::addInt64Strings($held, $used, 'finite_grants.used_minor'),
-                            $expired,
-                            'finite_grants.expired',
+                            self::addInt64Strings(
+                                self::addInt64Strings($held, $used, 'finite_grants.used_minor'),
+                                $expired,
+                                'finite_grants.expired',
+                            ),
+                            $frozen,
+                            'finite_grants.frozen',
                         );
                         $remaining = self::subtractInt64Strings($row->granted, $consumed, 'finite_grants.remaining_minor');
                         $grants[] = [
@@ -1124,11 +1148,7 @@ final readonly class SignedSnapshotExporter
                     ->where('pb.scope_ref', $target['scope_ref'])
                     ->whereNotNull('b.granted');
 
-                if ($poolFilterKind === 'storage_gauge') {
-                    $base->where('m.aggregation', 'storage_gauge');
-                } else {
-                    $base->where('p.mode', 'finite_grants');
-                }
+                self::applyPoolKindFilter($base, $poolFilterKind);
 
                 if ($batch->policyEpoch !== null) {
                     $base->whereRaw(
@@ -1184,11 +1204,7 @@ final readonly class SignedSnapshotExporter
             ->where('p.owner_ref', $beneficiaryKey)
             ->whereNotNull('b.granted');
 
-        if ($poolFilterKind === 'storage_gauge') {
-            $ownerQuery->where('m.aggregation', 'storage_gauge');
-        } else {
-            $ownerQuery->where('p.mode', 'finite_grants');
-        }
+        self::applyPoolKindFilter($ownerQuery, $poolFilterKind);
 
         /** @var list<object{pool_id?: string, meter_id?: string, granted?: ?string, used?: ?string}> $ownerPools */
         $ownerPools = $ownerQuery
@@ -1203,6 +1219,27 @@ final readonly class SignedSnapshotExporter
         }
 
         return $ownerPools[0] ?? null;
+    }
+
+    /**
+     * Restrict pool selection strictly to the intended meter purpose:
+     * - `storage_gauge`: meters with `aggregation = 'storage_gauge'`.
+     * - `finite_grants`: `finite_grants` pools backed by an additive AI credits meter
+     *   (`AI_CREDITS_METER_KEYS`) so unrelated finite-grant pools can never be signed as AI credits.
+     *
+     * @param  'storage_gauge'|'finite_grants'  $poolFilterKind
+     */
+    private static function applyPoolKindFilter(Builder $query, string $poolFilterKind): void
+    {
+        if ($poolFilterKind === 'storage_gauge') {
+            $query->where('m.aggregation', 'storage_gauge');
+
+            return;
+        }
+
+        $query->where('p.mode', 'finite_grants')
+            ->where('m.aggregation', 'additive')
+            ->whereIn('m.meter_key', self::AI_CREDITS_METER_KEYS);
     }
 
     /**

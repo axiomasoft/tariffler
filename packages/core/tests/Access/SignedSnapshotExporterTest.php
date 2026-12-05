@@ -913,7 +913,7 @@ final class SignedSnapshotExporterTest extends TestCase
         $pdo->exec('CREATE TABLE trf_pools (space_id TEXT NOT NULL, id TEXT NOT NULL, pool_key TEXT NOT NULL, owner_ref TEXT NOT NULL, meter_id TEXT NOT NULL, mode TEXT NOT NULL)');
         $pdo->exec('CREATE TABLE trf_pool_balances (space_id TEXT NOT NULL, pool_id TEXT NOT NULL, meter_id TEXT NOT NULL, mode TEXT NOT NULL, granted TEXT, held TEXT NOT NULL DEFAULT "0", used TEXT NOT NULL DEFAULT "0", expired TEXT NOT NULL DEFAULT "0")');
         $pdo->exec('CREATE TABLE trf_gauge_samples (space_id TEXT NOT NULL, id TEXT NOT NULL, series_ref TEXT NOT NULL, meter_id TEXT NOT NULL, sample_key TEXT NOT NULL, revision INTEGER NOT NULL, predecessor_id TEXT, input_partition TEXT NOT NULL, source_seq TEXT NOT NULL, observation_seq TEXT NOT NULL, event_at TEXT NOT NULL, state TEXT NOT NULL, byte_level TEXT)');
-        $pdo->exec('CREATE TABLE trf_grants (space_id TEXT NOT NULL, id TEXT NOT NULL, pool_id TEXT NOT NULL, granted TEXT NOT NULL, held TEXT NOT NULL DEFAULT "0", used TEXT NOT NULL DEFAULT "0", expired TEXT NOT NULL DEFAULT "0", priority INTEGER NOT NULL DEFAULT 1, starts_at TEXT NOT NULL, expires_at TEXT, voided_at TEXT, created_at TEXT NOT NULL)');
+        $pdo->exec('CREATE TABLE trf_grants (space_id TEXT NOT NULL, id TEXT NOT NULL, pool_id TEXT NOT NULL, granted TEXT NOT NULL, held TEXT NOT NULL DEFAULT "0", used TEXT NOT NULL DEFAULT "0", expired TEXT NOT NULL DEFAULT "0", frozen TEXT NOT NULL DEFAULT "0", priority INTEGER NOT NULL DEFAULT 1, starts_at TEXT NOT NULL, expires_at TEXT, voided_at TEXT, created_at TEXT NOT NULL)');
 
         $spaceId = '01940000-0000-7000-8000-000000000001';
         $meterId = '01940000-0000-7000-8000-000000000010';
@@ -1045,6 +1045,168 @@ final class SignedSnapshotExporterTest extends TestCase
             serviceKeyId: 'svc-key-1',
             secretKey: $secretKey,
         ), 'Multiple owner storage pools in CatalogStore must fail closed instead of picking first by pool_key.');
+    }
+
+    public function test_finite_grants_filters_by_ai_credits_meter_subtracts_frozen_and_includes_future_voided_grants(): void
+    {
+        $pdo = new \PDO('sqlite::memory:');
+        $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+        $pdo->exec('CREATE TABLE trf_meters (space_id TEXT NOT NULL, id TEXT NOT NULL, meter_key TEXT NOT NULL, aggregation TEXT NOT NULL)');
+        $pdo->exec('CREATE TABLE trf_pools (space_id TEXT NOT NULL, id TEXT NOT NULL, pool_key TEXT NOT NULL, owner_ref TEXT NOT NULL, meter_id TEXT NOT NULL, mode TEXT NOT NULL)');
+        $pdo->exec('CREATE TABLE trf_pool_balances (space_id TEXT NOT NULL, pool_id TEXT NOT NULL, meter_id TEXT NOT NULL, mode TEXT NOT NULL, granted TEXT, held TEXT NOT NULL DEFAULT "0", used TEXT NOT NULL DEFAULT "0", expired TEXT NOT NULL DEFAULT "0", frozen TEXT NOT NULL DEFAULT "0")');
+        $pdo->exec('CREATE TABLE trf_gauge_samples (space_id TEXT NOT NULL, id TEXT NOT NULL, series_ref TEXT NOT NULL, meter_id TEXT NOT NULL, sample_key TEXT NOT NULL, revision INTEGER NOT NULL, predecessor_id TEXT, input_partition TEXT NOT NULL, source_seq TEXT NOT NULL, observation_seq TEXT NOT NULL, event_at TEXT NOT NULL, state TEXT NOT NULL, byte_level TEXT)');
+        $pdo->exec('CREATE TABLE trf_grants (space_id TEXT NOT NULL, id TEXT NOT NULL, pool_id TEXT NOT NULL, granted TEXT NOT NULL, held TEXT NOT NULL DEFAULT "0", used TEXT NOT NULL DEFAULT "0", expired TEXT NOT NULL DEFAULT "0", frozen TEXT NOT NULL DEFAULT "0", priority INTEGER NOT NULL DEFAULT 1, starts_at TEXT NOT NULL, expires_at TEXT, voided_at TEXT, created_at TEXT NOT NULL)');
+
+        $spaceId = '01940000-0000-7000-8000-000000000001';
+        $storageMeterId = '01940000-0000-7000-8000-000000000010';
+        $otherMeterId = '01940000-0000-7000-8000-000000000011';
+        $aiMeterId = '01940000-0000-7000-8000-000000000012';
+        $storagePoolId = '01940000-0000-7000-8000-000000000020';
+        $otherPoolId = '01940000-0000-7000-8000-000000000021';
+        $aiPoolId = '01940000-0000-7000-8000-000000000022';
+        $beneficiary = new Ref('org', 'account', 'acc-r5-1');
+        $beneficiaryKey = $beneficiary->key();
+
+        $pdo->prepare('INSERT INTO trf_meters VALUES (?, ?, ?, ?)')
+            ->execute([$spaceId, $storageMeterId, 'storage.bytes', 'storage_gauge']);
+        // R5 #1: Unrelated finite_grants meter (e.g. sms_credits) MUST NEVER be signed as monthly_ai_credits_minor.
+        $pdo->prepare('INSERT INTO trf_meters VALUES (?, ?, ?, ?)')
+            ->execute([$spaceId, $otherMeterId, 'sms_credits', 'additive']);
+        $pdo->prepare('INSERT INTO trf_pools VALUES (?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $storagePoolId, 'pool:storage:r5', $beneficiaryKey, $storageMeterId, 'capacity']);
+        $pdo->prepare('INSERT INTO trf_pools VALUES (?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $otherPoolId, 'pool:sms:r5', $beneficiaryKey, $otherMeterId, 'finite_grants']);
+        $pdo->prepare('INSERT INTO trf_pool_balances VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $storagePoolId, $storageMeterId, 'capacity', '107374182400', '0', '0', '0', '0']);
+        $pdo->prepare('INSERT INTO trf_pool_balances VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $otherPoolId, $otherMeterId, 'finite_grants', '999', '0', '0', '0', '0']);
+        $pdo->prepare('INSERT INTO trf_grants VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'grant-sms-1', $otherPoolId, '999', '0', '0', '0', '0', 1, '2026-12-01T00:00:00.000000Z', null, null, '2026-12-01T00:00:00.000000Z']);
+
+        $connection = new class($pdo) extends PostgresConnection
+        {
+            public function __construct(\PDO $pdo)
+            {
+                parent::__construct($pdo);
+            }
+        };
+
+        $this->app['config']->set('tariffler.connection', 'pgsql_r5_test');
+        $this->app['db']->extend('pgsql_r5_test_driver', static fn (): PostgresConnection => $connection);
+        $this->app['config']->set('database.connections.pgsql_r5_test', ['driver' => 'pgsql_r5_test_driver']);
+
+        $catalog = new CatalogStore(new CommandJournal);
+        $extensions = $this->createStub(Extensions::class);
+        $decide = new DecideAccess(
+            new UnavailableAuthorityVerifier,
+            new AuthorityHeads,
+            $catalog,
+            new ResolveCoverage($extensions),
+            new HandlerRegistry($extensions),
+        );
+        $exporter = new SignedSnapshotExporter($decide, catalog: $catalog);
+
+        $keypair = sodium_crypto_sign_keypair();
+        $secretKey = sodium_crypto_sign_secretkey($keypair);
+        $publicKey = sodium_crypto_sign_publickey($keypair);
+
+        // R5 #1: With only a non-AI finite_grants pool (`sms_credits`), direct export MUST fail closed.
+        $this->assertRejectsInvalidArgument(static fn () => $exporter->exportCommercialSnapshot(
+            spaceId: $spaceId,
+            subject: $beneficiary,
+            assignmentRevisionId: 'trf_rev_r5_1',
+            policyEpoch: 1,
+            fundingMode: 'direct',
+            activeSlots: ['app:accounting'],
+            issuedAt: new DateTimeImmutable('2026-12-03T18:00:00Z'),
+            expiresAt: new DateTimeImmutable('2027-01-03T18:00:00Z'),
+            quotas: ['monthly_ai_credits_minor' => '999'],
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+        ), 'Unrelated finite_grants meter (sms_credits) must never be selected as monthly_ai_credits_minor.');
+
+        // Now add a real AI credits finite_grants pool (`monthly_ai_credits`) alongside `sms_credits`.
+        $pdo->prepare('INSERT INTO trf_meters VALUES (?, ?, ?, ?)')
+            ->execute([$spaceId, $aiMeterId, 'monthly_ai_credits', 'additive']);
+        $pdo->prepare('INSERT INTO trf_pools VALUES (?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $aiPoolId, 'pool:ai:r5', $beneficiaryKey, $aiMeterId, 'finite_grants']);
+        $pdo->prepare('INSERT INTO trf_pool_balances VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $aiPoolId, $aiMeterId, 'finite_grants', '300', '10', '20', '5', '55']);
+
+        // R5 #2: Grant of 100 with frozen = 40 (and 0 held/used/expired) MUST yield remaining_minor = 60.
+        $pdo->prepare('INSERT INTO trf_grants VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'grant-ai-frozen', $aiPoolId, '100', '0', '0', '0', '40', 1, '2026-12-01T00:00:00.000000Z', null, null, '2026-12-01T00:00:00.000000Z']);
+        // R5 #2 + #3: Grant of 200 with held=10, used=20, expired=5, frozen=15 (remaining = 150) voided on 2026-12-04T00:00:00Z.
+        // At 2026-12-03T18:00:00Z (voided_at > effectiveAt), it MUST be included (total limit=300, total remaining=210).
+        // At 2026-12-04T00:00:00Z (voided_at <= effectiveAt), it MUST be excluded (total limit=100, total remaining=60).
+        $pdo->prepare('INSERT INTO trf_grants VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'grant-ai-voided-later', $aiPoolId, '200', '10', '20', '5', '15', 2, '2026-12-01T00:00:00.000000Z', '2027-01-01T00:00:00.000000Z', '2026-12-04T00:00:00.000000Z', '2026-12-01T00:00:00.000000Z']);
+
+        // Historical export BEFORE voided_at: includes both grants, ignores sms_credits, subtracts frozen.
+        $historicalSnapshot = $exporter->exportCommercialSnapshot(
+            spaceId: $spaceId,
+            subject: $beneficiary,
+            assignmentRevisionId: 'trf_rev_r5_1',
+            policyEpoch: 1,
+            fundingMode: 'direct',
+            activeSlots: ['app:accounting'],
+            issuedAt: new DateTimeImmutable('2026-12-03T18:00:00Z'),
+            expiresAt: new DateTimeImmutable('2027-01-03T18:00:00Z'),
+            quotas: [
+                'monthly_ai_credits_minor' => '300',
+                'remaining_ai_credits_minor' => '210',
+            ],
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+        );
+        self::assertTrue(SignedSnapshotExporter::verify($historicalSnapshot, $publicKey));
+        self::assertSame('300', $historicalSnapshot->payload['quotas']['monthly_ai_credits_minor']);
+        self::assertSame('210', $historicalSnapshot->payload['quotas']['remaining_ai_credits_minor']);
+        self::assertCount(2, $historicalSnapshot->payload['quotas']['finite_grants']);
+        self::assertSame('60', $historicalSnapshot->payload['quotas']['finite_grants'][0]['remaining_minor']);
+        self::assertSame('150', $historicalSnapshot->payload['quotas']['finite_grants'][1]['remaining_minor']);
+
+        // Export AT voided_at: voided grant is excluded, leaving only grant-ai-frozen (limit 100, remaining 60).
+        $postVoidSnapshot = $exporter->exportCommercialSnapshot(
+            spaceId: $spaceId,
+            subject: $beneficiary,
+            assignmentRevisionId: 'trf_rev_r5_1',
+            policyEpoch: 1,
+            fundingMode: 'direct',
+            activeSlots: ['app:accounting'],
+            issuedAt: new DateTimeImmutable('2026-12-04T00:00:00Z'),
+            expiresAt: new DateTimeImmutable('2027-01-04T00:00:00Z'),
+            quotas: [
+                'monthly_ai_credits_minor' => '100',
+                'remaining_ai_credits_minor' => '60',
+            ],
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+        );
+        self::assertTrue(SignedSnapshotExporter::verify($postVoidSnapshot, $publicKey));
+        self::assertSame('100', $postVoidSnapshot->payload['quotas']['monthly_ai_credits_minor']);
+        self::assertSame('60', $postVoidSnapshot->payload['quotas']['remaining_ai_credits_minor']);
+        self::assertCount(1, $postVoidSnapshot->payload['quotas']['finite_grants']);
+        self::assertSame('grant-ai-frozen', $postVoidSnapshot->payload['quotas']['finite_grants'][0]['grant_id']);
+        self::assertSame('60', $postVoidSnapshot->payload['quotas']['finite_grants'][0]['remaining_minor']);
+
+        // Claiming remaining_ai_credits_minor = 100 (ignoring frozen = 40) MUST fail closed.
+        $this->assertRejectsInvalidArgument(static fn () => $exporter->exportCommercialSnapshot(
+            spaceId: $spaceId,
+            subject: $beneficiary,
+            assignmentRevisionId: 'trf_rev_r5_1',
+            policyEpoch: 1,
+            fundingMode: 'direct',
+            activeSlots: ['app:accounting'],
+            issuedAt: new DateTimeImmutable('2026-12-04T00:00:00Z'),
+            expiresAt: new DateTimeImmutable('2027-01-04T00:00:00Z'),
+            quotas: [
+                'monthly_ai_credits_minor' => '100',
+                'remaining_ai_credits_minor' => '100',
+            ],
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+        ), 'Snapshot claiming remaining_ai_credits_minor without subtracting frozen must fail closed.');
     }
 
     public function test_catalog_store_pool_resolution_uses_binding_at_filters_and_rejects_wrong_assignment_or_selector(): void
