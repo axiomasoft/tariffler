@@ -19,7 +19,8 @@
     },
     "autoload": {
         "psr-4": {
-            "Tariffler\\Core\\": "src/"
+            "Tariffler\\Core\\": "src/",
+            "Tariffler\\Core\\Database\\Seeders\\": "database/seeders/"
         }
     },
     "extra": {
