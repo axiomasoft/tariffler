@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tariffler\Core\Access;
 
+use Closure;
 use DateTimeImmutable;
 use DateTimeZone;
 use InvalidArgumentException;
@@ -87,9 +88,17 @@ final readonly class SignedSnapshotExporter
 
     private const string MAX_SIGNED_INT64 = '9223372036854775807';
 
+    /**
+     * @param  (Closure(SubjectRef, DecisionBatch, ?string): array<string, mixed>)|null  $storageGaugeReader
+     * @param  (Closure(SubjectRef, DecisionBatch, ?string): ?array<string, mixed>)|null  $seatOccupancyReader
+     * @param  (Closure(SubjectRef, DecisionBatch, ?string): ?list<array<string, mixed>>)|null  $finiteGrantsReader
+     */
     public function __construct(
         private DecideAccess $decide,
         private ?CatalogStore $catalog = null,
+        private ?Closure $storageGaugeReader = null,
+        private ?Closure $seatOccupancyReader = null,
+        private ?Closure $finiteGrantsReader = null,
     ) {}
 
     /**
@@ -311,7 +320,14 @@ final readonly class SignedSnapshotExporter
         $normalizedPaidThrough = $paidThroughPeriod !== null ? self::normalizePeriod($paidThroughPeriod, 'paid_through_period') : null;
         $normalizedSlotPaidThrough = self::normalizeSlotPaidThrough($slotPaidThrough);
         $normalizedFeatures = self::normalizeFeatures($features);
-        $normalizedQuotas = self::normalizeCommercialQuotas($quotas, $seatOccupancy, $storageGauge, $finiteGrants);
+        $normalizedQuotas = self::normalizeCommercialQuotas(
+            $quotas,
+            $seatOccupancy,
+            $storageGauge,
+            $finiteGrants,
+            allowDerive: true,
+            requireStorageGauge: true,
+        );
 
         self::assertNoFloats($normalizedFeatures, 'features');
         self::assertNoFloats($normalizedQuotas, 'quotas');
@@ -407,10 +423,10 @@ final readonly class SignedSnapshotExporter
     /**
      * Authoritatively compile and sign a Plane C commercial entitlement snapshot (`entitlement.snapshot.v1`)
      * by evaluating active slots through DecideAccess, reading active bitemporal `trf_assignment_revisions`
-     * from CatalogStore (when configured), and deriving/cross-verifying quotas from SeatOccupancy,
-     * StorageGauge, and FiniteGrants sources.
+     * from CatalogStore (when configured), and reading authoritative `StorageGauge` (plus optional
+     * `SeatOccupancy` and `FiniteGrants` readers). Fails closed when no authoritative `StorageGauge`
+     * source is available.
      *
-     * @param  array<string, mixed>  $storageGauge
      * @param  list<array<string, mixed>>|null  $finiteGrants
      * @param  array<string, mixed>|null  $seatOccupancy
      * @param  list<string>  $slotKeys
@@ -425,7 +441,6 @@ final readonly class SignedSnapshotExporter
         string $serviceKeyId,
         string $secretKey,
         DateTimeImmutable $expiresAt,
-        array $storageGauge,
         ?array $finiteGrants = null,
         ?array $seatOccupancy = null,
         array $slotKeys = [],
@@ -458,7 +473,7 @@ final readonly class SignedSnapshotExporter
             paidThroughPeriod: $paidThroughPeriod,
             slotPaidThrough: $slotPaidThrough,
             seatOccupancy: $seatOccupancy,
-            storageGauge: $storageGauge,
+            storageGauge: null,
             finiteGrants: $finiteGrants,
             metadata: $metadata,
             issuedAt: $issuedAt,
@@ -639,14 +654,51 @@ final readonly class SignedSnapshotExporter
             $resolvedFundingMode = $derivedFundingMode;
         }
 
+        $authoritativeStorageGauge = $this->resolveAuthoritativeStorageGauge($subject, $batch, $serviceContext);
+        if ($storageGauge !== null
+            && CanonicalJson::encode(self::toCanonicalValue($storageGauge)) !== CanonicalJson::encode(self::toCanonicalValue($authoritativeStorageGauge))) {
+            throw new InvalidArgumentException('Supplied storage_gauge does not match authoritative StorageGauge reading.');
+        }
+
+        $effectiveSeatOccupancy = $seatOccupancy;
+        if ($this->seatOccupancyReader !== null) {
+            $authoritativeSeats = ($this->seatOccupancyReader)($subject, $batch, $serviceContext);
+            if ($authoritativeSeats !== null) {
+                if ($effectiveSeatOccupancy !== null
+                    && CanonicalJson::encode(self::toCanonicalValue($effectiveSeatOccupancy)) !== CanonicalJson::encode(self::toCanonicalValue($authoritativeSeats))) {
+                    throw new InvalidArgumentException('Supplied seat_occupancy does not match authoritative SeatOccupancy reading.');
+                }
+                $effectiveSeatOccupancy = $authoritativeSeats;
+            }
+        }
+
+        $effectiveFiniteGrants = $finiteGrants;
+        if ($this->finiteGrantsReader !== null) {
+            $authoritativeGrants = ($this->finiteGrantsReader)($subject, $batch, $serviceContext);
+            if ($authoritativeGrants !== null) {
+                if ($effectiveFiniteGrants !== null
+                    && CanonicalJson::encode(self::toCanonicalValue($effectiveFiniteGrants)) !== CanonicalJson::encode(self::toCanonicalValue($authoritativeGrants))) {
+                    throw new InvalidArgumentException('Supplied finite_grants does not match authoritative FiniteGrants reading.');
+                }
+                $effectiveFiniteGrants = $authoritativeGrants;
+            }
+        }
+
         $effectiveQuotas = $quotas;
         if ($batchAiCreditsLimit !== null) {
-            if (! array_key_exists('monthly_ai_credits_minor', $effectiveQuotas) && $finiteGrants === null) {
+            if (! array_key_exists('monthly_ai_credits_minor', $effectiveQuotas) && $effectiveFiniteGrants === null) {
                 $effectiveQuotas['monthly_ai_credits_minor'] = $batchAiCreditsLimit;
             }
         }
 
-        $validatedQuotas = self::normalizeCommercialQuotas($effectiveQuotas, $seatOccupancy, $storageGauge, $finiteGrants);
+        $validatedQuotas = self::normalizeCommercialQuotas(
+            $effectiveQuotas,
+            $effectiveSeatOccupancy,
+            $authoritativeStorageGauge,
+            $effectiveFiniteGrants,
+            allowDerive: true,
+            requireStorageGauge: true,
+        );
         if ($batchAiCreditsLimit !== null) {
             /** @var string $resolvedCredits */
             $resolvedCredits = $validatedQuotas->monthly_ai_credits_minor;
@@ -670,10 +722,67 @@ final readonly class SignedSnapshotExporter
             $paidThroughPeriod,
             $slotPaidThrough,
             $features,
-            $seatOccupancy,
-            $storageGauge,
-            $finiteGrants,
+            $effectiveSeatOccupancy,
+            $authoritativeStorageGauge,
+            $effectiveFiniteGrants,
             $metadata,
+        );
+    }
+
+    /**
+     * Resolve authoritative StorageGauge data from the configured reader or CatalogStore database.
+     *
+     * Never accepts caller-supplied quotas as a substitute for an authoritative StorageGauge read.
+     *
+     * @return array<string, mixed>
+     */
+    private function resolveAuthoritativeStorageGauge(
+        SubjectRef $subject,
+        DecisionBatch $batch,
+        ?string $serviceContext,
+    ): array {
+        if ($this->storageGaugeReader !== null) {
+            $reading = ($this->storageGaugeReader)($subject, $batch, $serviceContext);
+            if ($reading === [] || ! array_key_exists('max_storage_bytes', $reading) || ! is_string($reading['max_storage_bytes'])) {
+                throw new InvalidArgumentException('Authoritative StorageGauge reader must return a 64-bit decimal string [max_storage_bytes].');
+            }
+            self::assertInt64String($reading['max_storage_bytes'], 'storage_gauge.max_storage_bytes');
+
+            return $reading;
+        }
+
+        if ($this->catalog !== null) {
+            $spaceId = Ref::normalizeId($subject->space->externalId);
+            $beneficiaryKey = $subject->beneficiary->key();
+            try {
+                $db = $this->catalog->connection();
+                /** @var object{granted?: ?string, used?: ?string}|null $pool */
+                $pool = $db->table('trf_pool_balances')
+                    ->where('space_id', $spaceId)
+                    ->where('subject_ref', $beneficiaryKey)
+                    ->whereIn('mode', ['storage', 'capacity', 'gauge'])
+                    ->whereNotNull('granted')
+                    ->first(['granted', 'used']);
+                if ($pool !== null && is_string($pool->granted)) {
+                    self::assertInt64String($pool->granted, 'storage_gauge.max_storage_bytes');
+                    $reading = ['max_storage_bytes' => $pool->granted];
+                    if (is_string($pool->used)) {
+                        self::assertInt64String($pool->used, 'storage_gauge.used_bytes');
+                        $reading['used_bytes'] = $pool->used;
+                    }
+
+                    return $reading;
+                }
+            } catch (Throwable $e) {
+                throw new InvalidArgumentException(
+                    'Unable to read authoritative StorageGauge from CatalogStore: '.$e->getMessage(),
+                    previous: $e,
+                );
+            }
+        }
+
+        throw new InvalidArgumentException(
+            'Plane C commercial snapshot requires an authoritative StorageGauge reader; caller-supplied max_storage_bytes cannot be signed without reading StorageGauge.',
         );
     }
 
@@ -757,7 +866,7 @@ final readonly class SignedSnapshotExporter
             $featuresObj = self::normalizeFeatures($featuresRaw);
             if ($commercialExtras !== []) {
                 self::assertNoFloats($decodedObj, 'payload');
-                $quotasObj = self::normalizeCommercialQuotas($quotasRaw, allowDerive: false);
+                $quotasObj = self::normalizeCommercialQuotas($quotasRaw, allowDerive: false, requireStorageGauge: true);
             } else {
                 $quotasObj = self::normalizeQuotas($quotasRaw);
             }
@@ -1179,6 +1288,7 @@ final readonly class SignedSnapshotExporter
         ?array $storageGauge = null,
         ?array $finiteGrants = null,
         bool $allowDerive = true,
+        bool $requireStorageGauge = true,
     ): stdClass {
         $entries = $quotas instanceof stdClass ? get_object_vars($quotas) : $quotas;
         if ($seatOccupancy !== null) {
@@ -1248,9 +1358,17 @@ final readonly class SignedSnapshotExporter
         }
 
         // Cross-verify (and optionally derive) top-level commercial quotas against metering sources.
-        if (isset($normalized['storage_gauge']) && $normalized['storage_gauge'] instanceof stdClass) {
+        if (! isset($normalized['storage_gauge']) || ! $normalized['storage_gauge'] instanceof stdClass) {
+            if ($requireStorageGauge) {
+                throw new InvalidArgumentException('Plane C commercial snapshot quotas require an authoritative [storage_gauge] object with [max_storage_bytes].');
+            }
+        } else {
             $gaugeVars = get_object_vars($normalized['storage_gauge']);
-            if (array_key_exists('max_storage_bytes', $gaugeVars)) {
+            if (! array_key_exists('max_storage_bytes', $gaugeVars)) {
+                if ($requireStorageGauge) {
+                    throw new InvalidArgumentException('StorageGauge must provide an authoritative 64-bit decimal string [max_storage_bytes].');
+                }
+            } else {
                 if (! is_string($gaugeVars['max_storage_bytes'])) {
                     throw new InvalidArgumentException('StorageGauge [max_storage_bytes] must be a 64-bit decimal string.');
                 }

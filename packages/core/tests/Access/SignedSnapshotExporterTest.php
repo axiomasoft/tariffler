@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tariffler\Core\Tests\Access;
 
+use Closure;
 use DateTimeImmutable;
 use Illuminate\Database\PostgresConnection;
 use InvalidArgumentException;
@@ -333,7 +334,12 @@ final class SignedSnapshotExporterTest extends TestCase
         $secretKey = sodium_crypto_sign_secretkey($keypair);
         $publicKey = sodium_crypto_sign_publickey($keypair);
 
-        $exporter = $this->makeExporter();
+        $exporter = $this->makeExporter(
+            storageGaugeReader: static fn (): array => [
+                'used_bytes' => '1048576',
+                'max_storage_bytes' => '107374182400',
+            ],
+        );
         $spaceId = '01940000-0000-7000-8000-000000000001';
         $subject = new SubjectRef(new Ref('tariffler', 'space', $spaceId), new Ref('org', 'account', 'acc-42'));
         $issuedAt = new DateTimeImmutable('2026-12-03T18:00:00Z');
@@ -394,7 +400,7 @@ final class SignedSnapshotExporterTest extends TestCase
         );
 
         // Authoritative derivation: revision_id, funding_mode, and quotas derived directly
-        // from DecisionBatch + active bitemporal revisions + StorageGauge/SeatOccupancy/FiniteGrants.
+        // from DecisionBatch + active bitemporal revisions + authoritative StorageGauge reader / SeatOccupancy / FiniteGrants.
         $snapshot = $exporter->exportCommercialFromBatch(
             subject: $subject,
             batch: $batch,
@@ -405,7 +411,6 @@ final class SignedSnapshotExporterTest extends TestCase
             expiresAt: $expiresAt,
             paidThroughPeriod: '2026-12',
             seatOccupancy: ['occupied' => 3, 'limit' => 15],
-            storageGauge: ['used_bytes' => '1048576', 'max_storage_bytes' => '107374182400'],
             finiteGrants: [
                 ['grant_id' => 'grant-01', 'limit_minor' => '30000000', 'used_minor' => '5000000', 'remaining_minor' => '25000000'],
                 ['grant_id' => 'grant-02', 'limit_minor' => '20000000', 'used_minor' => '0', 'remaining_minor' => '20000000'],
@@ -445,7 +450,13 @@ final class SignedSnapshotExporterTest extends TestCase
                 ),
             ],
         );
-        $hybridSnapshot = $exporter->exportCommercialFromBatch(
+        $hybridExporter = $this->makeExporter(
+            storageGaugeReader: static fn (): array => [
+                'used_bytes' => '0',
+                'max_storage_bytes' => '9223372036854775807',
+            ],
+        );
+        $hybridSnapshot = $hybridExporter->exportCommercialFromBatch(
             subject: $subject,
             batch: $hybridBatch,
             assignmentRevisionId: null,
@@ -453,7 +464,7 @@ final class SignedSnapshotExporterTest extends TestCase
             serviceKeyId: 'trf-svc-ed25519-2026-q4',
             secretKey: $secretKey,
             expiresAt: $expiresAt,
-            quotas: ['max_storage_bytes' => '9223372036854775807', 'monthly_ai_credits_minor' => '0'],
+            quotas: ['monthly_ai_credits_minor' => '0'],
             activeRevisions: [
                 (object) ['id' => 'trf_rev_partner', 'funding_mode' => 'direct'],
                 (object) ['id' => 'trf_rev_selfpay', 'funding_mode' => 'self_pay'],
@@ -469,7 +480,18 @@ final class SignedSnapshotExporterTest extends TestCase
     {
         $keypair = sodium_crypto_sign_keypair();
         $secretKey = sodium_crypto_sign_secretkey($keypair);
-        $exporter = $this->makeExporter();
+        $exporter = $this->makeExporter(
+            storageGaugeReader: static fn (): array => [
+                'used_bytes' => '1024',
+                'max_storage_bytes' => '107374182400',
+            ],
+        );
+        $exporterWithoutGauge = $this->makeExporter();
+        $exporterIncompleteGauge = $this->makeExporter(
+            storageGaugeReader: static fn (): array => [
+                'used_bytes' => '1024',
+            ],
+        );
         $spaceId = '01940000-0000-7000-8000-000000000001';
         $subject = new SubjectRef(new Ref('tariffler', 'space', $spaceId), new Ref('org', 'account', 'acc-42'));
         $issuedAt = new DateTimeImmutable('2026-12-03T18:00:00Z');
@@ -669,6 +691,63 @@ final class SignedSnapshotExporterTest extends TestCase
             expiresAt: $expiresAt,
             quotas: ['max_storage_bytes' => '107374182400', 'monthly_ai_credits_minor' => '0'],
         ), 'Skewed policy_epoch between DecisionBatch and CoverageDecision must be rejected.');
+
+        // 10. M7 (R2): Exporting without an authoritative StorageGauge reader MUST fail closed even if caller passes quotas/storageGauge.
+        $this->assertRejectsInvalidArgument(static fn () => $exporterWithoutGauge->exportCommercialFromBatch(
+            subject: $subject,
+            batch: $batch,
+            assignmentRevisionId: 'trf_rev_0009',
+            fundingMode: 'direct',
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+            expiresAt: $expiresAt,
+            quotas: $validQuotas,
+            storageGauge: ['used_bytes' => '1024', 'max_storage_bytes' => '107374182400'],
+            activeRevisions: $activeRevisions,
+        ), 'Batch export without authoritative StorageGauge reader must fail closed.');
+
+        // 11. M7 (R2): Authoritative StorageGauge missing max_storage_bytes MUST fail closed even if caller passes quotas.max_storage_bytes.
+        $this->assertRejectsInvalidArgument(static fn () => $exporterIncompleteGauge->exportCommercialFromBatch(
+            subject: $subject,
+            batch: $batch,
+            assignmentRevisionId: 'trf_rev_0009',
+            fundingMode: 'direct',
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+            expiresAt: $expiresAt,
+            quotas: $validQuotas,
+            activeRevisions: $activeRevisions,
+        ), 'StorageGauge missing max_storage_bytes must fail closed.');
+
+        // 12. M7 (R2): Caller-supplied storageGauge disagreeing with authoritative StorageGauge reader MUST fail closed.
+        $this->assertRejectsInvalidArgument(static fn () => $exporter->exportCommercialFromBatch(
+            subject: $subject,
+            batch: $batch,
+            assignmentRevisionId: 'trf_rev_0009',
+            fundingMode: 'direct',
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+            expiresAt: $expiresAt,
+            quotas: ['max_storage_bytes' => '107374182400', 'monthly_ai_credits_minor' => '50000000'],
+            storageGauge: ['used_bytes' => '999999', 'max_storage_bytes' => '107374182400'],
+            activeRevisions: $activeRevisions,
+        ), 'Caller-supplied storageGauge mismatching authoritative reader must fail closed.');
+
+        // 13. M7 (R2): Direct exportCommercialSnapshot with storageGauge missing max_storage_bytes MUST fail closed.
+        $this->assertRejectsInvalidArgument(static fn () => $exporter->exportCommercialSnapshot(
+            $spaceId,
+            $subject->beneficiary,
+            'trf_rev_0009',
+            9,
+            'direct',
+            ['app:accounting'],
+            $issuedAt,
+            $expiresAt,
+            ['max_storage_bytes' => '107374182400', 'monthly_ai_credits_minor' => '50000000'],
+            'svc-key-1',
+            $secretKey,
+            storageGauge: ['used_bytes' => '1024'],
+        ), 'Commercial snapshot with StorageGauge lacking max_storage_bytes must fail closed.');
     }
 
     public function test_enforces_required_commercial_quotas_and_strict_64bit_bounds(): void
@@ -855,7 +934,10 @@ final class SignedSnapshotExporterTest extends TestCase
         };
     }
 
-    private function makeExporter(): SignedSnapshotExporter
+    /**
+     * @param  (Closure(SubjectRef, DecisionBatch, ?string): array<string, mixed>)|null  $storageGaugeReader
+     */
+    private function makeExporter(?Closure $storageGaugeReader = null): SignedSnapshotExporter
     {
         $extensions = $this->createStub(Extensions::class);
         $handlers = new HandlerRegistry($extensions);
@@ -867,6 +949,6 @@ final class SignedSnapshotExporterTest extends TestCase
             $handlers,
         );
 
-        return new SignedSnapshotExporter($decide);
+        return new SignedSnapshotExporter($decide, storageGaugeReader: $storageGaugeReader);
     }
 }
