@@ -17,7 +17,10 @@ use Tariffler\Core\Data\DecisionBatch;
 use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Data\SignedSnapshot;
 use Tariffler\Core\Data\SubjectRef;
+use Tariffler\Core\Enums\DecisionOutcome;
+use Tariffler\Core\Enums\FundingMode;
 use Tariffler\Core\Enums\RuleState;
+use Tariffler\Core\Storage\CatalogStore;
 use Throwable;
 
 /**
@@ -59,6 +62,12 @@ final readonly class SignedSnapshotExporter
     ];
 
     /** @var list<string> */
+    private const array REQUIRED_COMMERCIAL_QUOTA_FIELDS = [
+        'max_storage_bytes',
+        'monthly_ai_credits_minor',
+    ];
+
+    /** @var list<string> */
     private const array COMMERCIAL_QUOTA_STRING_FIELDS = [
         'max_storage_bytes',
         'monthly_ai_credits_minor',
@@ -76,7 +85,12 @@ final readonly class SignedSnapshotExporter
 
     private const int MAX_SAFE_JCS_INT = 9_007_199_254_740_991;
 
-    public function __construct(private DecideAccess $decide) {}
+    private const string MAX_SIGNED_INT64 = '9223372036854775807';
+
+    public function __construct(
+        private DecideAccess $decide,
+        private ?CatalogStore $catalog = null,
+    ) {}
 
     /**
      * Compile and sign an entitlement snapshot for a subject and feature list.
@@ -244,6 +258,7 @@ final readonly class SignedSnapshotExporter
      * @param  array<string, mixed>|null  $storageGauge
      * @param  list<array<string, mixed>>|null  $finiteGrants
      * @param  array<string, mixed>  $metadata
+     * @param  list<object>|null  $activeRevisions
      */
     public function exportCommercialSnapshot(
         string $spaceId,
@@ -264,10 +279,11 @@ final readonly class SignedSnapshotExporter
         ?array $storageGauge = null,
         ?array $finiteGrants = null,
         array $metadata = [],
+        ?array $activeRevisions = null,
     ): SignedSnapshot {
         self::assertSodium();
-        if ($serviceKeyId === '' || $policyEpoch < 0 || $expiresAt <= $issuedAt) {
-            throw new InvalidArgumentException('Snapshot requires a non-empty service key ID, non-negative policy_epoch, and expires_at > issued_at.');
+        if ($serviceKeyId === '' || $policyEpoch < 0 || $policyEpoch > self::MAX_SAFE_JCS_INT || $expiresAt <= $issuedAt) {
+            throw new InvalidArgumentException('Snapshot requires a non-empty service key ID, safe non-negative policy_epoch, and expires_at > issued_at.');
         }
         if (strlen($secretKey) !== SODIUM_CRYPTO_SIGN_SECRETKEYBYTES) {
             throw new InvalidArgumentException('Ed25519 secret key length is invalid.');
@@ -277,7 +293,19 @@ final readonly class SignedSnapshotExporter
         if ($assignmentRevisionId === '') {
             throw new InvalidArgumentException('Plane C snapshot requires a non-empty assignment_revision_id.');
         }
+        $assignmentRevisionId = Ref::normalizeId($assignmentRevisionId);
         self::assertFundingMode($fundingMode);
+
+        if ($activeRevisions !== null) {
+            $activeById = self::indexActiveRevisions($activeRevisions);
+            if (! array_key_exists($assignmentRevisionId, $activeById)) {
+                throw new InvalidArgumentException("Supplied assignment_revision_id [$assignmentRevisionId] is not active in bitemporal trf_assignment_revisions.");
+            }
+            $derivedFromActive = self::deriveFundingModeFromRevisions($activeById);
+            if ($derivedFromActive === null || $fundingMode !== $derivedFromActive) {
+                throw new InvalidArgumentException("Supplied funding_mode [$fundingMode] does not match active bitemporal revision funding_mode.");
+            }
+        }
 
         $normalizedSlots = SlotRegistry::normalizeActiveSlots($activeSlots);
         $normalizedPaidThrough = $paidThroughPeriod !== null ? self::normalizePeriod($paidThroughPeriod, 'paid_through_period') : null;
@@ -377,7 +405,75 @@ final readonly class SignedSnapshotExporter
     }
 
     /**
+     * Authoritatively compile and sign a Plane C commercial entitlement snapshot (`entitlement.snapshot.v1`)
+     * by evaluating active slots through DecideAccess, reading active bitemporal `trf_assignment_revisions`
+     * from CatalogStore (when configured), and deriving/cross-verifying quotas from SeatOccupancy,
+     * StorageGauge, and FiniteGrants sources.
+     *
+     * @param  array<string, mixed>  $storageGauge
+     * @param  list<array<string, mixed>>|null  $finiteGrants
+     * @param  array<string, mixed>|null  $seatOccupancy
+     * @param  list<string>  $slotKeys
+     * @param  array<string, mixed>  $context
+     * @param  array<string, mixed>  $quotas
+     * @param  array<string, string>  $slotPaidThrough
+     * @param  array<string, mixed>  $metadata
+     * @param  list<object>|null  $activeRevisions
+     */
+    public function exportCommercialBatch(
+        SubjectRef $subject,
+        string $serviceKeyId,
+        string $secretKey,
+        DateTimeImmutable $expiresAt,
+        array $storageGauge,
+        ?array $finiteGrants = null,
+        ?array $seatOccupancy = null,
+        array $slotKeys = [],
+        array $context = [],
+        array $quotas = [],
+        ?string $paidThroughPeriod = null,
+        array $slotPaidThrough = [],
+        array $metadata = [],
+        ?DateTimeImmutable $issuedAt = null,
+        ?array $activeRevisions = null,
+    ): SignedSnapshot {
+        $keysToEvaluate = $slotKeys === []
+            ? SlotRegistry::canonicalKeys()
+            : SlotRegistry::normalizeActiveSlots($slotKeys);
+        $batch = $this->decide->decideMany($subject, $keysToEvaluate, $context);
+        $serviceContext = $context['service_context'] ?? $context['serviceContext'] ?? null;
+        if ($serviceContext !== null && ! is_string($serviceContext)) {
+            throw new InvalidArgumentException('Context key [service_context] must be a string or null.');
+        }
+
+        return $this->exportCommercialFromBatch(
+            subject: $subject,
+            batch: $batch,
+            assignmentRevisionId: null,
+            fundingMode: null,
+            serviceKeyId: $serviceKeyId,
+            secretKey: $secretKey,
+            expiresAt: $expiresAt,
+            quotas: $quotas,
+            paidThroughPeriod: $paidThroughPeriod,
+            slotPaidThrough: $slotPaidThrough,
+            seatOccupancy: $seatOccupancy,
+            storageGauge: $storageGauge,
+            finiteGrants: $finiteGrants,
+            metadata: $metadata,
+            issuedAt: $issuedAt,
+            activeRevisions: $activeRevisions,
+            serviceContext: $serviceContext,
+        );
+    }
+
+    /**
      * Export a Plane C commercial snapshot directly from a compiled DecisionBatch.
+     *
+     * Authoritatively derives (or strictly cross-verifies when supplied) `assignment_revision_id`,
+     * `policy_epoch`, `funding_mode`, `active_slots`, and `quotas` against DecisionBatch provenance,
+     * active bitemporal `trf_assignment_revisions`, and metering sources (`SeatOccupancy`,
+     * `StorageGauge`, `FiniteGrants`). Rejects any mismatch instead of signing.
      *
      * @param  array<string, mixed>  $quotas
      * @param  array<string, string>  $slotPaidThrough
@@ -385,12 +481,13 @@ final readonly class SignedSnapshotExporter
      * @param  array<string, mixed>|null  $storageGauge
      * @param  list<array<string, mixed>>|null  $finiteGrants
      * @param  array<string, mixed>  $metadata
+     * @param  list<object>|null  $activeRevisions
      */
     public function exportCommercialFromBatch(
         SubjectRef $subject,
         DecisionBatch $batch,
-        string $assignmentRevisionId,
-        string $fundingMode,
+        ?string $assignmentRevisionId,
+        ?string $fundingMode,
         string $serviceKeyId,
         string $secretKey,
         DateTimeImmutable $expiresAt,
@@ -402,11 +499,40 @@ final readonly class SignedSnapshotExporter
         ?array $finiteGrants = null,
         array $metadata = [],
         ?DateTimeImmutable $issuedAt = null,
+        ?array $activeRevisions = null,
+        ?string $serviceContext = null,
     ): SignedSnapshot {
+        if ($batch->policyEpoch === null || $batch->policyEpoch < 0 || $batch->policyEpoch > self::MAX_SAFE_JCS_INT) {
+            throw new InvalidArgumentException('Plane C snapshot requires a resolved non-negative DecisionBatch policy_epoch.');
+        }
+
+        if ($activeRevisions === null && $this->catalog !== null) {
+            $activeRevisions = $this->catalog->assignmentsAt(
+                $subject->space->externalId,
+                $subject->beneficiary,
+                $serviceContext,
+                $batch->effectiveAt,
+                $batch->policyEpoch,
+                includeFallback: true,
+            );
+        }
+        $activeById = $activeRevisions !== null ? self::indexActiveRevisions($activeRevisions) : null;
+
         $features = [];
         $activeSlots = [];
+        /** @var array<string, true> $batchRevisionSet */
+        $batchRevisionSet = [];
+        /** @var array<string, true> $observedFundingModes */
+        $observedFundingModes = [];
+        $primaryRevisionId = null;
+        $batchAiCreditsLimit = null;
+
         foreach ($batch->decisions as $featureKey => $decision) {
             $keyStr = (string) $featureKey;
+            if ($decision->policyEpoch !== null && $decision->policyEpoch !== $batch->policyEpoch) {
+                throw new InvalidArgumentException("Decision [$keyStr] policy_epoch [{$decision->policyEpoch}] does not match DecisionBatch policy_epoch [{$batch->policyEpoch}].");
+            }
+
             $limitMinor = $decision->limitMinor;
             if ($decision->ruleState === RuleState::Unlimited) {
                 $limitMinor = null;
@@ -419,21 +545,126 @@ final readonly class SignedSnapshotExporter
                 'limit_minor' => $limitMinor,
                 'attributes' => $decision->attributes,
             ];
-            if ($decision->outcome->value === 'allow' && SlotRegistry::has($keyStr)) {
-                $activeSlots[] = SlotRegistry::resolve($keyStr);
+
+            if ($decision->outcome !== DecisionOutcome::Allow) {
+                continue;
+            }
+
+            $decisionRevId = $decision->assignmentRevisionId !== null ? trim($decision->assignmentRevisionId) : '';
+            if ($decisionRevId === '') {
+                throw new InvalidArgumentException("Allowed decision [$keyStr] is missing authoritative assignment_revision_id provenance.");
+            }
+            $decisionRevId = Ref::normalizeId($decisionRevId);
+
+            if ($decision->fundingMode === null || $decision->fundingMode === FundingMode::None) {
+                throw new InvalidArgumentException("Allowed decision [$keyStr] is missing authoritative commercial funding_mode provenance.");
+            }
+
+            if ($activeById !== null) {
+                if (! array_key_exists($decisionRevId, $activeById)) {
+                    throw new InvalidArgumentException("Decision [$keyStr] references assignment_revision_id [$decisionRevId] which is not active in bitemporal trf_assignment_revisions.");
+                }
+                $activeRow = $activeById[$decisionRevId];
+                if (property_exists($activeRow, 'assignment_id') && is_string($activeRow->assignment_id) && $decision->assignmentId !== null
+                    && Ref::normalizeId($activeRow->assignment_id) !== $decision->assignmentId) {
+                    throw new InvalidArgumentException("Decision [$keyStr] assignment_id [{$decision->assignmentId}] does not match active bitemporal revision [$decisionRevId].");
+                }
+                if (property_exists($activeRow, 'plan_version_id') && is_string($activeRow->plan_version_id) && $decision->planVersionId !== null
+                    && Ref::normalizeId($activeRow->plan_version_id) !== $decision->planVersionId) {
+                    throw new InvalidArgumentException("Decision [$keyStr] plan_version_id [{$decision->planVersionId}] does not match active bitemporal revision [$decisionRevId].");
+                }
+                if ($decision->fundingMode !== FundingMode::Delegated
+                    && property_exists($activeRow, 'funding_mode') && is_string($activeRow->funding_mode)
+                    && $activeRow->funding_mode !== $decision->fundingMode->value) {
+                    throw new InvalidArgumentException("Decision [$keyStr] funding_mode [{$decision->fundingMode->value}] does not match active bitemporal revision [$decisionRevId] funding_mode [{$activeRow->funding_mode}].");
+                }
+            }
+
+            $batchRevisionSet[$decisionRevId] = true;
+            $observedFundingModes[$decision->fundingMode->value] = true;
+
+            if (SlotRegistry::has($keyStr)) {
+                $canonicalSlot = SlotRegistry::resolve($keyStr);
+                $activeSlots[] = $canonicalSlot;
+                if ($canonicalSlot === SlotRegistry::SLOT_APP_ACCOUNTING) {
+                    $primaryRevisionId = $decisionRevId;
+                }
+                if ($canonicalSlot === SlotRegistry::SLOT_ADDON_AI_AUTOPILOT
+                    && $decision->ruleState === RuleState::Limited
+                    && $limitMinor !== null) {
+                    self::assertInt64String($limitMinor, 'addon:ai_autopilot.limit_minor');
+                    $batchAiCreditsLimit = $limitMinor;
+                }
+            }
+        }
+
+        $candidateRevisionIds = array_keys($batchRevisionSet);
+        sort($candidateRevisionIds, SORT_STRING);
+        if ($candidateRevisionIds === []) {
+            if ($activeById === null || $activeById === []) {
+                throw new InvalidArgumentException('Plane C snapshot requires at least one authoritative active assignment revision in DecisionBatch or active bitemporal revisions.');
+            }
+            $candidateRevisionIds = array_keys($activeById);
+            sort($candidateRevisionIds, SORT_STRING);
+        }
+
+        if ($assignmentRevisionId !== null) {
+            $callerRevId = trim($assignmentRevisionId);
+            if ($callerRevId === '') {
+                throw new InvalidArgumentException('Plane C snapshot requires a non-empty assignment_revision_id.');
+            }
+            $callerRevId = Ref::normalizeId($callerRevId);
+            if (! in_array($callerRevId, $candidateRevisionIds, true)) {
+                throw new InvalidArgumentException("Supplied assignment_revision_id [$callerRevId] does not match authoritative DecisionBatch / active bitemporal revision(s).");
+            }
+            $resolvedRevisionId = $callerRevId;
+        } else {
+            $resolvedRevisionId = $primaryRevisionId ?? $candidateRevisionIds[0];
+        }
+
+        $derivedFundingMode = $observedFundingModes !== []
+            ? self::deriveCommercialFundingMode($observedFundingModes)
+            : ($activeById !== null ? self::deriveFundingModeFromRevisions($activeById) : null);
+
+        if ($derivedFundingMode === null) {
+            throw new InvalidArgumentException('Cannot derive commercial funding_mode from authoritative DecisionBatch or active bitemporal revisions.');
+        }
+        if ($fundingMode !== null) {
+            self::assertFundingMode($fundingMode);
+            if ($fundingMode !== $derivedFundingMode) {
+                throw new InvalidArgumentException("Supplied funding_mode [$fundingMode] does not match authoritative funding_mode [$derivedFundingMode].");
+            }
+            $resolvedFundingMode = $fundingMode;
+        } else {
+            $resolvedFundingMode = $derivedFundingMode;
+        }
+
+        $effectiveQuotas = $quotas;
+        if ($batchAiCreditsLimit !== null) {
+            if (! array_key_exists('monthly_ai_credits_minor', $effectiveQuotas) && $finiteGrants === null) {
+                $effectiveQuotas['monthly_ai_credits_minor'] = $batchAiCreditsLimit;
+            }
+        }
+
+        $validatedQuotas = self::normalizeCommercialQuotas($effectiveQuotas, $seatOccupancy, $storageGauge, $finiteGrants);
+        if ($batchAiCreditsLimit !== null) {
+            /** @var string $resolvedCredits */
+            $resolvedCredits = $validatedQuotas->monthly_ai_credits_minor;
+            if ($resolvedCredits !== $batchAiCreditsLimit) {
+                throw new InvalidArgumentException("Commercial quota [monthly_ai_credits_minor] ($resolvedCredits) does not match DecisionBatch limit_minor ($batchAiCreditsLimit) for addon:ai_autopilot.");
             }
         }
 
         return $this->exportCommercialSnapshot(
             $subject->space->externalId,
             $subject->beneficiary,
-            $assignmentRevisionId,
-            $batch->policyEpoch ?? 0,
-            $fundingMode,
+            $resolvedRevisionId,
+            $batch->policyEpoch,
+            $resolvedFundingMode,
             $activeSlots,
             $issuedAt ?? $batch->knownAt,
             $expiresAt,
-            $quotas,
+            $effectiveQuotas,
             $serviceKeyId,
             $secretKey,
             $paidThroughPeriod,
@@ -526,7 +757,7 @@ final readonly class SignedSnapshotExporter
             $featuresObj = self::normalizeFeatures($featuresRaw);
             if ($commercialExtras !== []) {
                 self::assertNoFloats($decodedObj, 'payload');
-                $quotasObj = self::normalizeCommercialQuotas($quotasRaw);
+                $quotasObj = self::normalizeCommercialQuotas($quotasRaw, allowDerive: false);
             } else {
                 $quotasObj = self::normalizeQuotas($quotasRaw);
             }
@@ -947,15 +1178,28 @@ final readonly class SignedSnapshotExporter
         ?array $seatOccupancy = null,
         ?array $storageGauge = null,
         ?array $finiteGrants = null,
+        bool $allowDerive = true,
     ): stdClass {
         $entries = $quotas instanceof stdClass ? get_object_vars($quotas) : $quotas;
         if ($seatOccupancy !== null) {
+            if (array_key_exists('seat_occupancy', $entries)
+                && CanonicalJson::encode(self::toCanonicalValue($entries['seat_occupancy'])) !== CanonicalJson::encode(self::toCanonicalValue($seatOccupancy))) {
+                throw new InvalidArgumentException('Conflicting seat_occupancy supplied in quotas and parameter.');
+            }
             $entries['seat_occupancy'] = $seatOccupancy;
         }
         if ($storageGauge !== null) {
+            if (array_key_exists('storage_gauge', $entries)
+                && CanonicalJson::encode(self::toCanonicalValue($entries['storage_gauge'])) !== CanonicalJson::encode(self::toCanonicalValue($storageGauge))) {
+                throw new InvalidArgumentException('Conflicting storage_gauge supplied in quotas and parameter.');
+            }
             $entries['storage_gauge'] = $storageGauge;
         }
         if ($finiteGrants !== null) {
+            if (array_key_exists('finite_grants', $entries)
+                && CanonicalJson::encode(self::toCanonicalValue($entries['finite_grants'])) !== CanonicalJson::encode(self::toCanonicalValue($finiteGrants))) {
+                throw new InvalidArgumentException('Conflicting finite_grants supplied in quotas and parameter.');
+            }
             $entries['finite_grants'] = $finiteGrants;
         }
 
@@ -969,7 +1213,7 @@ final readonly class SignedSnapshotExporter
                 if (! is_string($value)) {
                     throw new InvalidArgumentException("Commercial quota [$keyStr] must be a canonical 64-bit decimal string.");
                 }
-                self::assertLimit($value);
+                self::assertInt64String($value, $keyStr);
                 $normalized[$keyStr] = $value;
 
                 continue;
@@ -1003,6 +1247,124 @@ final readonly class SignedSnapshotExporter
             throw new InvalidArgumentException("Unsupported commercial quota field [$keyStr].");
         }
 
+        // Cross-verify (and optionally derive) top-level commercial quotas against metering sources.
+        if (isset($normalized['storage_gauge']) && $normalized['storage_gauge'] instanceof stdClass) {
+            $gaugeVars = get_object_vars($normalized['storage_gauge']);
+            if (array_key_exists('max_storage_bytes', $gaugeVars)) {
+                if (! is_string($gaugeVars['max_storage_bytes'])) {
+                    throw new InvalidArgumentException('StorageGauge [max_storage_bytes] must be a 64-bit decimal string.');
+                }
+                self::assertInt64String($gaugeVars['max_storage_bytes'], 'storage_gauge.max_storage_bytes');
+                if (! array_key_exists('max_storage_bytes', $normalized)) {
+                    if ($allowDerive) {
+                        $normalized['max_storage_bytes'] = $gaugeVars['max_storage_bytes'];
+                    }
+                } elseif ($normalized['max_storage_bytes'] !== $gaugeVars['max_storage_bytes']) {
+                    throw new InvalidArgumentException('Commercial quota [max_storage_bytes] does not match StorageGauge [max_storage_bytes].');
+                }
+            }
+            if (array_key_exists('used_bytes', $gaugeVars)) {
+                if (! is_string($gaugeVars['used_bytes'])) {
+                    throw new InvalidArgumentException('StorageGauge [used_bytes] must be a 64-bit decimal string.');
+                }
+                self::assertInt64String($gaugeVars['used_bytes'], 'storage_gauge.used_bytes');
+                if (array_key_exists('used_storage_bytes', $normalized)
+                    && $normalized['used_storage_bytes'] !== $gaugeVars['used_bytes']) {
+                    throw new InvalidArgumentException('Commercial quota [used_storage_bytes] does not match StorageGauge [used_bytes].');
+                }
+            }
+            if (array_key_exists('remaining_bytes', $gaugeVars)) {
+                if (! is_string($gaugeVars['remaining_bytes'])) {
+                    throw new InvalidArgumentException('StorageGauge [remaining_bytes] must be a 64-bit decimal string.');
+                }
+                self::assertInt64String($gaugeVars['remaining_bytes'], 'storage_gauge.remaining_bytes');
+                if (array_key_exists('remaining_storage_bytes', $normalized)
+                    && $normalized['remaining_storage_bytes'] !== $gaugeVars['remaining_bytes']) {
+                    throw new InvalidArgumentException('Commercial quota [remaining_storage_bytes] does not match StorageGauge [remaining_bytes].');
+                }
+            }
+        }
+
+        if (isset($normalized['seat_occupancy']) && $normalized['seat_occupancy'] instanceof stdClass) {
+            $seatVars = get_object_vars($normalized['seat_occupancy']);
+            if (array_key_exists('limit', $seatVars)) {
+                if (! is_int($seatVars['limit']) || $seatVars['limit'] < 0 || $seatVars['limit'] > self::MAX_SAFE_JCS_INT) {
+                    throw new InvalidArgumentException('SeatOccupancy [limit] must be a non-negative safe integer.');
+                }
+                if (! array_key_exists('max_concurrent_seats', $normalized)) {
+                    if ($allowDerive) {
+                        $normalized['max_concurrent_seats'] = $seatVars['limit'];
+                    }
+                } elseif ($normalized['max_concurrent_seats'] !== $seatVars['limit']) {
+                    throw new InvalidArgumentException('Commercial quota [max_concurrent_seats] does not match SeatOccupancy [limit].');
+                }
+            }
+            if (array_key_exists('occupied', $seatVars)) {
+                if (! is_int($seatVars['occupied']) || $seatVars['occupied'] < 0 || $seatVars['occupied'] > self::MAX_SAFE_JCS_INT) {
+                    throw new InvalidArgumentException('SeatOccupancy [occupied] must be a non-negative safe integer.');
+                }
+                if (array_key_exists('occupied_seats', $normalized)
+                    && $normalized['occupied_seats'] !== $seatVars['occupied']) {
+                    throw new InvalidArgumentException('Commercial quota [occupied_seats] does not match SeatOccupancy [occupied].');
+                }
+            }
+        }
+
+        if (isset($normalized['finite_grants']) && is_array($normalized['finite_grants'])) {
+            $totalLimit = '0';
+            $totalRemaining = '0';
+            $allHaveRemaining = $normalized['finite_grants'] !== [];
+            foreach ($normalized['finite_grants'] as $grantObj) {
+                $grantVars = get_object_vars($grantObj);
+                if (! isset($grantVars['limit_minor']) || ! is_string($grantVars['limit_minor'])) {
+                    throw new InvalidArgumentException('Each FiniteGrants entry requires a 64-bit decimal string [limit_minor].');
+                }
+                self::assertInt64String($grantVars['limit_minor'], 'finite_grants.limit_minor');
+                $totalLimit = self::addInt64Strings($totalLimit, $grantVars['limit_minor'], 'finite_grants.limit_minor');
+
+                if (isset($grantVars['remaining_minor'])) {
+                    if (! is_string($grantVars['remaining_minor'])) {
+                        throw new InvalidArgumentException('FiniteGrants [remaining_minor] must be a 64-bit decimal string.');
+                    }
+                    self::assertInt64String($grantVars['remaining_minor'], 'finite_grants.remaining_minor');
+                    if (self::compareUnsignedDecimalStrings($grantVars['remaining_minor'], $grantVars['limit_minor']) > 0) {
+                        throw new InvalidArgumentException('FiniteGrants [remaining_minor] cannot exceed [limit_minor].');
+                    }
+                    if (isset($grantVars['used_minor'])) {
+                        if (! is_string($grantVars['used_minor'])) {
+                            throw new InvalidArgumentException('FiniteGrants [used_minor] must be a 64-bit decimal string.');
+                        }
+                        self::assertInt64String($grantVars['used_minor'], 'finite_grants.used_minor');
+                        if (self::addInt64Strings($grantVars['used_minor'], $grantVars['remaining_minor'], 'finite_grants') !== $grantVars['limit_minor']) {
+                            throw new InvalidArgumentException('FiniteGrants [used_minor + remaining_minor] must equal [limit_minor].');
+                        }
+                    }
+                    $totalRemaining = self::addInt64Strings($totalRemaining, $grantVars['remaining_minor'], 'finite_grants.remaining_minor');
+                } else {
+                    $allHaveRemaining = false;
+                }
+            }
+
+            if (! array_key_exists('monthly_ai_credits_minor', $normalized)) {
+                if ($allowDerive) {
+                    $normalized['monthly_ai_credits_minor'] = $totalLimit;
+                }
+            } elseif ($normalized['monthly_ai_credits_minor'] !== $totalLimit) {
+                throw new InvalidArgumentException("Commercial quota [monthly_ai_credits_minor] does not match FiniteGrants total limit_minor [$totalLimit].");
+            }
+
+            if ($allHaveRemaining && array_key_exists('remaining_ai_credits_minor', $normalized)
+                && $normalized['remaining_ai_credits_minor'] !== $totalRemaining) {
+                throw new InvalidArgumentException("Commercial quota [remaining_ai_credits_minor] does not match FiniteGrants total remaining_minor [$totalRemaining].");
+            }
+        }
+
+        foreach (self::REQUIRED_COMMERCIAL_QUOTA_FIELDS as $requiredField) {
+            if (! array_key_exists($requiredField, $normalized) || ! is_string($normalized[$requiredField])) {
+                throw new InvalidArgumentException("Plane C commercial snapshot quotas require [$requiredField] as a non-negative 64-bit decimal string.");
+            }
+        }
+
         uksort($normalized, static fn (string $a, string $b): int => strcmp(
             mb_convert_encoding($a, 'UTF-16BE', 'UTF-8'),
             mb_convert_encoding($b, 'UTF-16BE', 'UTF-8'),
@@ -1022,17 +1384,136 @@ final readonly class SignedSnapshotExporter
         }
 
         self::assertNoFloats($vars, "quotas.$contextKey");
-        foreach (['limit_minor', 'used_minor', 'remaining_minor', 'max_storage_bytes', 'used_bytes', 'monthly_ai_credits_minor'] as $field) {
+        foreach (['limit_minor', 'used_minor', 'remaining_minor', 'max_storage_bytes', 'used_bytes', 'remaining_bytes', 'monthly_ai_credits_minor'] as $field) {
             if (! array_key_exists($field, $vars) || $vars[$field] === null) {
                 continue;
             }
             if (! is_string($vars[$field])) {
-                throw new InvalidArgumentException("Snapshot quota [$contextKey.$field] must be a canonical decimal string or null.");
+                throw new InvalidArgumentException("Snapshot quota [$contextKey.$field] must be a canonical 64-bit decimal string or null.");
             }
-            self::assertLimit($vars[$field]);
+            self::assertInt64String($vars[$field], "$contextKey.$field");
         }
 
         return self::toCanonicalObject($vars);
+    }
+
+    /**
+     * Validate a canonical base-10 non-negative signed 64-bit integer string [0, 9223372036854775807].
+     */
+    private static function assertInt64String(string $value, string $field): void
+    {
+        if (preg_match('/\A(?:0|[1-9][0-9]{0,18})\z/', $value) !== 1) {
+            throw new InvalidArgumentException("Commercial quota [$field] must be a canonical non-negative 64-bit decimal integer string [0, 9223372036854775807].");
+        }
+        if (strlen($value) === 19 && strcmp($value, self::MAX_SIGNED_INT64) > 0) {
+            throw new InvalidArgumentException("Commercial quota [$field] exceeds maximum signed 64-bit integer (9223372036854775807).");
+        }
+    }
+
+    /**
+     * Exact base-10 addition of two canonical non-negative signed 64-bit integer strings (zero floats).
+     */
+    private static function addInt64Strings(string $left, string $right, string $field): string
+    {
+        self::assertInt64String($left, $field);
+        self::assertInt64String($right, $field);
+
+        $i = strlen($left) - 1;
+        $j = strlen($right) - 1;
+        $carry = 0;
+        $result = '';
+
+        while ($i >= 0 || $j >= 0 || $carry > 0) {
+            $sum = $carry;
+            if ($i >= 0) {
+                $sum += ord($left[$i]) - 48;
+                $i--;
+            }
+            if ($j >= 0) {
+                $sum += ord($right[$j]) - 48;
+                $j--;
+            }
+            $result = chr(($sum % 10) + 48).$result;
+            $carry = intdiv($sum, 10);
+        }
+
+        self::assertInt64String($result, $field);
+
+        return $result;
+    }
+
+    /**
+     * Compare two canonical non-negative integer strings without floats or int overflow.
+     */
+    private static function compareUnsignedDecimalStrings(string $left, string $right): int
+    {
+        $lenCmp = strlen($left) <=> strlen($right);
+        if ($lenCmp !== 0) {
+            return $lenCmp;
+        }
+
+        return strcmp($left, $right);
+    }
+
+    /**
+     * @param  list<object>  $activeRevisions
+     * @return array<string, object>
+     */
+    private static function indexActiveRevisions(array $activeRevisions): array
+    {
+        $indexed = [];
+        foreach ($activeRevisions as $row) {
+            if (! property_exists($row, 'id') || ! is_string($row->id) || trim($row->id) === '') {
+                throw new InvalidArgumentException('Active bitemporal revision rows must expose a non-empty string [id].');
+            }
+            $indexed[Ref::normalizeId(trim($row->id))] = $row;
+        }
+
+        return $indexed;
+    }
+
+    /**
+     * @param  array<string, object>  $activeById
+     */
+    private static function deriveFundingModeFromRevisions(array $activeById): ?string
+    {
+        /** @var array<string, true> $modes */
+        $modes = [];
+        foreach ($activeById as $row) {
+            if (! property_exists($row, 'funding_mode') || ! is_string($row->funding_mode)) {
+                continue;
+            }
+            if ($row->funding_mode === FundingMode::None->value) {
+                continue;
+            }
+            $modes[$row->funding_mode] = true;
+        }
+
+        return $modes === [] ? null : self::deriveCommercialFundingMode($modes);
+    }
+
+    /**
+     * Derive Plane C commercial funding_mode from authoritative decision/revision FundingMode values.
+     *
+     * @param  array<string, true>  $observedModes
+     */
+    private static function deriveCommercialFundingMode(array $observedModes): string
+    {
+        $hasDirect = isset($observedModes[FundingMode::Direct->value]);
+        $hasSelfPay = isset($observedModes[FundingMode::SelfPay->value]);
+        $hasDelegated = isset($observedModes[FundingMode::Delegated->value]);
+
+        if ($hasDelegated || ($hasDirect && $hasSelfPay)) {
+            return 'hybrid_partner_sponsored';
+        }
+        if ($hasDirect) {
+            return 'direct';
+        }
+        if ($hasSelfPay) {
+            return 'self_pay';
+        }
+
+        throw new InvalidArgumentException('Unsupported commercial funding_mode combination in authoritative decisions.');
     }
 
     private static function assertFundingMode(string $fundingMode): void

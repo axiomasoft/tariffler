@@ -8,6 +8,7 @@ use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Seeder;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
+use Tariffler\Core\Catalog\BuiltinFeatureEvaluator;
 use Tariffler\Core\Catalog\SlotRegistry;
 use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Database\CentralConnection;
@@ -20,11 +21,11 @@ final class AccountingSlotsSeeder extends Seeder
 {
     public const int DEFINITION_VERSION = 1;
 
-    public const string HANDLER_ID = 'tariffler.builtin.slot';
+    public const string HANDLER_ID = BuiltinFeatureEvaluator::ID;
 
-    public const string HANDLER_VERSION = '1.0.0';
+    public const string HANDLER_VERSION = BuiltinFeatureEvaluator::VERSION;
 
-    public const string CONFIG_SCHEMA_VERSION = '1.0.0';
+    public const string CONFIG_SCHEMA_VERSION = '1';
 
     /**
      * Build deterministic feature rows for a given space UUID.
