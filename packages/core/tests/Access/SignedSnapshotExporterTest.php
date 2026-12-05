@@ -147,7 +147,9 @@ final class SignedSnapshotExporterTest extends TestCase
         $secretKey = sodium_crypto_sign_secretkey($keypair);
         $publicKey = sodium_crypto_sign_publickey($keypair);
 
-        $exporter = $this->makeExporter();
+        $exporter = $this->makeExporter(
+            static fn (): array => ['used_bytes' => '2147483648', 'max_storage_bytes' => '107374182400'],
+        );
         $spaceId = '01940000-0000-7000-8000-000000000001';
         $subject = new Ref('org', 'account', '01JEC9Q7K1M4N8P2R6S9T3V5WX');
         $issuedAt = new DateTimeImmutable('2026-12-03T18:00:00Z');
@@ -733,7 +735,55 @@ final class SignedSnapshotExporterTest extends TestCase
             activeRevisions: $activeRevisions,
         ), 'Caller-supplied storageGauge mismatching authoritative reader must fail closed.');
 
-        // 13. M7 (R2): Direct exportCommercialSnapshot with storageGauge missing max_storage_bytes MUST fail closed.
+        // 13. M7 (R2/R3): Direct exportCommercialSnapshot WITHOUT an authoritative StorageGauge reader
+        // MUST fail closed even when caller supplies self-consistent quotas and storageGauge.
+        $this->assertRejectsInvalidArgument(static fn () => $exporterWithoutGauge->exportCommercialSnapshot(
+            $spaceId,
+            $subject->beneficiary,
+            'trf_rev_0009',
+            9,
+            'direct',
+            ['app:accounting'],
+            $issuedAt,
+            $expiresAt,
+            ['max_storage_bytes' => '107374182400', 'monthly_ai_credits_minor' => '50000000'],
+            'svc-key-1',
+            $secretKey,
+            storageGauge: ['used_bytes' => '1024', 'max_storage_bytes' => '107374182400'],
+        ), 'Direct exportCommercialSnapshot without authoritative StorageGauge reader must fail closed.');
+
+        // 14. M7 (R3): Direct exportCommercialSnapshot WITH authoritative reader rejects caller-supplied
+        // storageGauge or quotas disagreeing with the authoritative StorageGauge reading.
+        $this->assertRejectsInvalidArgument(static fn () => $exporter->exportCommercialSnapshot(
+            $spaceId,
+            $subject->beneficiary,
+            'trf_rev_0009',
+            9,
+            'direct',
+            ['app:accounting'],
+            $issuedAt,
+            $expiresAt,
+            ['max_storage_bytes' => '107374182400', 'monthly_ai_credits_minor' => '50000000'],
+            'svc-key-1',
+            $secretKey,
+            storageGauge: ['used_bytes' => '999999', 'max_storage_bytes' => '107374182400'],
+        ), 'Direct exportCommercialSnapshot with mismatched caller storageGauge must fail closed.');
+
+        $this->assertRejectsInvalidArgument(static fn () => $exporter->exportCommercialSnapshot(
+            $spaceId,
+            $subject->beneficiary,
+            'trf_rev_0009',
+            9,
+            'direct',
+            ['app:accounting'],
+            $issuedAt,
+            $expiresAt,
+            ['max_storage_bytes' => '999999999999', 'monthly_ai_credits_minor' => '50000000'],
+            'svc-key-1',
+            $secretKey,
+        ), 'Direct exportCommercialSnapshot with forged max_storage_bytes must fail closed.');
+
+        // 15. M7 (R2): Direct exportCommercialSnapshot with storageGauge missing max_storage_bytes MUST fail closed.
         $this->assertRejectsInvalidArgument(static fn () => $exporter->exportCommercialSnapshot(
             $spaceId,
             $subject->beneficiary,
@@ -750,12 +800,104 @@ final class SignedSnapshotExporterTest extends TestCase
         ), 'Commercial snapshot with StorageGauge lacking max_storage_bytes must fail closed.');
     }
 
+    public function test_reads_authoritative_storage_gauge_from_catalog_store_standard_schema_without_subject_ref_column(): void
+    {
+        $pdo = new \PDO('sqlite::memory:');
+        $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+        // Exact production column layout: trf_pool_balances has NO subject_ref column.
+        $pdo->exec('CREATE TABLE trf_meters (space_id TEXT NOT NULL, id TEXT NOT NULL, meter_key TEXT NOT NULL, aggregation TEXT NOT NULL)');
+        $pdo->exec('CREATE TABLE trf_pools (space_id TEXT NOT NULL, id TEXT NOT NULL, pool_key TEXT NOT NULL, owner_ref TEXT NOT NULL, meter_id TEXT NOT NULL, mode TEXT NOT NULL)');
+        $pdo->exec('CREATE TABLE trf_pool_balances (space_id TEXT NOT NULL, pool_id TEXT NOT NULL, meter_id TEXT NOT NULL, mode TEXT NOT NULL, granted TEXT, held TEXT NOT NULL DEFAULT "0", used TEXT NOT NULL DEFAULT "0", expired TEXT NOT NULL DEFAULT "0")');
+        $pdo->exec('CREATE TABLE trf_gauge_samples (space_id TEXT NOT NULL, id TEXT NOT NULL, series_ref TEXT NOT NULL, meter_id TEXT NOT NULL, sample_key TEXT NOT NULL, revision INTEGER NOT NULL, predecessor_id TEXT, input_partition TEXT NOT NULL, source_seq TEXT NOT NULL, observation_seq TEXT NOT NULL, event_at TEXT NOT NULL, state TEXT NOT NULL, byte_level TEXT)');
+
+        $spaceId = '01940000-0000-7000-8000-000000000001';
+        $meterId = '01940000-0000-7000-8000-000000000010';
+        $poolId = '01940000-0000-7000-8000-000000000020';
+        $beneficiary = new Ref('org', 'account', 'acc-schema-1');
+        $beneficiaryKey = $beneficiary->key();
+
+        $pdo->prepare('INSERT INTO trf_meters (space_id, id, meter_key, aggregation) VALUES (?, ?, ?, ?)')
+            ->execute([$spaceId, $meterId, 'storage.bytes', 'storage_gauge']);
+        $pdo->prepare('INSERT INTO trf_pools (space_id, id, pool_key, owner_ref, meter_id, mode) VALUES (?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $poolId, 'pool:storage:acc-1', $beneficiaryKey, $meterId, 'capacity']);
+        $pdo->prepare('INSERT INTO trf_pool_balances (space_id, pool_id, meter_id, mode, granted, held, used, expired) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $poolId, $meterId, 'capacity', '214748364800', '0', '1000', '0']);
+        $pdo->prepare('INSERT INTO trf_gauge_samples (space_id, id, series_ref, meter_id, sample_key, revision, predecessor_id, input_partition, source_seq, observation_seq, event_at, state, byte_level) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, '01940000-0000-7000-8000-000000000030', $beneficiaryKey, $meterId, 's1', 1, null, 'p0', '1', '1', '2026-12-03T17:00:00Z', 'active', '8589934592']);
+
+        $executedSql = [];
+        $connection = new class($pdo, $executedSql) extends PostgresConnection
+        {
+            /** @param list<string> $log */
+            public function __construct(\PDO $pdo, public array &$log)
+            {
+                parent::__construct($pdo);
+            }
+
+            /**
+             * @param  array<array-key, mixed>  $bindings
+             * @param  array<array-key, mixed>  $fetchUsing
+             * @return list<stdClass>
+             */
+            public function select($query, $bindings = [], $useReadPdo = true, array $fetchUsing = []): array
+            {
+                $this->log[] = (string) $query;
+
+                return parent::select($query, $bindings, $useReadPdo, $fetchUsing);
+            }
+        };
+
+        $this->app['config']->set('tariffler.connection', 'pgsql_schema_test');
+        $this->app['db']->extend('pgsql_schema_test_driver', static fn (): PostgresConnection => $connection);
+        $this->app['config']->set('database.connections.pgsql_schema_test', ['driver' => 'pgsql_schema_test_driver']);
+
+        $catalog = new CatalogStore(new CommandJournal);
+        $extensions = $this->createStub(Extensions::class);
+        $decide = new DecideAccess(
+            new UnavailableAuthorityVerifier,
+            new AuthorityHeads,
+            $catalog,
+            new ResolveCoverage($extensions),
+            new HandlerRegistry($extensions),
+        );
+        // No injected storageGaugeReader — MUST read authoritatively from CatalogStore schema!
+        $exporter = new SignedSnapshotExporter($decide, catalog: $catalog);
+
+        $keypair = sodium_crypto_sign_keypair();
+        $secretKey = sodium_crypto_sign_secretkey($keypair);
+        $publicKey = sodium_crypto_sign_publickey($keypair);
+
+        $snapshot = $exporter->exportCommercialSnapshot(
+            spaceId: $spaceId,
+            subject: $beneficiary,
+            assignmentRevisionId: 'trf_rev_schema_1',
+            policyEpoch: 3,
+            fundingMode: 'direct',
+            activeSlots: ['app:accounting'],
+            issuedAt: new DateTimeImmutable('2026-12-03T18:00:00Z'),
+            expiresAt: new DateTimeImmutable('2027-01-03T18:00:00Z'),
+            quotas: ['monthly_ai_credits_minor' => '1000000'],
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+        );
+
+        self::assertTrue(SignedSnapshotExporter::verify($snapshot, $publicKey));
+        self::assertSame('214748364800', $snapshot->payload['quotas']['max_storage_bytes']);
+        self::assertSame('8589934592', $snapshot->payload['quotas']['storage_gauge']['used_bytes']);
+        self::assertNotEmpty($executedSql);
+        foreach ($executedSql as $sql) {
+            self::assertStringNotContainsString('subject_ref', $sql);
+        }
+    }
+
     public function test_enforces_required_commercial_quotas_and_strict_64bit_bounds(): void
     {
         $keypair = sodium_crypto_sign_keypair();
         $secretKey = sodium_crypto_sign_secretkey($keypair);
         $publicKey = sodium_crypto_sign_publickey($keypair);
-        $exporter = $this->makeExporter();
+        $exporter = $this->makeExporter(
+            static fn (): array => ['used_bytes' => '0', 'max_storage_bytes' => '107374182400'],
+        );
         $spaceId = '01940000-0000-7000-8000-000000000001';
         $subject = new Ref('org', 'account', 'acc-1');
         $issuedAt = new DateTimeImmutable('2026-12-03T18:00:00Z');
@@ -764,15 +906,31 @@ final class SignedSnapshotExporterTest extends TestCase
         $invalidQuotaCases = [
             'empty quotas' => [],
             'missing monthly_ai_credits_minor' => ['max_storage_bytes' => '107374182400'],
-            'missing max_storage_bytes' => ['monthly_ai_credits_minor' => '0'],
+            'mismatched max_storage_bytes' => ['max_storage_bytes' => '2048', 'monthly_ai_credits_minor' => '0'],
             'negative max_storage_bytes' => ['max_storage_bytes' => '-1', 'monthly_ai_credits_minor' => '0'],
-            'negative monthly_ai_credits_minor' => ['max_storage_bytes' => '1024', 'monthly_ai_credits_minor' => '-5'],
+            'negative monthly_ai_credits_minor' => ['max_storage_bytes' => '107374182400', 'monthly_ai_credits_minor' => '-5'],
             'leading zero malformed string' => ['max_storage_bytes' => '01024', 'monthly_ai_credits_minor' => '0'],
             'exceeds signed int64 max (2^63)' => ['max_storage_bytes' => '9223372036854775808', 'monthly_ai_credits_minor' => '0'],
             'exceeds unsigned uint64 max (2^64)' => ['max_storage_bytes' => '18446744073709551616', 'monthly_ai_credits_minor' => '0'],
             'numeric(38,0) far beyond 64-bit' => ['max_storage_bytes' => '99999999999999999999999999', 'monthly_ai_credits_minor' => '0'],
-            'ai credits exceeds signed int64 max' => ['max_storage_bytes' => '1024', 'monthly_ai_credits_minor' => '18446744073709551616'],
+            'ai credits exceeds signed int64 max' => ['max_storage_bytes' => '107374182400', 'monthly_ai_credits_minor' => '18446744073709551616'],
         ];
+
+        // Missing max_storage_bytes in both quotas and authoritative StorageGauge fails closed.
+        $exporterWithoutMaxStorage = $this->makeExporter(static fn (): array => ['used_bytes' => '0']);
+        $this->assertRejectsInvalidArgument(static fn () => $exporterWithoutMaxStorage->exportCommercialSnapshot(
+            $spaceId,
+            $subject,
+            'trf_rev_01JEC9R2T5V8W1X4Y7Z0A3B6C9',
+            1,
+            'direct',
+            ['app:accounting'],
+            $issuedAt,
+            $expiresAt,
+            ['monthly_ai_credits_minor' => '0'],
+            'svc-key-1',
+            $secretKey,
+        ), 'Expected commercial snapshot rejection when authoritative StorageGauge lacks max_storage_bytes.');
 
         foreach ($invalidQuotaCases as $label => $badQuotas) {
             $this->assertRejectsInvalidArgument(static fn () => $exporter->exportCommercialSnapshot(
@@ -846,7 +1004,9 @@ final class SignedSnapshotExporterTest extends TestCase
     {
         $keypair = sodium_crypto_sign_keypair();
         $secretKey = sodium_crypto_sign_secretkey($keypair);
-        $exporter = $this->makeExporter();
+        $exporter = $this->makeExporter(
+            static fn (): array => ['used_bytes' => '0', 'max_storage_bytes' => '107374182400'],
+        );
         $issuedAt = new DateTimeImmutable('2026-12-03T18:00:00Z');
         $expiresAt = new DateTimeImmutable('2027-01-03T18:00:00Z');
 
