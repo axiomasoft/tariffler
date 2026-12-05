@@ -914,6 +914,7 @@ final class SignedSnapshotExporterTest extends TestCase
         $pdo->exec('CREATE TABLE trf_pool_balances (space_id TEXT NOT NULL, pool_id TEXT NOT NULL, meter_id TEXT NOT NULL, mode TEXT NOT NULL, granted TEXT, held TEXT NOT NULL DEFAULT "0", used TEXT NOT NULL DEFAULT "0", expired TEXT NOT NULL DEFAULT "0")');
         $pdo->exec('CREATE TABLE trf_gauge_samples (space_id TEXT NOT NULL, id TEXT NOT NULL, series_ref TEXT NOT NULL, meter_id TEXT NOT NULL, sample_key TEXT NOT NULL, revision INTEGER NOT NULL, predecessor_id TEXT, input_partition TEXT NOT NULL, source_seq TEXT NOT NULL, observation_seq TEXT NOT NULL, event_at TEXT NOT NULL, state TEXT NOT NULL, byte_level TEXT)');
         $pdo->exec('CREATE TABLE trf_grants (space_id TEXT NOT NULL, id TEXT NOT NULL, pool_id TEXT NOT NULL, granted TEXT NOT NULL, held TEXT NOT NULL DEFAULT "0", used TEXT NOT NULL DEFAULT "0", expired TEXT NOT NULL DEFAULT "0", frozen TEXT NOT NULL DEFAULT "0", priority INTEGER NOT NULL DEFAULT 1, starts_at TEXT NOT NULL, expires_at TEXT, voided_at TEXT, created_at TEXT NOT NULL)');
+        $pdo->exec('CREATE TABLE trf_movements (space_id TEXT NOT NULL, effect_key TEXT NOT NULL, kind TEXT NOT NULL, pool_id TEXT, grant_id TEXT, delta_granted TEXT NOT NULL DEFAULT "0", delta_held TEXT NOT NULL DEFAULT "0", delta_used TEXT NOT NULL DEFAULT "0", delta_expired TEXT NOT NULL DEFAULT "0", delta_frozen TEXT NOT NULL DEFAULT "0", effective_at TEXT NOT NULL)');
 
         $spaceId = '01940000-0000-7000-8000-000000000001';
         $meterId = '01940000-0000-7000-8000-000000000010';
@@ -1056,6 +1057,7 @@ final class SignedSnapshotExporterTest extends TestCase
         $pdo->exec('CREATE TABLE trf_pool_balances (space_id TEXT NOT NULL, pool_id TEXT NOT NULL, meter_id TEXT NOT NULL, mode TEXT NOT NULL, granted TEXT, held TEXT NOT NULL DEFAULT "0", used TEXT NOT NULL DEFAULT "0", expired TEXT NOT NULL DEFAULT "0", frozen TEXT NOT NULL DEFAULT "0")');
         $pdo->exec('CREATE TABLE trf_gauge_samples (space_id TEXT NOT NULL, id TEXT NOT NULL, series_ref TEXT NOT NULL, meter_id TEXT NOT NULL, sample_key TEXT NOT NULL, revision INTEGER NOT NULL, predecessor_id TEXT, input_partition TEXT NOT NULL, source_seq TEXT NOT NULL, observation_seq TEXT NOT NULL, event_at TEXT NOT NULL, state TEXT NOT NULL, byte_level TEXT)');
         $pdo->exec('CREATE TABLE trf_grants (space_id TEXT NOT NULL, id TEXT NOT NULL, pool_id TEXT NOT NULL, granted TEXT NOT NULL, held TEXT NOT NULL DEFAULT "0", used TEXT NOT NULL DEFAULT "0", expired TEXT NOT NULL DEFAULT "0", frozen TEXT NOT NULL DEFAULT "0", priority INTEGER NOT NULL DEFAULT 1, starts_at TEXT NOT NULL, expires_at TEXT, voided_at TEXT, created_at TEXT NOT NULL)');
+        $pdo->exec('CREATE TABLE trf_movements (space_id TEXT NOT NULL, effect_key TEXT NOT NULL, kind TEXT NOT NULL, pool_id TEXT, grant_id TEXT, delta_granted TEXT NOT NULL DEFAULT "0", delta_held TEXT NOT NULL DEFAULT "0", delta_used TEXT NOT NULL DEFAULT "0", delta_expired TEXT NOT NULL DEFAULT "0", delta_frozen TEXT NOT NULL DEFAULT "0", effective_at TEXT NOT NULL)');
 
         $spaceId = '01940000-0000-7000-8000-000000000001';
         $storageMeterId = '01940000-0000-7000-8000-000000000010';
@@ -1136,11 +1138,19 @@ final class SignedSnapshotExporterTest extends TestCase
         // R5 #2: Grant of 100 with frozen = 40 (and 0 held/used/expired) MUST yield remaining_minor = 60.
         $pdo->prepare('INSERT INTO trf_grants VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
             ->execute([$spaceId, 'grant-ai-frozen', $aiPoolId, '100', '0', '0', '0', '40', 1, '2026-12-01T00:00:00.000000Z', null, null, '2026-12-01T00:00:00.000000Z']);
+        $pdo->prepare('INSERT INTO trf_movements VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'grant_issue:grant-ai-frozen', 'grant_issue', $aiPoolId, 'grant-ai-frozen', '100', '0', '0', '0', '0', '2026-12-01T00:00:00.000000Z']);
+        $pdo->prepare('INSERT INTO trf_movements VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'refund_freeze_prepare:frz-1', 'refund_freeze_prepare', $aiPoolId, 'grant-ai-frozen', '0', '0', '0', '0', '40', '2026-12-02T00:00:00.000000Z']);
         // R5 #2 + #3: Grant of 200 with held=10, used=20, expired=5, frozen=15 (remaining = 150) voided on 2026-12-04T00:00:00Z.
         // At 2026-12-03T18:00:00Z (voided_at > effectiveAt), it MUST be included (total limit=300, total remaining=210).
         // At 2026-12-04T00:00:00Z (voided_at <= effectiveAt), it MUST be excluded (total limit=100, total remaining=60).
         $pdo->prepare('INSERT INTO trf_grants VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
             ->execute([$spaceId, 'grant-ai-voided-later', $aiPoolId, '200', '10', '20', '5', '15', 2, '2026-12-01T00:00:00.000000Z', '2027-01-01T00:00:00.000000Z', '2026-12-04T00:00:00.000000Z', '2026-12-01T00:00:00.000000Z']);
+        $pdo->prepare('INSERT INTO trf_movements VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'grant_issue:grant-ai-voided-later', 'grant_issue', $aiPoolId, 'grant-ai-voided-later', '200', '0', '0', '0', '0', '2026-12-01T00:00:00.000000Z']);
+        $pdo->prepare('INSERT INTO trf_movements VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'usage:grant-ai-voided-later', 'record', $aiPoolId, 'grant-ai-voided-later', '0', '10', '20', '5', '15', '2026-12-02T00:00:00.000000Z']);
 
         // Historical export BEFORE voided_at: includes both grants, ignores sms_credits, subtracts frozen.
         $historicalSnapshot = $exporter->exportCommercialSnapshot(
@@ -1207,6 +1217,244 @@ final class SignedSnapshotExporterTest extends TestCase
             serviceKeyId: 'svc-key-1',
             secretKey: $secretKey,
         ), 'Snapshot claiming remaining_ai_credits_minor without subtracting frozen must fail closed.');
+    }
+
+    public function test_historical_finite_grant_snapshot_computes_frozen_and_remaining_from_movements_as_of_effective_at(): void
+    {
+        $pdo = new \PDO('sqlite::memory:');
+        $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+        $pdo->exec('CREATE TABLE trf_meters (space_id TEXT NOT NULL, id TEXT NOT NULL, meter_key TEXT NOT NULL, aggregation TEXT NOT NULL)');
+        $pdo->exec('CREATE TABLE trf_pools (space_id TEXT NOT NULL, id TEXT NOT NULL, pool_key TEXT NOT NULL, owner_ref TEXT NOT NULL, meter_id TEXT NOT NULL, mode TEXT NOT NULL)');
+        $pdo->exec('CREATE TABLE trf_pool_balances (space_id TEXT NOT NULL, pool_id TEXT NOT NULL, meter_id TEXT NOT NULL, mode TEXT NOT NULL, granted TEXT, held TEXT NOT NULL DEFAULT "0", used TEXT NOT NULL DEFAULT "0", expired TEXT NOT NULL DEFAULT "0", frozen TEXT NOT NULL DEFAULT "0")');
+        $pdo->exec('CREATE TABLE trf_gauge_samples (space_id TEXT NOT NULL, id TEXT NOT NULL, series_ref TEXT NOT NULL, meter_id TEXT NOT NULL, sample_key TEXT NOT NULL, revision INTEGER NOT NULL, predecessor_id TEXT, input_partition TEXT NOT NULL, source_seq TEXT NOT NULL, observation_seq TEXT NOT NULL, event_at TEXT NOT NULL, state TEXT NOT NULL, byte_level TEXT)');
+        $pdo->exec('CREATE TABLE trf_grants (space_id TEXT NOT NULL, id TEXT NOT NULL, pool_id TEXT NOT NULL, granted TEXT NOT NULL, held TEXT NOT NULL DEFAULT "0", used TEXT NOT NULL DEFAULT "0", expired TEXT NOT NULL DEFAULT "0", frozen TEXT NOT NULL DEFAULT "0", priority INTEGER NOT NULL DEFAULT 1, starts_at TEXT NOT NULL, expires_at TEXT, voided_at TEXT, created_at TEXT NOT NULL)');
+        $pdo->exec('CREATE TABLE trf_movements (space_id TEXT NOT NULL, effect_key TEXT NOT NULL, kind TEXT NOT NULL, pool_id TEXT, grant_id TEXT, delta_granted TEXT NOT NULL DEFAULT "0", delta_held TEXT NOT NULL DEFAULT "0", delta_used TEXT NOT NULL DEFAULT "0", delta_expired TEXT NOT NULL DEFAULT "0", delta_frozen TEXT NOT NULL DEFAULT "0", effective_at TEXT NOT NULL)');
+
+        $spaceId = '01940000-0000-7000-8000-000000000001';
+        $storageMeterId = '01940000-0000-7000-8000-000000000010';
+        $aiMeterId = '01940000-0000-7000-8000-000000000011';
+        $storagePoolId = '01940000-0000-7000-8000-000000000020';
+        $aiPoolId = '01940000-0000-7000-8000-000000000021';
+        $beneficiary = new Ref('org', 'account', 'acc-r6-1');
+        $beneficiaryKey = $beneficiary->key();
+
+        $pdo->prepare('INSERT INTO trf_meters VALUES (?, ?, ?, ?)')
+            ->execute([$spaceId, $storageMeterId, 'storage.bytes', 'storage_gauge']);
+        $pdo->prepare('INSERT INTO trf_meters VALUES (?, ?, ?, ?)')
+            ->execute([$spaceId, $aiMeterId, 'ai.credits', 'additive']);
+        $pdo->prepare('INSERT INTO trf_pools VALUES (?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $storagePoolId, 'pool:storage:r6', $beneficiaryKey, $storageMeterId, 'capacity']);
+        $pdo->prepare('INSERT INTO trf_pools VALUES (?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $aiPoolId, 'pool:ai:r6', $beneficiaryKey, $aiMeterId, 'finite_grants']);
+        $pdo->prepare('INSERT INTO trf_pool_balances VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $storagePoolId, $storageMeterId, 'capacity', '107374182400', '0', '0', '0', '0']);
+        $pdo->prepare('INSERT INTO trf_pool_balances VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, $aiPoolId, $aiMeterId, 'finite_grants', '100', '0', '0', '0', '40']);
+
+        // Single grant issued Dec 1 for 100; on Dec 2, 40 units are frozen (updating trf_grants.frozen = 40
+        // and appending a trf_movements row with delta_frozen = 40 at 2026-12-02T00:00:00.000000Z).
+        $pdo->prepare('INSERT INTO trf_grants VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'grant-ai-r6', $aiPoolId, '100', '0', '0', '0', '40', 1, '2026-12-01T00:00:00.000000Z', '2027-01-01T00:00:00.000000Z', null, '2026-12-01T00:00:00.000000Z']);
+        $pdo->prepare('INSERT INTO trf_movements VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'grant_issue:grant-ai-r6', 'grant_issue', $aiPoolId, 'grant-ai-r6', '100', '0', '0', '0', '0', '2026-12-01T00:00:00.000000Z']);
+        $pdo->prepare('INSERT INTO trf_movements VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'refund_freeze_prepare:frz-r6-1', 'refund_freeze_prepare', $aiPoolId, 'grant-ai-r6', '0', '0', '0', '0', '40', '2026-12-02T00:00:00.000000Z']);
+
+        $connection = new class($pdo) extends PostgresConnection
+        {
+            public function __construct(\PDO $pdo)
+            {
+                parent::__construct($pdo);
+            }
+        };
+
+        $this->app['config']->set('tariffler.connection', 'pgsql_r6_test');
+        $this->app['db']->extend('pgsql_r6_test_driver', static fn (): PostgresConnection => $connection);
+        $this->app['config']->set('database.connections.pgsql_r6_test', ['driver' => 'pgsql_r6_test_driver']);
+
+        $catalog = new CatalogStore(new CommandJournal);
+        $extensions = $this->createStub(Extensions::class);
+        $decide = new DecideAccess(
+            new UnavailableAuthorityVerifier,
+            new AuthorityHeads,
+            $catalog,
+            new ResolveCoverage($extensions),
+            new HandlerRegistry($extensions),
+        );
+        $exporter = new SignedSnapshotExporter($decide, catalog: $catalog);
+
+        $keypair = sodium_crypto_sign_keypair();
+        $secretKey = sodium_crypto_sign_secretkey($keypair);
+        $publicKey = sodium_crypto_sign_publickey($keypair);
+
+        // 1. Historical export for Dec 1 AFTER the Dec 2 freeze MUST sign remaining_minor = 100 (NOT 60).
+        $dec1Snapshot = $exporter->exportCommercialSnapshot(
+            spaceId: $spaceId,
+            subject: $beneficiary,
+            assignmentRevisionId: 'trf_rev_r6_1',
+            policyEpoch: 1,
+            fundingMode: 'direct',
+            activeSlots: ['app:accounting'],
+            issuedAt: new DateTimeImmutable('2026-12-01T12:00:00Z'),
+            expiresAt: new DateTimeImmutable('2027-01-01T12:00:00Z'),
+            quotas: [
+                'monthly_ai_credits_minor' => '100',
+                'remaining_ai_credits_minor' => '100',
+            ],
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+        );
+        self::assertTrue(SignedSnapshotExporter::verify($dec1Snapshot, $publicKey));
+        self::assertCount(1, $dec1Snapshot->payload['quotas']['finite_grants']);
+        self::assertSame('grant-ai-r6', $dec1Snapshot->payload['quotas']['finite_grants'][0]['grant_id']);
+        self::assertSame('100', $dec1Snapshot->payload['quotas']['finite_grants'][0]['limit_minor']);
+        self::assertSame('100', $dec1Snapshot->payload['quotas']['finite_grants'][0]['remaining_minor']);
+        self::assertSame('100', $dec1Snapshot->payload['quotas']['remaining_ai_credits_minor']);
+
+        // Claiming 60 (leaking Dec 2 freeze into Dec 1 snapshot) MUST fail closed.
+        $this->assertRejectsInvalidArgument(static fn () => $exporter->exportCommercialSnapshot(
+            spaceId: $spaceId,
+            subject: $beneficiary,
+            assignmentRevisionId: 'trf_rev_r6_1',
+            policyEpoch: 1,
+            fundingMode: 'direct',
+            activeSlots: ['app:accounting'],
+            issuedAt: new DateTimeImmutable('2026-12-01T12:00:00Z'),
+            expiresAt: new DateTimeImmutable('2027-01-01T12:00:00Z'),
+            quotas: [
+                'monthly_ai_credits_minor' => '100',
+                'remaining_ai_credits_minor' => '60',
+            ],
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+        ), 'Historical Dec 1 snapshot must not leak Dec 2 freeze into remaining_ai_credits_minor.');
+
+        // 2. Export on/after Dec 2 freeze MUST sign remaining_minor = 60.
+        $dec2Snapshot = $exporter->exportCommercialSnapshot(
+            spaceId: $spaceId,
+            subject: $beneficiary,
+            assignmentRevisionId: 'trf_rev_r6_1',
+            policyEpoch: 1,
+            fundingMode: 'direct',
+            activeSlots: ['app:accounting'],
+            issuedAt: new DateTimeImmutable('2026-12-02T00:00:00Z'),
+            expiresAt: new DateTimeImmutable('2027-01-02T00:00:00Z'),
+            quotas: [
+                'monthly_ai_credits_minor' => '100',
+                'remaining_ai_credits_minor' => '60',
+            ],
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+        );
+        self::assertTrue(SignedSnapshotExporter::verify($dec2Snapshot, $publicKey));
+        self::assertCount(1, $dec2Snapshot->payload['quotas']['finite_grants']);
+        self::assertSame('100', $dec2Snapshot->payload['quotas']['finite_grants'][0]['limit_minor']);
+        self::assertSame('60', $dec2Snapshot->payload['quotas']['finite_grants'][0]['remaining_minor']);
+        self::assertSame('60', $dec2Snapshot->payload['quotas']['remaining_ai_credits_minor']);
+
+        // 3. After freeze release on Dec 3 (live trf_grants.frozen = 0, delta_frozen = -40 on Dec 3):
+        //    Dec 2 historical snapshot MUST still report 60, while Dec 3 snapshot reports 100.
+        $pdo->prepare('UPDATE trf_grants SET frozen = ? WHERE space_id = ? AND id = ?')
+            ->execute(['0', $spaceId, 'grant-ai-r6']);
+        $pdo->prepare('INSERT INTO trf_movements VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'refund_freeze_release:frz-r6-1', 'refund_freeze_release', $aiPoolId, 'grant-ai-r6', '0', '0', '0', '0', '-40', '2026-12-03T00:00:00.000000Z']);
+
+        $dec2AfterRelease = $exporter->exportCommercialSnapshot(
+            spaceId: $spaceId,
+            subject: $beneficiary,
+            assignmentRevisionId: 'trf_rev_r6_1',
+            policyEpoch: 1,
+            fundingMode: 'direct',
+            activeSlots: ['app:accounting'],
+            issuedAt: new DateTimeImmutable('2026-12-02T12:00:00Z'),
+            expiresAt: new DateTimeImmutable('2027-01-02T12:00:00Z'),
+            quotas: [
+                'monthly_ai_credits_minor' => '100',
+                'remaining_ai_credits_minor' => '60',
+            ],
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+        );
+        self::assertSame('60', $dec2AfterRelease->payload['quotas']['finite_grants'][0]['remaining_minor']);
+
+        $dec3AfterRelease = $exporter->exportCommercialSnapshot(
+            spaceId: $spaceId,
+            subject: $beneficiary,
+            assignmentRevisionId: 'trf_rev_r6_1',
+            policyEpoch: 1,
+            fundingMode: 'direct',
+            activeSlots: ['app:accounting'],
+            issuedAt: new DateTimeImmutable('2026-12-03T12:00:00Z'),
+            expiresAt: new DateTimeImmutable('2027-01-03T12:00:00Z'),
+            quotas: [
+                'monthly_ai_credits_minor' => '100',
+                'remaining_ai_credits_minor' => '100',
+            ],
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+        );
+        self::assertSame('100', $dec3AfterRelease->payload['quotas']['finite_grants'][0]['remaining_minor']);
+
+        // 4. After future void on Dec 4 (trf_grants.expired = 100, voided_at = Dec 4, delta_expired = 100 on Dec 4):
+        //    Dec 1 historical snapshot STILL reports 100, Dec 2 STILL reports 60, and Dec 4 excludes the voided grant.
+        $pdo->prepare('UPDATE trf_grants SET expired = ?, voided_at = ? WHERE space_id = ? AND id = ?')
+            ->execute(['100', '2026-12-04T00:00:00.000000Z', $spaceId, 'grant-ai-r6']);
+        $pdo->prepare('INSERT INTO trf_movements VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            ->execute([$spaceId, 'grant_void:grant-ai-r6', 'grant_void', $aiPoolId, 'grant-ai-r6', '0', '0', '0', '100', '0', '2026-12-04T00:00:00.000000Z']);
+
+        $dec1AfterVoid = $exporter->exportCommercialSnapshot(
+            spaceId: $spaceId,
+            subject: $beneficiary,
+            assignmentRevisionId: 'trf_rev_r6_1',
+            policyEpoch: 1,
+            fundingMode: 'direct',
+            activeSlots: ['app:accounting'],
+            issuedAt: new DateTimeImmutable('2026-12-01T12:00:00Z'),
+            expiresAt: new DateTimeImmutable('2027-01-01T12:00:00Z'),
+            quotas: [
+                'monthly_ai_credits_minor' => '100',
+                'remaining_ai_credits_minor' => '100',
+            ],
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+        );
+        self::assertSame('100', $dec1AfterVoid->payload['quotas']['finite_grants'][0]['remaining_minor']);
+
+        $dec2AfterVoid = $exporter->exportCommercialSnapshot(
+            spaceId: $spaceId,
+            subject: $beneficiary,
+            assignmentRevisionId: 'trf_rev_r6_1',
+            policyEpoch: 1,
+            fundingMode: 'direct',
+            activeSlots: ['app:accounting'],
+            issuedAt: new DateTimeImmutable('2026-12-02T12:00:00Z'),
+            expiresAt: new DateTimeImmutable('2027-01-02T12:00:00Z'),
+            quotas: [
+                'monthly_ai_credits_minor' => '100',
+                'remaining_ai_credits_minor' => '60',
+            ],
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+        );
+        self::assertSame('60', $dec2AfterVoid->payload['quotas']['finite_grants'][0]['remaining_minor']);
+
+        $dec4AfterVoid = $exporter->exportCommercialSnapshot(
+            spaceId: $spaceId,
+            subject: $beneficiary,
+            assignmentRevisionId: 'trf_rev_r6_1',
+            policyEpoch: 1,
+            fundingMode: 'direct',
+            activeSlots: ['app:accounting'],
+            issuedAt: new DateTimeImmutable('2026-12-04T00:00:00Z'),
+            expiresAt: new DateTimeImmutable('2027-01-04T00:00:00Z'),
+            quotas: [
+                'monthly_ai_credits_minor' => '0',
+                'remaining_ai_credits_minor' => '0',
+            ],
+            serviceKeyId: 'svc-key-1',
+            secretKey: $secretKey,
+        );
+        self::assertSame([], $dec4AfterVoid->payload['quotas']['finite_grants']);
     }
 
     public function test_catalog_store_pool_resolution_uses_binding_at_filters_and_rejects_wrong_assignment_or_selector(): void

@@ -1052,16 +1052,131 @@ final readonly class SignedSnapshotExporter
                         ->get(['id', 'granted', 'held', 'used', 'expired', 'frozen'])
                         ->all();
 
+                    $grantIds = [];
+                    foreach ($grantRows as $row) {
+                        if (isset($row->id, $row->granted)) {
+                            $grantIds[] = $row->id;
+                        }
+                    }
+
+                    /** @var array<string, array{granted: string, held: string, used: string, expired: string, frozen: string, has_issuance: bool}> $movementsUpToByGrant */
+                    $movementsUpToByGrant = [];
+                    /** @var array<string, array{granted: string, held: string, used: string, expired: string, frozen: string}> $futureMovementsByGrant */
+                    $futureMovementsByGrant = [];
+
+                    if ($grantIds !== []) {
+                        /** @var list<object{grant_id?: string, kind?: string, delta_granted?: string|int|null, delta_held?: string|int|null, delta_used?: string|int|null, delta_expired?: string|int|null, delta_frozen?: string|int|null}> $movementsUpTo */
+                        $movementsUpTo = $db->table('trf_movements')
+                            ->where('space_id', $spaceId)
+                            ->where('pool_id', $pool->pool_id)
+                            ->whereIn('grant_id', $grantIds)
+                            ->where('effective_at', '<=', $effectiveAt)
+                            ->get(['grant_id', 'kind', 'delta_granted', 'delta_held', 'delta_used', 'delta_expired', 'delta_frozen'])
+                            ->all();
+
+                        foreach ($movementsUpTo as $movement) {
+                            if (! isset($movement->grant_id)) {
+                                continue;
+                            }
+                            $grantId = $movement->grant_id;
+                            $deltaGranted = self::normalizeMovementDelta($movement->delta_granted ?? null, 'finite_grants.delta_granted');
+                            $deltaHeld = self::normalizeMovementDelta($movement->delta_held ?? null, 'finite_grants.delta_held');
+                            $deltaUsed = self::normalizeMovementDelta($movement->delta_used ?? null, 'finite_grants.delta_used');
+                            $deltaExpired = self::normalizeMovementDelta($movement->delta_expired ?? null, 'finite_grants.delta_expired');
+                            $deltaFrozen = self::normalizeMovementDelta($movement->delta_frozen ?? null, 'finite_grants.delta_frozen');
+
+                            $acc = $movementsUpToByGrant[$grantId] ?? [
+                                'granted' => '0',
+                                'held' => '0',
+                                'used' => '0',
+                                'expired' => '0',
+                                'frozen' => '0',
+                                'has_issuance' => false,
+                            ];
+                            $acc['granted'] = self::addSignedDecimalStrings($acc['granted'], $deltaGranted, 'finite_grants.limit_minor');
+                            $acc['held'] = self::addSignedDecimalStrings($acc['held'], $deltaHeld, 'finite_grants.held');
+                            $acc['used'] = self::addSignedDecimalStrings($acc['used'], $deltaUsed, 'finite_grants.used_minor');
+                            $acc['expired'] = self::addSignedDecimalStrings($acc['expired'], $deltaExpired, 'finite_grants.expired');
+                            $acc['frozen'] = self::addSignedDecimalStrings($acc['frozen'], $deltaFrozen, 'finite_grants.frozen');
+                            if (in_array($movement->kind ?? null, ['grant_issue', 'transfer_in'], true)
+                                || (! str_starts_with($deltaGranted, '-') && $deltaGranted !== '0')) {
+                                $acc['has_issuance'] = true;
+                            }
+                            $movementsUpToByGrant[$grantId] = $acc;
+                        }
+
+                        $grantsWithoutIssuance = [];
+                        foreach ($grantIds as $grantId) {
+                            if (! ($movementsUpToByGrant[$grantId]['has_issuance'] ?? false)) {
+                                $grantsWithoutIssuance[] = $grantId;
+                            }
+                        }
+
+                        if ($grantsWithoutIssuance !== []) {
+                            /** @var list<object{grant_id?: string, delta_granted?: string|int|null, delta_held?: string|int|null, delta_used?: string|int|null, delta_expired?: string|int|null, delta_frozen?: string|int|null}> $futureMovements */
+                            $futureMovements = $db->table('trf_movements')
+                                ->where('space_id', $spaceId)
+                                ->where('pool_id', $pool->pool_id)
+                                ->whereIn('grant_id', $grantsWithoutIssuance)
+                                ->where('effective_at', '>', $effectiveAt)
+                                ->get(['grant_id', 'delta_granted', 'delta_held', 'delta_used', 'delta_expired', 'delta_frozen'])
+                                ->all();
+
+                            foreach ($futureMovements as $movement) {
+                                if (! isset($movement->grant_id)) {
+                                    continue;
+                                }
+                                $grantId = $movement->grant_id;
+                                $acc = $futureMovementsByGrant[$grantId] ?? [
+                                    'granted' => '0',
+                                    'held' => '0',
+                                    'used' => '0',
+                                    'expired' => '0',
+                                    'frozen' => '0',
+                                ];
+                                $acc['granted'] = self::addSignedDecimalStrings($acc['granted'], self::normalizeMovementDelta($movement->delta_granted ?? null, 'finite_grants.delta_granted'), 'finite_grants.limit_minor');
+                                $acc['held'] = self::addSignedDecimalStrings($acc['held'], self::normalizeMovementDelta($movement->delta_held ?? null, 'finite_grants.delta_held'), 'finite_grants.held');
+                                $acc['used'] = self::addSignedDecimalStrings($acc['used'], self::normalizeMovementDelta($movement->delta_used ?? null, 'finite_grants.delta_used'), 'finite_grants.used_minor');
+                                $acc['expired'] = self::addSignedDecimalStrings($acc['expired'], self::normalizeMovementDelta($movement->delta_expired ?? null, 'finite_grants.delta_expired'), 'finite_grants.expired');
+                                $acc['frozen'] = self::addSignedDecimalStrings($acc['frozen'], self::normalizeMovementDelta($movement->delta_frozen ?? null, 'finite_grants.delta_frozen'), 'finite_grants.frozen');
+                                $futureMovementsByGrant[$grantId] = $acc;
+                            }
+                        }
+                    }
+
                     $grants = [];
                     foreach ($grantRows as $row) {
                         if (! isset($row->id, $row->granted)) {
                             continue;
                         }
-                        self::assertInt64String($row->granted, 'finite_grants.limit_minor');
-                        $held = $row->held ?? '0';
-                        $used = $row->used ?? '0';
-                        $expired = $row->expired ?? '0';
-                        $frozen = $row->frozen ?? '0';
+
+                        if (($movementsUpToByGrant[$row->id]['has_issuance'] ?? false) === true) {
+                            $atEffective = $movementsUpToByGrant[$row->id];
+                            $granted = $atEffective['granted'];
+                            $held = $atEffective['held'];
+                            $used = $atEffective['used'];
+                            $expired = $atEffective['expired'];
+                            $frozen = $atEffective['frozen'];
+                        } else {
+                            $future = $futureMovementsByGrant[$row->id] ?? [
+                                'granted' => '0',
+                                'held' => '0',
+                                'used' => '0',
+                                'expired' => '0',
+                                'frozen' => '0',
+                            ];
+                            $granted = self::subtractSignedDecimalStrings($row->granted, $future['granted'], 'finite_grants.limit_minor');
+                            $held = self::subtractSignedDecimalStrings($row->held ?? '0', $future['held'], 'finite_grants.held');
+                            $used = self::subtractSignedDecimalStrings($row->used ?? '0', $future['used'], 'finite_grants.used_minor');
+                            $expired = self::subtractSignedDecimalStrings($row->expired ?? '0', $future['expired'], 'finite_grants.expired');
+                            $frozen = self::subtractSignedDecimalStrings($row->frozen ?? '0', $future['frozen'], 'finite_grants.frozen');
+                        }
+
+                        self::assertInt64String($granted, 'finite_grants.limit_minor');
+                        self::assertInt64String($held, 'finite_grants.held');
+                        self::assertInt64String($used, 'finite_grants.used_minor');
+                        self::assertInt64String($expired, 'finite_grants.expired');
+                        self::assertInt64String($frozen, 'finite_grants.frozen');
                         $consumed = self::addInt64Strings(
                             self::addInt64Strings(
                                 self::addInt64Strings($held, $used, 'finite_grants.used_minor'),
@@ -1071,10 +1186,10 @@ final readonly class SignedSnapshotExporter
                             $frozen,
                             'finite_grants.frozen',
                         );
-                        $remaining = self::subtractInt64Strings($row->granted, $consumed, 'finite_grants.remaining_minor');
+                        $remaining = self::subtractInt64Strings($granted, $consumed, 'finite_grants.remaining_minor');
                         $grants[] = [
                             'grant_id' => $row->id,
-                            'limit_minor' => $row->granted,
+                            'limit_minor' => $granted,
                             'remaining_minor' => $remaining,
                         ];
                     }
@@ -2103,6 +2218,101 @@ final readonly class SignedSnapshotExporter
         self::assertInt64String($left, $field);
         self::assertInt64String($right, $field);
 
+        $result = self::addUnsignedDecimalStrings($left, $right);
+        self::assertInt64String($result, $field);
+
+        return $result;
+    }
+
+    /**
+     * Exact base-10 subtraction of two canonical non-negative signed 64-bit integer strings (left >= right).
+     */
+    private static function subtractInt64Strings(string $left, string $right, string $field): string
+    {
+        self::assertInt64String($left, $field);
+        self::assertInt64String($right, $field);
+        if (self::compareUnsignedDecimalStrings($left, $right) < 0) {
+            throw new InvalidArgumentException("Commercial quota [$field] cannot be negative.");
+        }
+
+        $final = self::subtractUnsignedDecimalStrings($left, $right);
+        self::assertInt64String($final, $field);
+
+        return $final;
+    }
+
+    private static function normalizeMovementDelta(mixed $value, string $field): string
+    {
+        if ($value === null) {
+            return '0';
+        }
+        if (is_int($value)) {
+            $normalized = (string) $value;
+            self::assertSignedDecimalString($normalized, $field);
+
+            return $normalized;
+        }
+        if (is_string($value)) {
+            self::assertSignedDecimalString($value, $field);
+
+            return $value;
+        }
+
+        throw new InvalidArgumentException("Commercial quota movement [$field] must be a canonical integer string.");
+    }
+
+    private static function assertSignedDecimalString(string $value, string $field): void
+    {
+        if (preg_match('/\A(?:0|-?[1-9][0-9]*)\z/', $value) !== 1) {
+            throw new InvalidArgumentException("Commercial quota movement [$field] must be a canonical base-10 integer string.");
+        }
+    }
+
+    private static function addSignedDecimalStrings(string $left, string $right, string $field): string
+    {
+        self::assertSignedDecimalString($left, $field);
+        self::assertSignedDecimalString($right, $field);
+
+        $leftNeg = str_starts_with($left, '-');
+        $rightNeg = str_starts_with($right, '-');
+        $leftAbs = $leftNeg ? substr($left, 1) : $left;
+        $rightAbs = $rightNeg ? substr($right, 1) : $right;
+
+        if ($leftNeg === $rightNeg) {
+            $sumAbs = self::addUnsignedDecimalStrings($leftAbs, $rightAbs);
+
+            return ($leftNeg && $sumAbs !== '0') ? '-'.$sumAbs : $sumAbs;
+        }
+
+        $cmp = self::compareUnsignedDecimalStrings($leftAbs, $rightAbs);
+        if ($cmp === 0) {
+            return '0';
+        }
+        if ($cmp > 0) {
+            $diffAbs = self::subtractUnsignedDecimalStrings($leftAbs, $rightAbs);
+
+            return $leftNeg ? '-'.$diffAbs : $diffAbs;
+        }
+
+        $diffAbs = self::subtractUnsignedDecimalStrings($rightAbs, $leftAbs);
+
+        return $rightNeg ? '-'.$diffAbs : $diffAbs;
+    }
+
+    private static function subtractSignedDecimalStrings(string $left, string $right, string $field): string
+    {
+        self::assertSignedDecimalString($left, $field);
+        self::assertSignedDecimalString($right, $field);
+
+        $negatedRight = $right === '0'
+            ? '0'
+            : (str_starts_with($right, '-') ? substr($right, 1) : '-'.$right);
+
+        return self::addSignedDecimalStrings($left, $negatedRight, $field);
+    }
+
+    private static function addUnsignedDecimalStrings(string $left, string $right): string
+    {
         $i = strlen($left) - 1;
         $j = strlen($right) - 1;
         $carry = 0;
@@ -2122,22 +2332,13 @@ final readonly class SignedSnapshotExporter
             $carry = intdiv($sum, 10);
         }
 
-        self::assertInt64String($result, $field);
+        $trimmed = ltrim($result, '0');
 
-        return $result;
+        return $trimmed === '' ? '0' : $trimmed;
     }
 
-    /**
-     * Exact base-10 subtraction of two canonical non-negative signed 64-bit integer strings (left >= right).
-     */
-    private static function subtractInt64Strings(string $left, string $right, string $field): string
+    private static function subtractUnsignedDecimalStrings(string $left, string $right): string
     {
-        self::assertInt64String($left, $field);
-        self::assertInt64String($right, $field);
-        if (self::compareUnsignedDecimalStrings($left, $right) < 0) {
-            throw new InvalidArgumentException("Commercial quota [$field] cannot be negative.");
-        }
-
         $i = strlen($left) - 1;
         $j = strlen($right) - 1;
         $borrow = 0;
@@ -2157,10 +2358,8 @@ final readonly class SignedSnapshotExporter
         }
 
         $trimmed = ltrim($result, '0');
-        $final = $trimmed === '' ? '0' : $trimmed;
-        self::assertInt64String($final, $field);
 
-        return $final;
+        return $trimmed === '' ? '0' : $trimmed;
     }
 
     /**
