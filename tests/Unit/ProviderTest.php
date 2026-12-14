@@ -26,10 +26,7 @@ final class ProviderTest extends TestCase
         self::assertInstanceOf(TarifflerServiceProvider::class, $this->app->getProvider(TarifflerServiceProvider::class));
         self::assertArrayHasKey('connection', Config::array('tariffler'));
         self::assertContains('tariffler.core', array_column($this->app->make(PluginInspector::class)->describe(), 'id'));
-        self::assertArrayHasKey(
-            '2026_11_28_000000_create_trf_spaces_table',
-            $this->migrationFiles(),
-        );
+        self::assertSame([], $this->migrationFiles());
     }
 
     #[DataProvider('connectionEnvironment')]
@@ -65,7 +62,7 @@ final class ProviderTest extends TestCase
         Config::set('tariffler.connection', 'sqlite');
         Config::set('database.default', 'sqlite');
         Config::set('database.connections.sqlite.database', ':memory:');
-        $migration = require $this->migrationFiles()['2026_11_28_000000_create_trf_spaces_table'];
+        $migration = require dirname(__DIR__, 2).'/packages/core/database/migrations/2026_11_28_000000_create_trf_spaces_table.php';
 
         $this->expectException(LogicException::class);
         $this->expectExceptionMessage('Tariffler migrations require PostgreSQL.');

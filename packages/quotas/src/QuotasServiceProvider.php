@@ -40,8 +40,5 @@ final class QuotasServiceProvider extends ServiceProvider
         if ($this->app->runningInConsole()) {
             $this->commands([SweepReservationsCommand::class]);
         }
-        if (config('packman.schema.auto_load_migrations', true) === true) {
-            $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
-        }
     }
 }

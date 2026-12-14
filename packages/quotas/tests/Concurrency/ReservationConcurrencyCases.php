@@ -96,6 +96,8 @@ abstract class ReservationConcurrencyCases extends TestCase
         $this->fixture = Fixture::configure($this->app, $this->schema);
         $this->db = CentralConnection::database();
         $this->direct = CentralConnection::database(direct: true);
+        $this->app->make('migrator')->path(dirname(__DIR__, 3).'/core/database/migrations');
+        $this->app->make('migrator')->path(dirname(__DIR__, 2).'/database/migrations');
         self::assertSame(0, Artisan::call('migrate', ['--database' => 'pgsql::direct', '--force' => true]), Artisan::output());
         $this->start = CommandJournal::now($this->db)->modify('-1 day');
         $this->calendar = new FundingCalendar(Fixture::ref('calendar', 'utc'), 'v1', 'UTC');

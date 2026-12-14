@@ -99,6 +99,8 @@ final class UpstreamContractsPostgresTest extends TestCase
         Config::set('tariffler.authority.require_proof_for_read', false);
         Config::set('database.default', 'sqlite');
         $this->db = CentralConnection::database();
+        $this->app->make('migrator')->path(dirname(__DIR__, 2).'/packages/core/database/migrations');
+        $this->app->make('migrator')->path(dirname(__DIR__, 2).'/packages/quotas/database/migrations');
         self::assertSame(0, Artisan::call('migrate', ['--database' => 'pgsql::direct', '--force' => true]), Artisan::output());
         $this->start = CommandJournal::now($this->db)->modify('-1 day');
         $this->calendar = new FundingCalendar(new Ref('commerce', 'calendar', 'utc'), 'v1', 'UTC');

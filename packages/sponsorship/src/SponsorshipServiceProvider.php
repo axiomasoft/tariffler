@@ -18,10 +18,5 @@ final class SponsorshipServiceProvider extends ServiceProvider
         }
     }
 
-    public function boot(): void
-    {
-        if (config('packman.schema.auto_load_migrations', true) === true) {
-            $this->loadMigrationsFrom(__DIR__.'/../database/migrations');
-        }
-    }
+    public function boot(): void {}
 }

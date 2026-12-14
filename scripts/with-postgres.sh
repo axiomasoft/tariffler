@@ -3,7 +3,7 @@ set -euo pipefail
 
 unset DB_URL
 
-php -r 'if (PHP_VERSION_ID < 80600) { fwrite(STDERR, "PostgreSQL CI requires PHP 8.6+.\n"); exit(1); }'
+php -r 'if (PHP_VERSION_ID < 80400) { fwrite(STDERR, "PostgreSQL CI requires PHP 8.4+.\n"); exit(1); }'
 
 check_server() {
     php -r '
@@ -31,9 +31,10 @@ if [[ ! -v DOCKER_HOST && ! -v DOCKER_CONTEXT && ! -S /var/run/docker.sock &&
     $(docker context show) == default ]]; then
     export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/docker.sock"
 fi
+PG_IMAGE=${PG_IMAGE:-postgres:19-alpine}
 container=$(docker run --detach --rm --publish "$DB_HOST::5432" \
     --env POSTGRES_DB="$DB_DATABASE" --env POSTGRES_USER="$DB_USERNAME" \
-    --env POSTGRES_PASSWORD="$DB_PASSWORD" postgres:19-alpine)
+    --env POSTGRES_PASSWORD="$DB_PASSWORD" "$PG_IMAGE" -c max_connections=300)
 trap 'docker stop "$container" >/dev/null' EXIT
 binding=$(docker port "$container" 5432/tcp)
 export DB_PORT=${binding##*:}

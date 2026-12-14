@@ -79,6 +79,7 @@ final class CatalogPostgresTest extends TestCase
         $this->store = $this->app->make(CatalogStore::class);
         $this->database = $this->store->connection();
         $this->database->setTablePrefix(self::PREFIX);
+        $this->app->make(Migrator::class)->path(dirname(__DIR__, 2).'/database/migrations');
         $migrationDatabase = $this->app->make(Migrator::class)->resolveConnection($this->database->getName());
         self::assertInstanceOf(PostgresConnection::class, $migrationDatabase);
         $this->migrationDatabase = $migrationDatabase;

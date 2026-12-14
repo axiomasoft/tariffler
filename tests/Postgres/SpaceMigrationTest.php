@@ -35,6 +35,7 @@ final class SpaceMigrationTest extends TestCase
         Config::set('tariffler.connection', $configuredConnection);
         Config::set('database.default', 'sqlite');
 
+        $this->app->make('migrator')->path(dirname(__DIR__, 2).'/packages/core/database/migrations');
         $database = DB::connection($central);
         $schema = $database->getSchemaBuilder();
         $options = ['--database' => $central, '--force' => true];

@@ -79,7 +79,7 @@ final class S21MigrationGuardTest extends TestCase
         self::assertContains('axiomasoft/tariffler-sponsorship:central', $ids);
     }
 
-    public function test_default_auto_load_migrations_true_loads_all_three_package_migration_paths_for_standalone_bc(): void
+    public function test_default_config_never_auto_loads_package_migrations_after_paritone_cutover(): void
     {
         $app = new Application(dirname(__DIR__, 2));
         $app->instance('config', clone $this->app->make('config'));
@@ -105,8 +105,8 @@ final class S21MigrationGuardTest extends TestCase
         $migrator = $app->make('migrator');
         $paths = array_map(static fn (string $p): string => realpath($p) ?: $p, $migrator->paths());
 
-        self::assertContains(realpath(dirname(__DIR__, 2).'/packages/core/database/migrations'), $paths);
-        self::assertContains(realpath(dirname(__DIR__, 2).'/packages/quotas/database/migrations'), $paths);
-        self::assertContains(realpath(dirname(__DIR__, 2).'/packages/sponsorship/database/migrations'), $paths);
+        self::assertNotContains(realpath(dirname(__DIR__, 2).'/packages/core/database/migrations'), $paths);
+        self::assertNotContains(realpath(dirname(__DIR__, 2).'/packages/quotas/database/migrations'), $paths);
+        self::assertNotContains(realpath(dirname(__DIR__, 2).'/packages/sponsorship/database/migrations'), $paths);
     }
 }

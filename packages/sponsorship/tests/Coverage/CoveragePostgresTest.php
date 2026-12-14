@@ -69,6 +69,8 @@ final class CoveragePostgresTest extends TestCase
             $connection->setTablePrefix('sponsor_');
             $connection->selectOne("SELECT set_config('search_path', ?, false)", [$this->schema], false);
         }
+        $this->app->make('migrator')->path(dirname(__DIR__, 3).'/core/database/migrations');
+        $this->app->make('migrator')->path(dirname(__DIR__, 2).'/database/migrations');
         self::assertSame(0, Artisan::call('migrate', ['--database' => 'pgsql::direct', '--force' => true]), Artisan::output());
         foreach (['trf_pools', 'trf_consents', 'trf_reservations', 'trf_outbox'] as $table) {
             self::assertFalse($this->database->getSchemaBuilder()->hasTable($table));

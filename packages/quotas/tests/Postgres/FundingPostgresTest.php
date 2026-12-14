@@ -77,6 +77,8 @@ final class FundingPostgresTest extends TestCase
         Config::set('database.default', 'sqlite');
         Config::set('tariffler.connection', null);
         $this->db = CentralConnection::database();
+        $this->app->make('migrator')->path(dirname(__DIR__, 3).'/core/database/migrations');
+        $this->app->make('migrator')->path(dirname(__DIR__, 2).'/database/migrations');
         self::assertSame(0, Artisan::call('migrate', ['--database' => 'pgsql::direct', '--force' => true]), Artisan::output());
         $this->funding = $this->app->make(ConfigureFunding::class);
         $this->ledger = $this->app->make(GrantLedger::class);
