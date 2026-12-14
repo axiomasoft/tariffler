@@ -37,11 +37,14 @@ container=$(docker run --detach --rm --publish "$DB_HOST::5432" \
     --env POSTGRES_PASSWORD="$DB_PASSWORD" "$PG_IMAGE" -c max_connections=300)
 trap 'docker stop "$container" >/dev/null' EXIT
 binding=$(docker port "$container" 5432/tcp)
-export DB_PORT=${binding##*:}
+export DB_PORT=${binding##*:} TARIFFLER_PG_CONTAINER="$container"
 
 for ((attempt = 0; attempt < 30; attempt++)); do
     if docker exec "$container" pg_isready -h 127.0.0.1 -U "$DB_USERNAME" -d "$DB_DATABASE" >/dev/null; then
         check_server
+        docker exec "$container" psql -v ON_ERROR_STOP=1 -U "$DB_USERNAME" -d "$DB_DATABASE" \
+            -c "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ax_migrator') THEN CREATE ROLE ax_migrator LOGIN SUPERUSER PASSWORD '$DB_PASSWORD'; END IF; END \$\$" >/dev/null
+        export PARITONE_MIGRATOR_USER=ax_migrator PARITONE_MIGRATOR_PASSWORD="$DB_PASSWORD"
         "$@"
         exit
     fi

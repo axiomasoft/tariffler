@@ -92,6 +92,9 @@ final class QuotaFixture implements BillingRouteSupport
         $this->authority = new ConsumerAuthority($this->clock);
         $app->instance(AuthorityVerifier::class, $this->authority);
         $app->instance(BillingRouteSupport::class, $this);
+        if ($app instanceof \Illuminate\Container\Container) {
+            $app->forgetScopedInstances();
+        }
         $this->source = Fixture::ref('source', 'quota-worker');
         $this->evidence = Fixture::ref('evidence', 'e35-agreement');
         $this->calendar = new FundingCalendar(Fixture::ref('calendar', 'utc'), 'v1', 'UTC');

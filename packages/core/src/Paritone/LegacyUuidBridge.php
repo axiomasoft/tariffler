@@ -13,8 +13,8 @@ final class LegacyUuidBridge
 
     /** @var array<string, string> */
     public const array ENTITY_PREFIXES = [
-        'tenant' => 'ten_', 'reservation' => 'ail_', 'seat_allocation' => 'lse_',
-        'consent' => 'cns_', 'payer' => 'pyr_', 'organization' => 'org_', 'user' => 'usr_', 'instance' => 'inst_',
+        'tenant' => 'ten_', 'reservation' => 'ail_', 'seat_allocation' => 'lse_', 'consent' => 'cns_',
+        'payer' => 'pyr_', 'organization' => 'org_', 'user' => 'usr_', 'instance' => 'inst_',
     ];
 
     public static function toPrefixedUlid(string $entity, string $uuid): string
@@ -25,8 +25,7 @@ final class LegacyUuidBridge
             throw new InvalidArgumentException("Invalid canonical UUID: $uuid");
         }
         $bytes = (string) hex2bin(str_replace('-', '', $norm));
-        $bits = '';
-        for ($i = 0; $i < 16; $i++) {
+        for ($bits = '', $i = 0; $i < 16; $i++) {
             $bits .= str_pad(decbin(ord($bytes[$i])), 8, '0', STR_PAD_LEFT);
         }
         $ulid = self::CROCKFORD[(int) bindec(substr($bits, 0, 3))];
@@ -51,8 +50,7 @@ final class LegacyUuidBridge
         for ($i = 1; $i < 26; $i++) {
             $bits .= str_pad(decbin((int) strpos(self::CROCKFORD, $body[$i])), 5, '0', STR_PAD_LEFT);
         }
-        $hex = '';
-        for ($pos = 0; $pos < 128; $pos += 8) {
+        for ($hex = '', $pos = 0; $pos < 128; $pos += 8) {
             $hex .= sprintf('%02x', bindec(substr($bits, $pos, 8)));
         }
 

@@ -9,77 +9,88 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+struct Res(u128, String, Option<String>, String, i64, i64);
 
-struct Res {
-    amount: u128,
-    state: String,
-    attempt: Option<String>,
-    lease_until: String,
-    ver: i64,
-    fence: i64,
+fn s<'a>(v: &'a Json, k: &str) -> Result<&'a str> {
+    v[k].as_str().with_context(|| k.to_string())
 }
 
-fn parse_u128(v: &Json) -> Result<u128> {
-    let s = v.as_str().context("integer string")?;
-    ensure!(s == "0" || (!s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())));
-    Ok(s.parse()?)
+fn i(v: &Json, k: &str) -> Result<i64> {
+    v[k].as_i64().with_context(|| k.to_string())
+}
+
+fn u(v: &Json) -> Result<u128> {
+    let r = v.as_str().context("uint")?;
+    ensure!(r == "0" || (!r.starts_with('0') && r.bytes().all(|b| b.is_ascii_digit())));
+    Ok(r.parse()?)
 }
 
 fn add_seconds_utc(iso: &str, secs: i64) -> Result<String> {
-    ensure!(iso.len() == 20 && iso.ends_with('Z'));
-    let total = iso[11..13].parse::<i64>()? * 3600
-        + iso[14..16].parse::<i64>()? * 60
-        + iso[17..19].parse::<i64>()?
-        + secs;
-    ensure!((0..86400).contains(&total));
-    Ok(format!(
-        "{}T{:02}:{:02}:{:02}Z",
-        &iso[0..10],
-        total / 3600,
-        (total % 3600) / 60,
-        total % 60
-    ))
+    let b = iso.as_bytes();
+    ensure!(b.len() == 20 && [b[4], b[7], b[10], b[13], b[16], b[19]] == *b"--T::Z");
+    let p = |a, z| iso[a..z].parse::<i64>();
+    let (y, m, d) = (p(0, 4)?, p(5, 7)?, p(8, 10)?);
+    let y0 = y - i64::from(m <= 2);
+    let (era, yoe) = (y0.div_euclid(400), y0.rem_euclid(400));
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let total = days * 86_400 + p(11, 13)? * 3600 + p(14, 16)? * 60 + p(17, 19)? + secs;
+    let (z, rem) = (total.div_euclid(86_400) + 719_468, total.rem_euclid(86_400));
+    let (e2, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe2 = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy2 = doe - (365 * yoe2 + yoe2 / 4 - yoe2 / 100);
+    let mp = (5 * doy2 + 2) / 153;
+    let d2 = doy2 - (153 * mp + 2) / 5 + 1;
+    let m2 = mp + if mp < 10 { 3 } else { -9 };
+    let y2 = yoe2 + e2 * 400 + i64::from(m2 <= 2);
+    let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    Ok(format!("{y2:04}-{m2:02}-{d2:02}T{hh:02}:{mm:02}:{ss:02}Z"))
 }
 
-fn reject(results: &mut Vec<Json>, errors: &mut Vec<Json>, code: &str) {
-    results.push(json!("reject"));
-    errors.push(json!(code));
+fn reject(res: &mut Vec<Json>, errs: &mut Vec<Json>, code: &str) {
+    res.push(json!("reject"));
+    errs.push(json!(code));
 }
 
 fn run_behavior(path: &Path) -> Result<String> {
     let sc: Json = serde_json::from_slice(&std::fs::read(path)?)?;
     let (mut clock, seed, init) = (
-        sc["clock"].as_str().context("clock")?.to_string(),
-        sc["id_seed"].as_str().context("seed")?,
+        s(&sc, "clock")?.to_string(),
+        s(&sc, "id_seed")?,
         &sc["initialState"],
     );
-    let mut plan = init["active_plan"].as_str().context("plan")?.to_string();
-    let mut epoch = init["policy_epoch"].as_i64().context("epoch")?;
-    let (mut granted, mut held) = (parse_u128(&init["granted"])?, parse_u128(&init["held"])?);
-    let (used, expired, frozen) = (
-        parse_u128(&init["used"])?,
-        parse_u128(&init["expired"])?,
-        parse_u128(&init["frozen"])?,
+    let (mut plan, mut epoch) = (
+        s(init, "active_plan")?.to_string(),
+        i(init, "policy_epoch")?,
     );
+    let (mut granted, mut held) = (u(&init["granted"])?, u(&init["held"])?);
+    let (used, expired, frozen) = (u(&init["used"])?, u(&init["expired"])?, u(&init["frozen"])?);
     let (mut resv, mut journal) = (
         BTreeMap::<String, Res>::new(),
         BTreeMap::<String, String>::new(),
     );
+    if let Some(map) = init["reservations"].as_object() {
+        for (id, r) in map {
+            let att = r["attempt"].as_str().map(str::to_string);
+            let rec = Res(
+                u(&r["amount"])?,
+                s(r, "state")?.into(),
+                att,
+                s(r, "lease_until")?.into(),
+                i(r, "state_version")?,
+                i(r, "fence")?,
+            );
+            resv.insert(id.clone(), rec);
+        }
+    }
     let (mut results, mut events, mut errors, mut seq) = (vec![], vec![], vec![], 0u64);
 
     for cmd in sc["commands"].as_array().context("commands")? {
         let committed = held + used + expired + frozen;
-        match cmd["op"].as_str().context("op")? {
+        match s(cmd, "op")? {
             "reserve" => {
-                let (k, d, amt) = (
-                    cmd["op_key"].as_str().context("op_key")?,
-                    cmd["digest"].as_str().context("digest")?,
-                    parse_u128(&cmd["amount"])?,
-                );
-                let ls = cmd
-                    .get("lease_seconds")
-                    .and_then(Json::as_i64)
-                    .unwrap_or(30);
+                let (k, d, amt) = (s(cmd, "op_key")?, s(cmd, "digest")?, u(&cmd["amount"])?);
+                let ls = cmd["lease_seconds"].as_i64().unwrap_or(30);
                 if let Some(prev) = journal.get(k) {
                     if prev == d {
                         results.push(json!("noop"));
@@ -89,96 +100,77 @@ fn run_behavior(path: &Path) -> Result<String> {
                     continue;
                 }
                 if amt == 0 || amt > granted.saturating_sub(committed) {
-                    reject(
-                        &mut results,
-                        &mut errors,
-                        if amt == 0 {
-                            "INVALID_AMOUNT"
-                        } else {
-                            "INSUFFICIENT_QUOTA"
-                        },
-                    );
+                    let code = if amt == 0 {
+                        "INVALID_AMOUNT"
+                    } else {
+                        "INSUFFICIENT_QUOTA"
+                    };
+                    reject(&mut results, &mut errors, code);
                     continue;
                 }
                 seq += 1;
                 let (id, until) = (format!("{seed}-{seq}"), add_seconds_utc(&clock, ls)?);
                 held += amt;
-                resv.insert(
-                    id.clone(),
-                    Res {
-                        amount: amt,
-                        state: "held".into(),
-                        attempt: None,
-                        lease_until: until,
-                        ver: 1,
-                        fence: 1,
-                    },
-                );
+                resv.insert(id.clone(), Res(amt, "held".into(), None, until, 1, 1));
                 journal.insert(k.into(), d.into());
                 results.push(json!("succeeded"));
                 events.push(json!({"type":"reservation.held","reservation_id":id,"amount":amt.to_string(),"at":clock}));
             }
             "dispatch" => {
-                let (id, att, ver, fence) = (
-                    cmd["reservation_id"].as_str().context("id")?,
-                    cmd["attempt"].as_str().context("att")?,
-                    cmd["expected_state_version"].as_i64().context("ver")?,
-                    cmd["expected_fence"].as_i64().context("fence")?,
-                );
+                let (id, att) = (s(cmd, "reservation_id")?, s(cmd, "attempt")?);
+                let (ver, fence) = (i(cmd, "expected_state_version")?, i(cmd, "expected_fence")?);
+                let dls = cmd["dispatch_lease_seconds"].as_i64().unwrap_or(60);
                 let Some(r) = resv.get_mut(id) else {
                     reject(&mut results, &mut errors, "RESERVATION_NOT_FOUND");
                     continue;
                 };
-                if r.state != "held" || r.ver != ver || r.fence != fence {
+                if r.1 != "held" || r.4 != ver || r.5 != fence || clock >= r.3 {
                     reject(&mut results, &mut errors, "CAS_CONFLICT");
                     continue;
                 }
-                (r.state, r.attempt, r.ver, r.fence) = (
+                (r.1, r.2, r.3, r.4, r.5) = (
                     "dispatching".into(),
                     Some(att.into()),
-                    r.ver + 1,
-                    r.fence + 1,
+                    add_seconds_utc(&clock, dls)?,
+                    r.4 + 1,
+                    r.5 + 1,
                 );
                 results.push(json!("succeeded"));
                 events.push(json!({"type":"reservation.dispatching","reservation_id":id,"attempt":att,"at":clock}));
             }
             "sweep" => {
-                clock = cmd["now"].as_str().context("now")?.to_string();
+                clock = s(cmd, "now")?.to_string();
                 for (id, r) in &mut resv {
-                    if r.lease_until > clock || !matches!(r.state.as_str(), "held" | "dispatching")
-                    {
+                    if r.3 > clock || !matches!(r.1.as_str(), "held" | "dispatching") {
                         continue;
                     }
-                    let is_held = r.state == "held";
+                    let is_held = r.1 == "held";
                     let next = if is_held {
                         "expired"
                     } else {
                         "pending_reconciliation"
                     };
                     if is_held {
-                        held -= r.amount;
+                        held -= r.0;
                     }
-                    (r.state, r.ver, r.fence) = (next.into(), r.ver + 1, r.fence + 1);
-                    events.push(json!({"type":format!("reservation.{next}"),"reservation_id":id,"amount":r.amount.to_string(),"at":clock}));
+                    (r.1, r.4, r.5) = (next.into(), r.4 + 1, r.5 + 1);
+                    events.push(json!({"type":format!("reservation.{next}"),"reservation_id":id,"amount":r.0.to_string(),"at":clock}));
                 }
                 results.push(json!("succeeded"));
             }
             "switch_plan" => {
                 let (target, limit, exp) = (
-                    cmd["target_plan"].as_str().context("target")?,
-                    parse_u128(&cmd["new_limit_minor"])?,
-                    cmd["expected_epoch"].as_i64().context("exp")?,
+                    s(cmd, "target_plan")?,
+                    u(&cmd["new_limit_minor"])?,
+                    i(cmd, "expected_epoch")?,
                 );
                 if exp != epoch || limit < committed {
-                    reject(
-                        &mut results,
-                        &mut errors,
-                        if exp != epoch {
-                            "STALE_POLICY_EPOCH"
-                        } else {
-                            "LIMIT_BELOW_COMMITTED"
-                        },
-                    );
+                    let code = if exp != epoch {
+                        "STALE_POLICY_EPOCH"
+                    } else {
+                        "LIMIT_BELOW_COMMITTED"
+                    };
+                    reject(&mut results, &mut errors, code);
                     continue;
                 }
                 (epoch, plan, granted) = (epoch + 1, target.into(), limit);
@@ -188,26 +180,38 @@ fn run_behavior(path: &Path) -> Result<String> {
             other => bail!("unknown op: {other}"),
         }
     }
-    let mut rm = Map::new();
-    for (id, r) in resv {
-        rm.insert(id, json!({"amount":r.amount.to_string(),"state":r.state,"attempt":r.attempt,"lease_until":r.lease_until,"state_version":r.ver,"fence":r.fence}));
-    }
+    let rm: Map<String, Json> = resv
+        .into_iter()
+        .map(|(id, r)| (id, json!({"amount":r.0.to_string(),"state":r.1,"attempt":r.2,"lease_until":r.3,"state_version":r.4,"fence":r.5})))
+        .collect();
     let out = json!({"state":{"active_plan":plan,"policy_epoch":epoch,"granted":granted.to_string(),"held":held.to_string(),"used":used.to_string(),"expired":expired.to_string(),"frozen":frozen.to_string(),"reservations":rm},"results":results,"events":events,"errors":errors});
     Ok(serde_json_canonicalizer::to_string(&out)?)
 }
 
 fn run_bridge(entity: &str, uuid: &str) -> Result<String> {
-    let prefix = match entity {
-        "tenant" => "ten_",
-        "reservation" => "ail_",
-        "seat_allocation" => "lse_",
-        "consent" => "cns_",
-        "payer" => "pyr_",
-        "organization" => "org_",
-        "user" => "usr_",
-        "instance" => "inst_",
-        _ => bail!("unknown entity: {entity}"),
+    const MAP: &[(&str, &str)] = &[
+        ("tenant", "ten_"),
+        ("reservation", "ail_"),
+        ("seat_allocation", "lse_"),
+        ("consent", "cns_"),
+        ("payer", "pyr_"),
+        ("organization", "org_"),
+        ("user", "usr_"),
+        ("instance", "inst_"),
+    ];
+    let prefix = MAP.iter().find(|(k, _)| *k == entity).context("entity")?.1;
+    let b = uuid.as_bytes();
+    let ok = |(k, c): (usize, &u8)| {
+        if matches!(k, 8 | 13 | 18 | 23) {
+            *c == b'-'
+        } else {
+            c.is_ascii_hexdigit()
+        }
     };
+    ensure!(
+        b.len() == 36 && b.iter().enumerate().all(ok),
+        "invalid uuid"
+    );
     let raw = hex::decode(uuid.replace('-', ""))?;
     let mut val = u128::from_be_bytes(raw.try_into().map_err(|_| anyhow::anyhow!("16 bytes"))?);
     let mut chars = [0u8; 26];
@@ -217,27 +221,15 @@ fn run_bridge(entity: &str, uuid: &str) -> Result<String> {
     }
     let ulid = format!("{prefix}{}", std::str::from_utf8(&chars)?);
     let parsed = PrefixedUlid::parse(&ulid).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let body = parsed.as_str().strip_prefix(prefix).context("prefix")?;
     let mut dec = 0u128;
-    for b in parsed
-        .as_str()
-        .strip_prefix(prefix)
-        .context("prefix")?
-        .bytes()
-    {
-        dec = (dec << 5) | CROCKFORD.iter().position(|&c| c == b).context("c32")? as u128;
+    for ch in body.bytes() {
+        dec = (dec << 5) | CROCKFORD.iter().position(|&c| c == ch).context("c32")? as u128;
     }
     let h = hex::encode(dec.to_be_bytes());
-    let round = format!(
-        "{}-{}-{}-{}-{}",
-        &h[0..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..32]
-    );
-    Ok(serde_json_canonicalizer::to_string(
-        &json!({"ulid":ulid,"uuid":round}),
-    )?)
+    let (a, b, c, d, e) = (&h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]);
+    let out = json!({"ulid": ulid, "uuid": format!("{a}-{b}-{c}-{d}-{e}")});
+    Ok(serde_json_canonicalizer::to_string(&out)?)
 }
 
 #[tokio::main]
@@ -246,9 +238,8 @@ async fn main() -> Result<()> {
     match a.get(1).map(String::as_str) {
         Some("migrate") => {
             ensure!(a.len() == 5);
-            let applied = Plan::load(&std::fs::read_to_string(&a[2])?, Path::new(&a[3]))?
-                .apply_pg(&a[4])
-                .await?;
+            let plan = Plan::load(&std::fs::read_to_string(&a[2])?, Path::new(&a[3]))?;
+            let applied = plan.apply_pg(&a[4]).await?;
             let mut db = PgConnection::connect(&a[4]).await?;
             let ver: i32 = query_scalar("SELECT current_setting('server_version_num')::int")
                 .fetch_one(&mut db)
@@ -257,12 +248,8 @@ async fn main() -> Result<()> {
             let fp: String = query_scalar("SELECT ax_schema_fingerprint('public', ARRAY['trf_'])")
                 .fetch_one(&mut db)
                 .await?;
-            println!(
-                "{}",
-                serde_json_canonicalizer::to_string(
-                    &json!({"applied":applied,"fingerprint":fp,"server_version_num":ver})
-                )?
-            );
+            let out = json!({"applied": applied, "fingerprint": fp, "server_version_num": ver});
+            println!("{}", serde_json_canonicalizer::to_string(&out)?);
         }
         Some("behavior") => println!("{}", run_behavior(Path::new(a.get(2).context("path")?))?),
         Some("bridge") => println!(

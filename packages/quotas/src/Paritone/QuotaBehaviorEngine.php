@@ -18,26 +18,19 @@ final class QuotaBehaviorEngine
      */
     public static function run(array $scenario): array
     {
-        $clock = self::str($scenario['clock'] ?? null);
-        $seed = self::str($scenario['id_seed'] ?? null);
+        [$clock, $seed] = [self::str($scenario['clock'] ?? null), self::str($scenario['id_seed'] ?? null)];
         /** @var array<string, mixed> $init */
         $init = is_array($scenario['initialState'] ?? null) ? $scenario['initialState'] : throw new InvalidArgumentException('Missing initialState.');
         $state = [
-            'active_plan' => self::str($init['active_plan'] ?? null),
-            'policy_epoch' => self::intVal($init['policy_epoch'] ?? null),
-            'granted' => self::num($init['granted'] ?? null),
-            'held' => self::num($init['held'] ?? null),
-            'used' => self::num($init['used'] ?? null),
-            'expired' => self::num($init['expired'] ?? null),
-            'frozen' => self::num($init['frozen'] ?? null),
-            'reservations' => is_array($init['reservations'] ?? null) ? $init['reservations'] : [],
+            'active_plan' => self::str($init['active_plan'] ?? null), 'policy_epoch' => self::intVal($init['policy_epoch'] ?? null),
+            'granted' => self::num($init['granted'] ?? null), 'held' => self::num($init['held'] ?? null),
+            'used' => self::num($init['used'] ?? null), 'expired' => self::num($init['expired'] ?? null),
+            'frozen' => self::num($init['frozen'] ?? null), 'reservations' => is_array($init['reservations'] ?? null) ? $init['reservations'] : [],
         ];
         /** @var list<array<string, mixed>> $commands */
         $commands = is_array($scenario['commands'] ?? null) ? $scenario['commands'] : throw new InvalidArgumentException('Missing commands.');
         /** @var array<string, string> $journal */
-        $journal = [];
-        $results = $events = $errors = [];
-        $seq = 0;
+        [$journal, $results, $events, $errors, $seq] = [[], [], [], [], 0];
 
         foreach ($commands as $cmd) {
             $op = self::str($cmd['op'] ?? null);
@@ -49,35 +42,35 @@ final class QuotaBehaviorEngine
                     if ($journal[$opKey] !== $digest) {
                         $errors[] = 'IDEMPOTENCY_CONFLICT';
                     }
+
                     continue;
                 }
                 if (bccomp($amount, '0', 0) <= 0 || bccomp($amount, bcsub($state['granted'], $committed, 0), 0) > 0) {
-                    $results[] = 'reject';
-                    $errors[] = bccomp($amount, '0', 0) <= 0 ? 'INVALID_AMOUNT' : 'INSUFFICIENT_QUOTA';
+                    [$results[], $errors[]] = ['reject', bccomp($amount, '0', 0) <= 0 ? 'INVALID_AMOUNT' : 'INSUFFICIENT_QUOTA'];
+
                     continue;
                 }
                 $id = $seed.'-'.(++$seq);
-                $leaseUntil = (new DateTimeImmutable($clock, new DateTimeZone('UTC')))->modify("+{$leaseS} seconds")->format('Y-m-d\TH:i:s\Z');
                 $state['held'] = bcadd($state['held'], $amount, 0);
-                $state['reservations'][$id] = ['amount' => $amount, 'state' => ReservationState::Held->value, 'attempt' => null, 'lease_until' => $leaseUntil, 'state_version' => 1, 'fence' => 1];
+                $state['reservations'][$id] = ['amount' => $amount, 'state' => ReservationState::Held->value, 'attempt' => null, 'lease_until' => self::addSec($clock, $leaseS), 'state_version' => 1, 'fence' => 1];
                 $journal[$opKey] = $digest;
                 $results[] = 'succeeded';
                 $events[] = ['type' => 'reservation.held', 'reservation_id' => $id, 'amount' => $amount, 'at' => $clock];
             } elseif ($op === 'dispatch') {
-                [$id, $attempt, $ver, $fence] = [self::str($cmd['reservation_id'] ?? null), self::str($cmd['attempt'] ?? null), self::intVal($cmd['expected_state_version'] ?? null), self::intVal($cmd['expected_fence'] ?? null)];
+                [$id, $attempt, $ver, $fence, $leaseS] = [self::str($cmd['reservation_id'] ?? null), self::str($cmd['attempt'] ?? null), self::intVal($cmd['expected_state_version'] ?? null), self::intVal($cmd['expected_fence'] ?? null), self::intVal($cmd['dispatch_lease_seconds'] ?? 60)];
                 if (! isset($state['reservations'][$id]) || ! is_array($state['reservations'][$id])) {
-                    $results[] = 'reject';
-                    $errors[] = 'RESERVATION_NOT_FOUND';
+                    [$results[], $errors[]] = ['reject', 'RESERVATION_NOT_FOUND'];
+
                     continue;
                 }
                 /** @var array{amount: numeric-string, state: string, attempt: ?string, lease_until: string, state_version: int, fence: int} $res */
                 $res = $state['reservations'][$id];
-                if ($res['state'] !== ReservationState::Held->value || $res['state_version'] !== $ver || $res['fence'] !== $fence) {
-                    $results[] = 'reject';
-                    $errors[] = 'CAS_CONFLICT';
+                if ($res['state'] !== ReservationState::Held->value || $res['state_version'] !== $ver || $res['fence'] !== $fence || $clock >= $res['lease_until']) {
+                    [$results[], $errors[]] = ['reject', 'CAS_CONFLICT'];
+
                     continue;
                 }
-                $state['reservations'][$id] = ['state' => ReservationState::Dispatching->value, 'attempt' => $attempt, 'state_version' => $res['state_version'] + 1, 'fence' => $res['fence'] + 1] + $res;
+                $state['reservations'][$id] = ['state' => ReservationState::Dispatching->value, 'attempt' => $attempt, 'lease_until' => self::addSec($clock, $leaseS), 'state_version' => $res['state_version'] + 1, 'fence' => $res['fence'] + 1] + $res;
                 $results[] = 'succeeded';
                 $events[] = ['type' => 'reservation.dispatching', 'reservation_id' => $id, 'attempt' => $attempt, 'at' => $clock];
             } elseif ($op === 'sweep') {
@@ -103,14 +96,11 @@ final class QuotaBehaviorEngine
             } elseif ($op === 'switch_plan') {
                 [$target, $limit, $exp] = [self::str($cmd['target_plan'] ?? null), self::num($cmd['new_limit_minor'] ?? null), self::intVal($cmd['expected_epoch'] ?? null)];
                 if ($exp !== $state['policy_epoch'] || bccomp($limit, $committed, 0) < 0) {
-                    $results[] = 'reject';
-                    $errors[] = $exp !== $state['policy_epoch'] ? 'STALE_POLICY_EPOCH' : 'LIMIT_BELOW_COMMITTED';
+                    [$results[], $errors[]] = ['reject', $exp !== $state['policy_epoch'] ? 'STALE_POLICY_EPOCH' : 'LIMIT_BELOW_COMMITTED'];
+
                     continue;
                 }
-                $state['policy_epoch']++;
-                $state['active_plan'] = $target;
-                $state['granted'] = $limit;
-                $results[] = 'succeeded';
+                [$state['policy_epoch'], $state['active_plan'], $state['granted'], $results[]] = [$state['policy_epoch'] + 1, $target, $limit, 'succeeded'];
                 $events[] = ['type' => 'assignment.plan_switched', 'plan' => $target, 'policy_epoch' => $state['policy_epoch'], 'at' => $clock];
             } else {
                 throw new InvalidArgumentException("Unknown behavior command: $op");
@@ -119,6 +109,11 @@ final class QuotaBehaviorEngine
         ksort($state['reservations']);
 
         return ['state' => $state, 'results' => $results, 'events' => $events, 'errors' => $errors];
+    }
+
+    private static function addSec(string $iso, int $secs): string
+    {
+        return (new DateTimeImmutable($iso, new DateTimeZone('UTC')))->modify("+{$secs} seconds")->format('Y-m-d\TH:i:s\Z');
     }
 
     private static function str(mixed $v): string
@@ -134,7 +129,6 @@ final class QuotaBehaviorEngine
     /** @return numeric-string */
     private static function num(mixed $v): string
     {
-        return is_string($v) && is_numeric($v) && preg_match('/^(0|[1-9][0-9]*)$/D', $v) === 1
-            ? $v : throw new InvalidArgumentException('Expected canonical unsigned integer string.');
+        return is_string($v) && is_numeric($v) && preg_match('/^(0|[1-9][0-9]*)$/D', $v) === 1 ? $v : throw new InvalidArgumentException('Expected unsigned integer string.');
     }
 }

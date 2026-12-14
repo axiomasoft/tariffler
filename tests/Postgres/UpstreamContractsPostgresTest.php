@@ -395,12 +395,12 @@ final class UpstreamContractsPostgresTest extends TestCase
             $chain->delete();
             $this->db->transaction(fn () => $migration->up());
         });
-        $primary = $chain->sole();
+        $primary = (clone $chain)->sole();
         self::assertSame([$pool, 1, 'primary_included', 'limit'], [$primary->pool_id, $primary->rank, $primary->role, $primary->sublimit_key]);
 
         $row = ['space_id' => self::SPACE, 'binding_id' => $binding, 'rank' => 2, 'pool_id' => $topup, 'role' => 'secondary_topup'];
         foreach ([
-            ['23514', fn () => $chain->delete()],
+            ['23514', fn () => (clone $chain)->delete()],
             ['23514', fn () => $this->db->table('trf_pool_binding_pools')->insert(array_replace($row, ['role' => 'primary_included']))],
             ['23503', fn () => $this->db->table('trf_pool_binding_pools')->insert(array_replace($row, ['space_id' => (string) Str::uuid(), 'meter_id' => $meter]))],
         ] as [$state, $invalid]) {
@@ -410,10 +410,10 @@ final class UpstreamContractsPostgresTest extends TestCase
             } catch (\PDOException $e) {
                 self::assertTrue(CommandJournal::hasSqlState($e, $state), $e->getMessage());
             }
-            self::assertSame($pool, $chain->sole()->pool_id);
+            self::assertSame($pool, (clone $chain)->sole()->pool_id);
         }
         $this->db->transaction(function () use ($chain, $row, $pool): void {
-            $chain->delete();
+            (clone $chain)->delete();
             $this->db->table('trf_pool_binding_pools')->insert([
                 array_replace($row, ['rank' => 1, 'role' => 'primary_included']),
                 array_replace($row, ['pool_id' => $pool]),

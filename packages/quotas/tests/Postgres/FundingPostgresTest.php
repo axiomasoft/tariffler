@@ -182,10 +182,12 @@ final class FundingPostgresTest extends TestCase
         $receipt = $this->transfer('T', $donor, $recipient, '30', $at);
         $locks = array_values(array_filter($this->db->getQueryLog(), static fn (array $q): bool => str_contains($q['query'], 'for no key update')));
         $this->db->disableQueryLog();
-        self::assertStringContainsString('from "e31_trf_pool_balances"', $locks[0]['query']);
-        self::assertStringContainsString('order by "pool_id" asc for no key update', $locks[0]['query']);
-        self::assertStringContainsString('from "e31_trf_grants"', $locks[1]['query']);
-        self::assertStringContainsString('order by "id" asc for no key update', $locks[1]['query']);
+        self::assertStringContainsString('from "e31_trf_pools"', $locks[0]['query']);
+        self::assertStringContainsString('order by "id" asc for no key update', $locks[0]['query']);
+        self::assertStringContainsString('from "e31_trf_pool_balances"', $locks[1]['query']);
+        self::assertStringContainsString('order by "pool_id" asc for no key update', $locks[1]['query']);
+        self::assertStringContainsString('from "e31_trf_grants"', $locks[2]['query']);
+        self::assertStringContainsString('order by "id" asc for no key update', $locks[2]['query']);
         $replay = $this->transfer('T', $donor, $recipient, '30', $at);
         self::assertTrue($replay->replayed);
         self::assertSame($receipt->resultBody, $replay->resultBody);

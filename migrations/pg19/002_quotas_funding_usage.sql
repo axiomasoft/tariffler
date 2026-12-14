@@ -127,7 +127,7 @@ CREATE CONSTRAINT TRIGGER trf_movements_balanced AFTER INSERT ON trf_movements D
 CREATE FUNCTION trf_check_usage_split() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE fact_revision uuid; fact_quantity numeric; allocated numeric;
 BEGIN
-  fact_revision := CASE WHEN TG_ARGV[0] = 'revision' THEN NEW.id ELSE NEW.usage_revision_id END;
+  IF TG_ARGV[0] = 'revision' THEN fact_revision := NEW.id; ELSE fact_revision := NEW.usage_revision_id; END IF;
   SELECT quantity INTO STRICT fact_quantity FROM trf_usage_revisions WHERE space_id = NEW.space_id AND id = fact_revision;
   SELECT coalesce(sum(quantity), 0) INTO allocated FROM trf_usage_allocations WHERE space_id = NEW.space_id AND usage_revision_id = fact_revision;
   IF allocated <> fact_quantity THEN RAISE EXCEPTION 'Tariffler usage allocation must equal the full fact quantity' USING ERRCODE = '23514'; END IF;
