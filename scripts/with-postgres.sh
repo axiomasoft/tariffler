@@ -32,7 +32,17 @@ if [[ ! -v DOCKER_HOST && ! -v DOCKER_CONTEXT && ! -S /var/run/docker.sock &&
     export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/docker.sock"
 fi
 PG_IMAGE=${PG_IMAGE:-postgres:19-alpine}
-container=$(docker run --detach --rm --publish "$DB_HOST::5432" \
+labels=()
+if [[ -n ${AIRESTO_SUPERVISOR_STATE_DIR:-} ]]; then
+    labels=(
+        --label airesto.supervisor=1
+        --label "airesto.state_dir=$AIRESTO_SUPERVISOR_STATE_DIR"
+        --label "airesto.slot=${AIRESTO_SLOT:-}"
+        --label "airesto.run_id=${AIRESTO_RUN_ID:-}"
+        --label "airesto.job_id=${AIRESTO_JOB_ID:-}"
+    )
+fi
+container=$(docker run --detach --rm "${labels[@]}" --publish "$DB_HOST::5432" \
     --env POSTGRES_DB="$DB_DATABASE" --env POSTGRES_USER="$DB_USERNAME" \
     --env POSTGRES_PASSWORD="$DB_PASSWORD" "$PG_IMAGE" -c max_connections=300)
 trap 'docker stop "$container" >/dev/null' EXIT

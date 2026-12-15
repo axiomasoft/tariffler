@@ -122,6 +122,19 @@ final readonly class SignedSnapshotExporter
         private ?Closure $finiteGrantsReader = null,
     ) {}
 
+    /** @param  array<array-key, mixed>  $metadata */
+    private static function registry(array $metadata): SlotRegistry
+    {
+        if (! array_key_exists('product_code', $metadata)) {
+            return SlotRegistry::forProduct('aifina');
+        }
+        if (! is_string($metadata['product_code'])) {
+            throw new InvalidArgumentException('Snapshot product_code must be a string.');
+        }
+
+        return SlotRegistry::forProduct($metadata['product_code']);
+    }
+
     /**
      * Compile and sign an entitlement snapshot for a subject and feature list.
      *
@@ -313,6 +326,7 @@ final readonly class SignedSnapshotExporter
     ): SignedSnapshot {
         $normalizedSpaceId = Ref::normalizeId($spaceId);
         $subjectRef = new SubjectRef(new Ref('tariffler', 'space', $normalizedSpaceId), $subject);
+        $activeSlots = self::registry($metadata)->normalize($activeSlots);
         $syntheticBatch = new DecisionBatch($policyEpoch, $issuedAt, $issuedAt, []);
 
         $authoritativeStorageGauge = $this->resolveAuthoritativeStorageGauge(
@@ -443,9 +457,9 @@ final readonly class SignedSnapshotExporter
             }
         }
 
-        $normalizedSlots = SlotRegistry::normalizeActiveSlots($activeSlots);
+        $registry = self::registry($metadata);
         $normalizedPaidThrough = $paidThroughPeriod !== null ? self::normalizePeriod($paidThroughPeriod, 'paid_through_period') : null;
-        $normalizedSlotPaidThrough = self::normalizeSlotPaidThrough($slotPaidThrough);
+        $normalizedSlotPaidThrough = self::normalizeSlotPaidThrough($slotPaidThrough, $registry);
         $normalizedFeatures = self::normalizeFeatures($features);
         $normalizedQuotas = self::normalizeCommercialQuotas(
             $quotas,
@@ -473,7 +487,7 @@ final readonly class SignedSnapshotExporter
         $commercialExtras = [
             'assignment_revision_id' => $assignmentRevisionId,
             'funding_mode' => $fundingMode,
-            'active_slots' => $normalizedSlots,
+            'active_slots' => $activeSlots,
         ];
         if ($normalizedPaidThrough !== null) {
             $commercialExtras['paid_through_period'] = $normalizedPaidThrough;
@@ -502,7 +516,7 @@ final readonly class SignedSnapshotExporter
             'assignment_revision_id' => $assignmentRevisionId,
             'policy_epoch' => $policyEpoch,
             'funding_mode' => $fundingMode,
-            'active_slots' => $normalizedSlots,
+            'active_slots' => $activeSlots,
             'issued_at' => $issuedAt->setTimezone($utc)->format('Y-m-d\TH:i:s.u\Z'),
             'expires_at' => $expiresAt->setTimezone($utc)->format('Y-m-d\TH:i:s.u\Z'),
             'features' => $normalizedFeatures,
@@ -585,9 +599,10 @@ final readonly class SignedSnapshotExporter
         ?DateTimeImmutable $issuedAt = null,
         ?array $activeRevisions = null,
     ): SignedSnapshot {
+        $registry = self::registry($metadata);
         $keysToEvaluate = $slotKeys === []
-            ? SlotRegistry::canonicalKeys()
-            : SlotRegistry::normalizeActiveSlots($slotKeys);
+            ? $registry->keys
+            : $registry->normalize($slotKeys);
         $batch = $this->decide->decideMany($subject, $keysToEvaluate, $context);
         $serviceContext = $context['service_context'] ?? $context['serviceContext'] ?? null;
         if ($serviceContext !== null && ! is_string($serviceContext)) {
@@ -667,6 +682,7 @@ final readonly class SignedSnapshotExporter
         $activeById = $activeRevisions !== null ? self::indexActiveRevisions($activeRevisions) : null;
 
         $features = [];
+        $registry = self::registry($metadata);
         $activeSlots = [];
         /** @var array<string, true> $batchRevisionSet */
         $batchRevisionSet = [];
@@ -731,10 +747,13 @@ final readonly class SignedSnapshotExporter
             $batchRevisionSet[$decisionRevId] = true;
             $observedFundingModes[$decision->fundingMode->value] = true;
 
-            if (SlotRegistry::has($keyStr)) {
-                $canonicalSlot = SlotRegistry::resolve($keyStr);
+            $canonicalSlot = $registry->lookup($keyStr);
+            if ($canonicalSlot === null && SlotRegistry::isProductSlot($keyStr)) {
+                throw new InvalidArgumentException("Unregistered slot identifier [$keyStr].");
+            }
+            if ($canonicalSlot !== null) {
                 $activeSlots[] = $canonicalSlot;
-                if ($canonicalSlot === SlotRegistry::SLOT_APP_ACCOUNTING) {
+                if ($canonicalSlot === $registry->coreSlot) {
                     $primaryRevisionId = $decisionRevId;
                 }
                 if ($canonicalSlot === SlotRegistry::SLOT_ADDON_AI_AUTOPILOT
@@ -746,6 +765,7 @@ final readonly class SignedSnapshotExporter
             }
         }
 
+        $activeSlots = $registry->normalize($activeSlots);
         $candidateRevisionIds = array_keys($batchRevisionSet);
         sort($candidateRevisionIds, SORT_STRING);
         if ($candidateRevisionIds === []) {
@@ -1407,7 +1427,6 @@ final readonly class SignedSnapshotExporter
         $normalizedRevId = $assignmentRevisionId !== null && trim($assignmentRevisionId) !== ''
             ? Ref::normalizeId(trim($assignmentRevisionId))
             : null;
-        $normalizedSlots = $activeSlots !== [] ? SlotRegistry::normalizeActiveSlots($activeSlots) : [];
 
         foreach ($activeRevisions as $row) {
             if ($normalizedRevId !== null) {
@@ -1424,7 +1443,7 @@ final readonly class SignedSnapshotExporter
             if (property_exists($row, 'slot') && is_string($row->slot) && trim($row->slot) !== '') {
                 $rawSelectors[] = trim($row->slot);
             }
-            foreach ($normalizedSlots as $slot) {
+            foreach ($activeSlots as $slot) {
                 if (! in_array($slot, $rawSelectors, true)) {
                     $rawSelectors[] = $slot;
                 }
@@ -1919,7 +1938,13 @@ final readonly class SignedSnapshotExporter
             }
             $slotStrings[] = $slot;
         }
-        $normalizedSlots = SlotRegistry::normalizeActiveSlots($slotStrings);
+        $metadata = ($decodedObj->metadata ?? null) instanceof stdClass ? get_object_vars($decodedObj->metadata) : [];
+        if (property_exists($decodedObj, 'product_code') !== array_key_exists('product_code', $metadata)
+            || ($decodedObj->product_code ?? null) !== ($metadata['product_code'] ?? null)) {
+            throw new InvalidArgumentException('Snapshot product_code does not match metadata.');
+        }
+        $registry = self::registry($metadata);
+        $normalizedSlots = $registry->normalize($slotStrings);
         if ($normalizedSlots !== $slotStrings) {
             throw new InvalidArgumentException('Plane C snapshot active_slots must be canonical and sorted.');
         }
@@ -1948,7 +1973,7 @@ final readonly class SignedSnapshotExporter
                 }
                 $rawMap[(string) $slotKey] = $period;
             }
-            $normalizedMap = self::normalizeSlotPaidThrough($rawMap);
+            $normalizedMap = self::normalizeSlotPaidThrough($rawMap, $registry);
             if ($normalizedMap === null) {
                 throw new InvalidArgumentException('slot_paid_through cannot be empty when present.');
             }
@@ -2469,7 +2494,7 @@ final readonly class SignedSnapshotExporter
     /**
      * @param  array<string, string>  $slotPaidThrough
      */
-    private static function normalizeSlotPaidThrough(array $slotPaidThrough): ?stdClass
+    private static function normalizeSlotPaidThrough(array $slotPaidThrough, SlotRegistry $registry): ?stdClass
     {
         if ($slotPaidThrough === []) {
             return null;
@@ -2477,9 +2502,8 @@ final readonly class SignedSnapshotExporter
 
         $normalized = [];
         foreach ($slotPaidThrough as $slotKey => $period) {
-            $canonicalSlot = SlotRegistry::has($slotKey)
-                ? SlotRegistry::resolve($slotKey)
-                : (preg_match('/\Areghub:plg_[a-z0-9_]{1,46}\z/', trim($slotKey)) === 1
+            $canonicalSlot = $registry->lookup($slotKey)
+                ?? (preg_match('/\Areghub:plg_[a-z0-9_]{1,46}\z/', trim($slotKey)) === 1
                     ? trim($slotKey)
                     : throw new InvalidArgumentException("Unknown slot in slot_paid_through [$slotKey]."));
             $normalized[$canonicalSlot] = self::normalizePeriod($period, "slot_paid_through.$canonicalSlot");

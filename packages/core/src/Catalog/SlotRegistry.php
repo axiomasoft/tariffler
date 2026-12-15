@@ -7,8 +7,8 @@ namespace Tariffler\Core\Catalog;
 use InvalidArgumentException;
 
 /**
- * Product-neutral registry of canonical orthogonal accounting, configuration,
- * and add-on slots together with compatibility aliases.
+ * Product-specific slot identifiers. The legacy static API and seeder metadata
+ * remain scoped to accounting.
  */
 final readonly class SlotRegistry
 {
@@ -174,6 +174,49 @@ final readonly class SlotRegistry
         'conf:holding_ifrs' => self::SLOT_CONF_HOLDING_VGO,
     ];
 
+    public const string SLOT_APP_RESTO_CORE = 'app:resto_core';
+
+    private const array RESTO_KEYS = [
+        self::SLOT_APP_RESTO_CORE,
+        'mod:resto_orders',
+        'mod:resto_kds',
+        'mod:resto_analytics',
+        'mod:resto_studio',
+        'mod:resto_loyalty',
+        'mod:resto_ai',
+    ];
+
+    /**
+     * @param  list<string>  $keys
+     * @param  array<string, string>  $aliasMap
+     */
+    private function __construct(
+        public string $coreSlot,
+        public array $keys,
+        private array $aliasMap,
+    ) {}
+
+    public static function forProduct(string $productCode): self
+    {
+        return match ($productCode) {
+            'aifina' => new self(self::SLOT_APP_ACCOUNTING, self::canonicalKeys(), self::ALIAS_MAP),
+            'airesto' => new self(self::SLOT_APP_RESTO_CORE, self::RESTO_KEYS, []),
+            default => throw new InvalidArgumentException("Unknown slot product [$productCode]."),
+        };
+    }
+
+    public function lookup(string $slotKey): ?string
+    {
+        $key = trim($slotKey);
+
+        return in_array($key, $this->keys, true) ? $key : ($this->aliasMap[$key] ?? null);
+    }
+
+    public static function isProductSlot(string $key): bool
+    {
+        return self::has($key) || in_array(trim($key), self::RESTO_KEYS, true);
+    }
+
     /**
      * Return all canonical slot definitions indexed by canonical key.
      *
@@ -265,17 +308,26 @@ final readonly class SlotRegistry
      */
     public static function normalizeActiveSlots(array $slotKeys, bool $allowDynamicExtensions = true): array
     {
+        return self::forProduct('aifina')->normalize($slotKeys, $allowDynamicExtensions);
+    }
+
+    /**
+     * @param  list<string>  $slotKeys
+     * @return list<string>
+     */
+    public function normalize(array $slotKeys, bool $allowDynamicExtensions = true): array
+    {
         $resolved = [];
         foreach ($slotKeys as $slotKey) {
             $trimmed = trim($slotKey);
             if ($trimmed === '') {
                 throw new InvalidArgumentException('Slot identifier must be a non-empty string.');
             }
-            if (self::has($trimmed)) {
-                $canonical = self::resolve($trimmed);
-            } elseif ($allowDynamicExtensions && preg_match('/\Areghub:plg_[a-z0-9_]{1,46}\z/', $trimmed) === 1) {
+            $canonical = $this->lookup($trimmed);
+            if ($canonical === null && $allowDynamicExtensions && preg_match('/\Areghub:plg_[a-z0-9_]{1,46}\z/', $trimmed) === 1) {
                 $canonical = $trimmed;
-            } else {
+            }
+            if ($canonical === null) {
                 throw new InvalidArgumentException("Unregistered slot identifier [$slotKey].");
             }
             $resolved[$canonical] = true;

@@ -14,6 +14,7 @@
         </testsuite>
         <testsuite name="postgres">
             <directory>tests/Postgres</directory>
+            <directory>packages/core/tests/Access</directory>
             <directory>packages/core/tests/Catalog</directory>
             <directory>packages/quotas/tests/Postgres</directory>
             <directory>packages/sponsorship/tests/Coverage</directory>
