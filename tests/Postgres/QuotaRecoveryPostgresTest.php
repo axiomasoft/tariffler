@@ -208,8 +208,8 @@ final class QuotaRecoveryPostgresTest extends TestCase
 
         E72Support::report('TARIFFLER_E72_RECOVERY_REPORT', [
             'scenario' => 'remote-ahead / archived forward recovery', 'postgres' => $postgres, 'php' => PHP_VERSION,
-            'pg_dump' => trim((new Process(['pg_dump', '--version']))->mustRun()->getOutput()),
-            'pg_restore' => trim((new Process(['pg_restore', '--version']))->mustRun()->getOutput()),
+            'pg_dump' => trim($this->pgClientVersion('pg_dump')),
+            'pg_restore' => trim($this->pgClientVersion('pg_restore')),
             'backup_position' => ['out_through' => '10', 'input_through' => '12', 'archive_sha256' => hash_file('sha256', $base)],
             'frontier' => ['common_through' => $common, 'input_through' => '13', 'archive_sha256' => hash_file('sha256', $forward)],
             'pre_writer_refusals' => ['remote_ahead', 'remote_position_gap', 'digest_mismatch', 'key_mismatch'],
@@ -245,27 +245,51 @@ final class QuotaRecoveryPostgresTest extends TestCase
         return $name;
     }
 
-    private function tool(array $command): void
+    private function pgContainer(): ?string
     {
-        $env = [
-            'PGHOST' => (string) $this->postgres['host'], 'PGPORT' => (string) $this->postgres['port'],
-            'PGUSER' => (string) $this->postgres['username'], 'PGPASSWORD' => (string) $this->postgres['password'],
-        ];
-        (new Process($command, env: $env, timeout: 120))->mustRun();
+        $c = getenv('TARIFFLER_PG_CONTAINER');
+        if (! is_string($c) || $c === '') {
+            return null;
+        }
+        $p = new Process(['pg_dump', '--version']);
+
+        return $p->run() === 0 && preg_match('/\b(\d+)\./', $p->getOutput(), $m) === 1 && (int) $m[1] >= 19 ? null : $c;
+    }
+
+    private function pgClientVersion(string $bin): string
+    {
+        $c = $this->pgContainer();
+
+        return (new Process($c !== null ? ['docker', 'exec', $c, $bin, '--version'] : [$bin, '--version']))->mustRun()->getOutput();
+    }
+
+    private function tool(array $command, ?string $input = null): string
+    {
+        if (($c = $this->pgContainer()) !== null) {
+            $exec = ['docker', 'exec', ...($input !== null ? ['-i'] : []), '-e', 'PGHOST=127.0.0.1', '-e', 'PGPORT=5432',
+                '-e', 'PGUSER='.$this->postgres['username'], '-e', 'PGPASSWORD='.$this->postgres['password'], $c, ...$command];
+
+            return (new Process($exec, input: $input, timeout: 120))->mustRun()->getOutput();
+        }
+        $env = ['PGHOST' => (string) $this->postgres['host'], 'PGPORT' => (string) $this->postgres['port'],
+            'PGUSER' => (string) $this->postgres['username'], 'PGPASSWORD' => (string) $this->postgres['password']];
+
+        return (new Process($command, env: $env, input: $input, timeout: 120))->mustRun()->getOutput();
     }
 
     private function dump(string $database, string $name): string
     {
         $archive = "$this->directory/$name.dump";
-        $this->tool(['pg_dump', '--no-password', '--format=custom', '--file', $archive, '--dbname', $database]);
+        $args = ['pg_dump', '--no-password', '--format=custom', '--dbname', $database];
+        $this->pgContainer() !== null ? file_put_contents($archive, $this->tool($args)) : $this->tool([...$args, '--file', $archive]);
 
         return $archive;
     }
 
     private function restore(string $database, string $archive, bool $replace = false): void
     {
-        $options = $replace ? ['--clean', '--if-exists'] : [];
-        $this->tool(['pg_restore', '--no-password', '--exit-on-error', '--single-transaction', '--dbname', $database, ...$options, $archive]);
+        $args = ['pg_restore', '--no-password', '--exit-on-error', '--single-transaction', '--dbname', $database, ...($replace ? ['--clean', '--if-exists'] : [])];
+        $this->pgContainer() !== null ? $this->tool($args, (string) file_get_contents($archive)) : $this->tool([...$args, $archive]);
     }
 
     private function restoreSession(string $database, QuotaFixture $original): QuotaFixture

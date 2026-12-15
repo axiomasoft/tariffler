@@ -11,7 +11,13 @@ use Tariffler\Quotas\Enums\PoolMode;
 
 final readonly class VerifyProjections
 {
-    private const array BALANCE = ['granted' => 'delta_granted', 'held' => 'delta_held', 'used' => 'delta_used', 'expired' => 'delta_expired'];
+    private const array BALANCE = [
+        'granted' => 'delta_granted',
+        'held' => 'delta_held',
+        'used' => 'delta_used',
+        'expired' => 'delta_expired',
+        'frozen' => 'delta_frozen',
+    ];
 
     private const array PROJECTIONS = [
         'trf_pool_balances' => ['pool_id', 'pool_id', self::BALANCE],
@@ -30,7 +36,7 @@ final readonly class VerifyProjections
         return $this->quotas->snapshot(function (PostgresConnection $db) use ($space): array {
             $replayed = [];
             /** @var object{pool_id: ?string, grant_id: ?string, binding_window_id: ?string, consent_window_id: ?string,
-             *     delta_granted: numeric-string, delta_held: numeric-string, delta_used: numeric-string, delta_expired: numeric-string,
+             *     delta_granted: numeric-string, delta_held: numeric-string, delta_used: numeric-string, delta_expired: numeric-string, delta_frozen: numeric-string,
              *     limit_held_delta: numeric-string, limit_used_delta: numeric-string, cap_held_delta: numeric-string, cap_used_delta: numeric-string} $movement
              */
             foreach ($this->quotas->query($db, 'trf_movements', $space)->cursor() as $movement) {

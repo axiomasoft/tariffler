@@ -72,13 +72,13 @@ trait MeterCases
         self::assertSame('49', $balance->value('used'));
         $this->direct->beginTransaction();
         try {
-            $this->direct->table('trf_pool_balances')->where('pool_id', $pool)->lock('for no key update')->sole();
+            $this->direct->table('trf_pools')->where('id', $pool)->lock('for no key update')->sole();
             $a = $this->meterWorker('acquire', $pool, 'A');
             $b = $this->meterWorker('acquire', $pool, 'B');
             $a->signal('run');
             $b->signal('run');
-            $a->awaitLock($this->db, 'trf_pool_balances');
-            $b->awaitLock($this->db, 'trf_pool_balances');
+            $a->awaitLock($this->db, 'trf_pools');
+            $b->awaitLock($this->db, 'trf_pools');
         } finally {
             $this->direct->rollBack();
         }

@@ -23,6 +23,7 @@ final readonly class ResolveCoverage
 
     public function resolve(AccessQuery $query, AuthorityProof $proof, PolicyView $policy, ?CoverageTrace $trace = null): CoverageCandidate|DecisionReason|null
     {
+        $policy->resetUnresolvedCoverageChain();
         if ($policy->locallyBlocked($query)) {
             return DecisionReason::LocalBlock;
         }
@@ -113,7 +114,7 @@ final readonly class ResolveCoverage
             $winner->ruleRef, $winner->assignmentId, $winner->assignmentRevisionId, $winner->planVersionId,
             $winner->coverageSelector, $winner->scopeRef, $winner->priority, $winner->pathLength, $winner->specificity,
             $winner->fundingMode, $winner->includedFunding, $winner->overageFunding, $winner->payerRef,
-            $winner->conditions, $evidences,
+            $winner->conditions, $evidences, $winner->coveragePath,
         );
     }
 

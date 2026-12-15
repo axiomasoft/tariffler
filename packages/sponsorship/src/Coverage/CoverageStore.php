@@ -16,7 +16,7 @@ use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Storage\CatalogStore;
 
 /**
- * @phpstan-type EdgeRow stdClass&object{id: string, coverage_key: string, sponsor_assignment_id: string, from_ref: string,
+ * @phpstan-type EdgeRow stdClass&object{id: string, coverage_key: string, sponsor_assignment_id: string, from_ref: string, beneficiary_ref: string,
  *     service_context: ?string, feature_selector: string, priority: int, delegable: bool, included_basis_ref: ?string,
  *     overage_basis_ref: ?string, payer_ref: ?string, relationship_key: string}
  */

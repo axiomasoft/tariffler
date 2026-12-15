@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "a5897d25389594cb0b26b68bf57f9f8a",
+    "content-hash": "db8cfd78daaee04e9b5cbe17e0d80b68",
     "packages": [
         {
             "name": "axiomasoft/packman",
@@ -151,17 +151,21 @@
             "dist": {
                 "type": "path",
                 "url": "packages/core",
-                "reference": "be1d27aa2e8bcde3eea66846d38d66daba534c6e"
+                "reference": "3f760f533e49930668d2f3a45c0a6c381f4ccc1f"
             },
             "require": {
                 "axiomasoft/packman": "^0.1.2",
                 "axiomasoft/packman-plugins": "^0.1.2",
                 "ext-pdo": "*",
                 "ext-pdo_pgsql": "*",
-                "illuminate/contracts": "^13.0",
-                "illuminate/database": "^13.0",
-                "illuminate/support": "^13.0",
-                "php": ">=8.4 <8.6"
+                "illuminate/contracts": "^12.0 || ^13.0",
+                "illuminate/database": "^12.0 || ^13.0",
+                "illuminate/support": "^12.0 || ^13.0",
+                "php": ">=8.4 <8.7"
+            },
+            "suggest": {
+                "axiomasoft/packman-schema": "Optional Packman schema set governance (^0.1.2).",
+                "ext-sodium": "Required for Ed25519 snapshot signing in SignedSnapshotExporter."
             },
             "type": "library",
             "extra": {
@@ -190,16 +194,19 @@
             "dist": {
                 "type": "path",
                 "url": "packages/quotas",
-                "reference": "da36518a5b726283a79be77d3bd471c95e9787f8"
+                "reference": "74a26c10a42e1f9729db2869bfb5c129b754c10f"
             },
             "require": {
                 "axiomasoft/packman": "^0.1.2",
                 "axiomasoft/packman-plugins": "^0.1.2",
                 "axiomasoft/tariffler": "^0.1.0 || dev-main",
                 "ext-bcmath": "*",
-                "illuminate/database": "^13.0",
-                "illuminate/support": "^13.0",
-                "php": ">=8.4 <8.6"
+                "illuminate/database": "^12.0 || ^13.0",
+                "illuminate/support": "^12.0 || ^13.0",
+                "php": ">=8.4 <8.7"
+            },
+            "suggest": {
+                "axiomasoft/packman-schema": "Optional Packman schema set governance (^0.1.2)."
             },
             "type": "library",
             "extra": {
@@ -228,15 +235,18 @@
             "dist": {
                 "type": "path",
                 "url": "packages/sponsorship",
-                "reference": "a4e1176ddcf9bdd5138f10bac384cf9aa1bbb20e"
+                "reference": "c292b38b1c3364f20757c6a09a64cae8fa0b9af3"
             },
             "require": {
                 "axiomasoft/packman": "^0.1.2",
                 "axiomasoft/packman-plugins": "^0.1.2",
                 "axiomasoft/tariffler": "^0.1.0",
-                "illuminate/database": "^13.0",
-                "illuminate/support": "^13.0",
-                "php": ">=8.4 <8.6"
+                "illuminate/database": "^12.0 || ^13.0",
+                "illuminate/support": "^12.0 || ^13.0",
+                "php": ">=8.4 <8.7"
+            },
+            "suggest": {
+                "axiomasoft/packman-schema": "Optional Packman schema set governance (^0.1.2)."
             },
             "type": "library",
             "extra": {
@@ -6246,16 +6256,67 @@
     ],
     "packages-dev": [
         {
+            "name": "axiomasoft/packman-schema",
+            "version": "0.1.2",
+            "source": {
+                "type": "git",
+                "url": "https://github.com/axiomasoft/packman.git",
+                "reference": "v0.1.2"
+            },
+            "dist": {
+                "type": "zip",
+                "url": "https://api.github.com/repos/axiomasoft/packman/zipball/v0.1.2",
+                "reference": "v0.1.2"
+            },
+            "require": {
+                "axiomasoft/packman": "^0.1",
+                "illuminate/console": "^12.0|^13.0",
+                "illuminate/contracts": "^12.0|^13.0",
+                "illuminate/database": "^12.0|^13.0",
+                "illuminate/support": "^12.0|^13.0",
+                "php": "^8.4",
+                "psr/clock": "^1.0"
+            },
+            "type": "library",
+            "extra": {
+                "packman": {
+                    "error-prefix": "schema"
+                },
+                "laravel": {
+                    "providers": [
+                        "Packman\\Schema\\Laravel\\SchemaServiceProvider"
+                    ]
+                },
+                "branch-alias": {
+                    "dev-main": "0.1.x-dev"
+                }
+            },
+            "autoload": {
+                "psr-4": {
+                    "Packman\\Schema\\": "packages/schema/src/"
+                }
+            },
+            "autoload-dev": {
+                "psr-4": {
+                    "Packman\\Schema\\Tests\\": "packages/schema/tests/"
+                }
+            },
+            "license": [
+                "MIT"
+            ],
+            "description": "Universal Packman schema governance, schema sets, table ownership, prefix fingerprinting, PostgreSQL constraint naming, and step compiler."
+        },
+        {
             "name": "axiomasoft/tariffler-testkit",
             "version": "dev-main",
             "dist": {
                 "type": "path",
                 "url": "packages/testkit",
-                "reference": "fe96bf46327911e3441594745f69fa55c4c103e3"
+                "reference": "3c87813944df9b468a2e0c4c84ae20e3270b76fc"
             },
             "require": {
                 "axiomasoft/tariffler": "^0.1.0 || dev-main",
-                "php": ">=8.4 <8.6",
+                "php": ">=8.4 <8.7",
                 "psr/clock": "^1.0",
                 "symfony/process": "^7.4 || ^8.0"
             },
@@ -9382,13 +9443,10 @@
     "prefer-stable": false,
     "prefer-lowest": false,
     "platform": {
-        "php": ">=8.4 <8.6"
+        "php": ">=8.4 <8.7"
     },
     "platform-dev": {
         "ext-zip": "*"
-    },
-    "platform-overrides": {
-        "php": "8.4.1"
     },
     "plugin-api-version": "2.6.0"
 }

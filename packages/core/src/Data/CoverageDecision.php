@@ -11,6 +11,9 @@ use Tariffler\Core\Enums\RuleState;
 
 final readonly class CoverageDecision
 {
+    /** @var array<string, mixed> */
+    public array $evaluatedAttributes;
+
     public ?string $planVersionId;
 
     public ?string $assignmentId;
@@ -22,8 +25,11 @@ final readonly class CoverageDecision
     public ?string $originVersionId;
 
     /**
+     * @param  list<CoverageHop>  $coveragePath
+     * @param  array<string,mixed>|null  $evaluatedAttributes
      * @param  list<AuthorityEvidence>  $verifiedEvidences
      * @param  array<string, mixed>  $metadata
+     * @param  array<string, mixed>  $attributes
      */
     public function __construct(
         public DecisionOutcome $outcome,
@@ -44,7 +50,12 @@ final readonly class CoverageDecision
         public ?Ref $payerRef = null,
         public array $verifiedEvidences = [],
         public array $metadata = [],
+        public array $attributes = [],
+        public ?string $meterPolicyRef = null,
+        ?array $evaluatedAttributes = null,
+        public array $coveragePath = [],
     ) {
+        $this->evaluatedAttributes = $evaluatedAttributes ?? $attributes;
         PlanTermView::validateLimit($ruleState ?? RuleState::Denied, $limitMinor);
         $this->planVersionId = Ref::normalizeId($planVersionId);
         $this->assignmentId = Ref::normalizeId($assignmentId);

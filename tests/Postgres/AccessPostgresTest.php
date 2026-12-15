@@ -104,6 +104,7 @@ final class AccessPostgresTest extends TestCase
             $connection->setTablePrefix(self::PREFIX);
             $connection->selectOne("SELECT set_config('search_path', ?, false)", [$this->schema], false);
         }
+        $this->app->make('migrator')->path(dirname(__DIR__, 2).'/packages/core/database/migrations');
         self::assertSame(0, Artisan::call('migrate', ['--database' => $this->database->getName(), '--force' => true]), Artisan::output());
         $this->space = new Ref('test', 'space', strtoupper(self::SPACE));
         $this->actor = new Ref('test', 'user', 'actor');

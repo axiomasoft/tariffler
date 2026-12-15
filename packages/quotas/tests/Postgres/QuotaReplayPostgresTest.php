@@ -83,7 +83,7 @@ final class QuotaReplayPostgresTest extends TestCase
             self::assertSame($created, $seen);
             self::assertSame([], $shared['projection_snapshot']['differences']);
             self::assertSame(1, $shared['B_initial_export']['count']);
-            self::assertSame(['ministry' => '0', 'B' => '200'], $tranche['used']);
+            self::assertSame(['sponsor' => '0', 'B' => '200'], $tranche['used']);
         } finally {
             Config::set('database.default', $default);
             foreach ($created as $name) {

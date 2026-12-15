@@ -35,6 +35,7 @@ final class SpaceMigrationTest extends TestCase
         Config::set('tariffler.connection', $configuredConnection);
         Config::set('database.default', 'sqlite');
 
+        $this->app->make('migrator')->path(dirname(__DIR__, 2).'/packages/core/database/migrations');
         $database = DB::connection($central);
         $schema = $database->getSchemaBuilder();
         $options = ['--database' => $central, '--force' => true];
@@ -106,8 +107,8 @@ final class SpaceMigrationTest extends TestCase
                 'seller_type' => 'organization',
                 'seller_external_id' => 'seller-1',
                 'environment' => 'test',
-                'namespace' => 'edufy',
-                'space_key' => 'schools',
+                'namespace' => 'acme',
+                'space_key' => 'workspaces',
             ];
             self::assertTrue($spaces->insert($space));
             self::assertSame(0, $spaces->where('id', $space['id'])->value('policy_epoch'));

@@ -306,9 +306,9 @@ final readonly class QuotaScenarios
     public function tranche(): array
     {
         $f = $this->fixture();
-        $donor = $f->pool('ministry');
+        $donor = $f->pool('sponsor');
         $recipient = $f->pool('B');
-        $basis = Fixture::ref('basis', 'ministry-budget');
+        $basis = Fixture::ref('basis', 'sponsor-budget');
         $paid = Fixture::ref('basis', 'school-contract');
         $grant = $this->issue($f, $donor, '1000');
         $school = $f->query('B')->beneficiary;
@@ -354,7 +354,7 @@ final readonly class QuotaScenarios
         $movementCount = $moves->count();
         Check::same(5, $movementCount, 'Movement count after tranche transfer, spend and duplicate');
 
-        return ['transfer' => ['-500', '500'], 'used' => ['ministry' => '0', 'B' => '200'], 'movements' => $movementCount];
+        return ['transfer' => ['-500', '500'], 'used' => ['sponsor' => '0', 'B' => '200'], 'movements' => $movementCount];
     }
 
     public function replacements(): array
@@ -408,8 +408,8 @@ final readonly class QuotaScenarios
     private function sharedFixture(): array
     {
         $f = $this->fixture();
-        $pool = $f->pool($this->sponsored ? 'ministry' : 'self-pay');
-        $basis = Fixture::ref('basis', $this->sponsored ? 'ministry-budget' : 'school-contract');
+        $pool = $f->pool($this->sponsored ? 'sponsor' : 'self-pay');
+        $basis = Fixture::ref('basis', $this->sponsored ? 'sponsor-budget' : 'school-contract');
         $paid = Fixture::ref('basis', 'school-contract');
         $payer = $this->sponsored ? $f->query('B')->beneficiary : Fixture::ref('payer', 'self-pay');
         $end = $f->start->modify('+1 month');
@@ -425,8 +425,8 @@ final readonly class QuotaScenarios
         Check $f, string $poolA, string $poolB, Ref $basis, Ref $paid, Ref $payer, string $limitA, string $limitB,
     ): void {
         if ($this->sponsored) {
-            $sponsor = Fixture::ref('school', 'ministry');
-            $assignment = $f->assign('ministry', $sponsor);
+            $sponsor = Fixture::ref('school', 'sponsor');
+            $assignment = $f->assign('sponsor', $sponsor);
             $authority = Fixture::ref('authority', 'commerce');
             $stream = Fixture::ref('stream', 'coverage');
             $f->head($authority, $stream);
@@ -436,7 +436,7 @@ final readonly class QuotaScenarios
             $scope = $query->beneficiary;
             $selector = 'direct';
             if ($this->sponsored) {
-                $selector = $school === 'B' ? 'mixed' : 'ministry-A';
+                $selector = $school === 'B' ? 'mixed' : 'sponsor-A';
                 $relationship = new CoverageRelationship($authority, $stream, Fixture::ref('relationship', $selector));
                 $f->head($authority, $stream, $relationship->subject);
                 $f->authority->grant($query, $authority, $stream, $relationship->subject);

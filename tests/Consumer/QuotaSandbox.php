@@ -122,6 +122,14 @@ final class QuotaSandbox
 
     private static function migrate(string $command): void
     {
+        $root = dirname(__DIR__, 2);
+        $migrator = app('migrator');
+        foreach (['core', 'quotas', 'sponsorship'] as $pkg) {
+            $path = "$root/packages/$pkg/database/migrations";
+            if (! in_array($path, $migrator->paths(), true)) {
+                $migrator->path($path);
+            }
+        }
         if (Artisan::call($command, ['--database' => 'pgsql', '--force' => true]) !== 0) {
             throw new RuntimeException(Artisan::output());
         }

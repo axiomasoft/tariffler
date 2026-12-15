@@ -77,17 +77,19 @@ final class FundingPostgresTest extends TestCase
         Config::set('database.default', 'sqlite');
         Config::set('tariffler.connection', null);
         $this->db = CentralConnection::database();
+        $this->app->make('migrator')->path(dirname(__DIR__, 3).'/core/database/migrations');
+        $this->app->make('migrator')->path(dirname(__DIR__, 2).'/database/migrations');
         self::assertSame(0, Artisan::call('migrate', ['--database' => 'pgsql::direct', '--force' => true]), Artisan::output());
         $this->funding = $this->app->make(ConfigureFunding::class);
         $this->ledger = $this->app->make(GrantLedger::class);
-        $this->school = new Ref('edufy', 'school', 'school-a');
+        $this->school = new Ref('acme', 'school', 'school-a');
         $this->evidence = new Ref('commerce', 'evidence', 'signed-funding');
         $this->source = new Ref('commerce', 'source', 'funding-service');
         $this->calendar = new FundingCalendar(new Ref('commerce', 'calendar', 'utc-month'), 'v1', 'UTC');
         foreach ([self::SPACE, self::OTHER_SPACE] as $space) {
             $this->db->table('trf_spaces')->insert([
                 'id' => $space, 'seller_namespace' => 'commerce', 'seller_type' => 'organization',
-                'seller_external_id' => 'seller', 'environment' => 'test', 'namespace' => 'edufy', 'space_key' => $space,
+                'seller_external_id' => 'seller', 'environment' => 'test', 'namespace' => 'acme', 'space_key' => $space,
             ]);
         }
         $this->db->table('trf_assignments')->insert(['space_id' => self::SPACE, 'id' => self::ASSIGNMENT, 'assignment_key' => 'school-plan']);
@@ -110,7 +112,7 @@ final class FundingPostgresTest extends TestCase
         $pool = $this->pool('shared', $meter);
         $this->pool('school-tranche', $meter);
         $basis = new Ref('commerce', 'included-basis', 'agreement');
-        $otherSchool = new Ref('edufy', 'school', 'school-b');
+        $otherSchool = new Ref('acme', 'school', 'school-b');
         $common = new Ref('commerce', 'scope', 'all-schools');
         $november = self::at('2026-11-15T00:00:00Z');
         $december = self::at('2026-12-02T00:00:00Z');
@@ -167,7 +169,7 @@ final class FundingPostgresTest extends TestCase
     public function test_transfer_is_atomic_idempotent_and_preserves_provenance_and_lock_order(): void
     {
         $meter = $this->meter();
-        $donor = $this->pool('ministry', $meter);
+        $donor = $this->pool('sponsor', $meter);
         $recipient = $this->pool('school', $meter);
         $third = $this->pool('school-return', $meter);
         $at = self::at('2026-11-20T00:00:00Z');
@@ -180,10 +182,12 @@ final class FundingPostgresTest extends TestCase
         $receipt = $this->transfer('T', $donor, $recipient, '30', $at);
         $locks = array_values(array_filter($this->db->getQueryLog(), static fn (array $q): bool => str_contains($q['query'], 'for no key update')));
         $this->db->disableQueryLog();
-        self::assertStringContainsString('from "e31_trf_pool_balances"', $locks[0]['query']);
-        self::assertStringContainsString('order by "pool_id" asc for no key update', $locks[0]['query']);
-        self::assertStringContainsString('from "e31_trf_grants"', $locks[1]['query']);
-        self::assertStringContainsString('order by "id" asc for no key update', $locks[1]['query']);
+        self::assertStringContainsString('from "e31_trf_pools"', $locks[0]['query']);
+        self::assertStringContainsString('order by "id" asc for no key update', $locks[0]['query']);
+        self::assertStringContainsString('from "e31_trf_pool_balances"', $locks[1]['query']);
+        self::assertStringContainsString('order by "pool_id" asc for no key update', $locks[1]['query']);
+        self::assertStringContainsString('from "e31_trf_grants"', $locks[2]['query']);
+        self::assertStringContainsString('order by "id" asc for no key update', $locks[2]['query']);
         $replay = $this->transfer('T', $donor, $recipient, '30', $at);
         self::assertTrue($replay->replayed);
         self::assertSame($receipt->resultBody, $replay->resultBody);

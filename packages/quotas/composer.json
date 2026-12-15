@@ -9,8 +9,11 @@
         "axiomasoft/packman": "^0.1.2",
         "axiomasoft/packman-plugins": "^0.1.2",
         "axiomasoft/tariffler": "^0.1.0 || dev-main",
-        "illuminate/database": "^13.0",
-        "illuminate/support": "^13.0"
+        "illuminate/database": "^12.0 || ^13.0",
+        "illuminate/support": "^12.0 || ^13.0"
+    },
+    "suggest": {
+        "axiomasoft/packman-schema": "Optional Packman schema set governance (^0.1.2)."
     },
     "autoload": {
         "psr-4": {

@@ -45,7 +45,7 @@ final class CoveragePostgresTest extends TestCase
 
     private AccessReadProbe $reads;
 
-    private Ref $ministry;
+    private Ref $sponsor;
 
     private Ref $school;
 
@@ -69,13 +69,15 @@ final class CoveragePostgresTest extends TestCase
             $connection->setTablePrefix('sponsor_');
             $connection->selectOne("SELECT set_config('search_path', ?, false)", [$this->schema], false);
         }
+        $this->app->make('migrator')->path(dirname(__DIR__, 3).'/core/database/migrations');
+        $this->app->make('migrator')->path(dirname(__DIR__, 2).'/database/migrations');
         self::assertSame(0, Artisan::call('migrate', ['--database' => 'pgsql::direct', '--force' => true]), Artisan::output());
         foreach (['trf_pools', 'trf_consents', 'trf_reservations', 'trf_outbox'] as $table) {
             self::assertFalse($this->database->getSchemaBuilder()->hasTable($table));
         }
         $this->reads = new AccessReadProbe($this->database->getTablePrefix());
         $this->fixture = new SponsorshipApplication($this->app);
-        $this->ministry = new Ref('test', 'ministry', 'M1');
+        $this->sponsor = new Ref('test', 'sponsor', 'M1');
         $this->school = new Ref('test', 'school', 'B');
         $this->student = new Ref('test', 'student', 'studying');
     }
@@ -209,13 +211,13 @@ final class CoveragePostgresTest extends TestCase
 
     public function test_mixed_funding_explains_candidates_only_to_an_authorized_viewer(): void
     {
-        $root = $this->fixture->assignment($this->ministry);
-        $budget = new Ref('test', 'basis', 'ministry-budget');
+        $root = $this->fixture->assignment($this->sponsor);
+        $budget = new Ref('test', 'basis', 'sponsor-budget');
         $contract = new Ref('test', 'basis', 'school-contract');
         $schoolA = new Ref('test', 'school', 'A');
-        $this->save('school-A', $this->edge($root, $this->ministry, $schoolA, 'school-A', included: $budget));
-        $this->save('mixed', $this->edge($root, $this->ministry, $this->school, 'mixed', included: $budget, overage: $contract, payer: $this->school));
-        $this->save('general', new CoverageEdge($root, $this->ministry, $this->school, $this->fixture->grantRelationship('general'), priority: -100));
+        $this->save('school-A', $this->edge($root, $this->sponsor, $schoolA, 'school-A', included: $budget));
+        $this->save('mixed', $this->edge($root, $this->sponsor, $this->school, 'mixed', included: $budget, overage: $contract, payer: $this->school));
+        $this->save('general', new CoverageEdge($root, $this->sponsor, $this->school, $this->fixture->grantRelationship('general'), priority: -100));
 
         $query = $this->fixture->query($this->school);
         $decideAccess = $this->app->make(DecideAccess::class);
@@ -254,25 +256,25 @@ final class CoveragePostgresTest extends TestCase
         self::assertSame(['terms_digest'], array_keys($redacted->metadata));
 
         $schoolAResult = $this->reads->decision(fn () => $decideAccess->decide($this->fixture->query($schoolA)), searchesCoverage: true);
-        self::assertRoute($schoolAResult, ['allow', 'delegated', 'school-A', 'ministry-budget']);
+        self::assertRoute($schoolAResult, ['allow', 'delegated', 'school-A', 'sponsor-budget']);
         self::assertSame($decide->assignmentId, $schoolAResult->assignmentId);
         self::assertEquals($decide->includedFunding, $schoolAResult->includedFunding);
 
-        $this->save('mixed', $this->edge($root, $this->ministry, $this->school, 'mixed', included: $budget), 1);
+        $this->save('mixed', $this->edge($root, $this->sponsor, $this->school, 'mixed', included: $budget), 1);
         $withoutConsent = $this->reads->decision(fn () => $decideAccess->decide($query), searchesCoverage: true);
-        self::assertRoute($withoutConsent, ['allow', 'delegated', 'mixed', 'ministry-budget']);
+        self::assertRoute($withoutConsent, ['allow', 'delegated', 'mixed', 'sponsor-budget']);
         self::assertSame($decide->termId, $withoutConsent->termId);
     }
 
     public function test_s4_school_self_pay_short_circuits_a_higher_priority_sponsor(): void
     {
-        $root = $this->fixture->assignment($this->ministry);
-        $budget = new Ref('test', 'basis', 'ministry-budget');
-        $this->save('ministry', $this->edge($root, $this->ministry, $this->school, 'ministry', priority: -100, included: $budget));
+        $root = $this->fixture->assignment($this->sponsor);
+        $budget = new Ref('test', 'basis', 'sponsor-budget');
+        $this->save('sponsor', $this->edge($root, $this->sponsor, $this->school, 'sponsor', priority: -100, included: $budget));
         $query = $this->fixture->query($this->school);
         $decide = $this->app->make(DecideAccess::class);
         self::assertRoute($this->reads->decision(fn () => $decide->decide($query), searchesCoverage: true),
-            ['allow', 'delegated', 'ministry', 'ministry-budget']);
+            ['allow', 'delegated', 'sponsor', 'sponsor-budget']);
 
         $ownBasis = new Ref('test', 'basis', 'private-B-contract');
         $ownPayer = new Ref('test', 'payer', 'private-B');
@@ -286,10 +288,10 @@ final class CoveragePostgresTest extends TestCase
 
     public function test_closest_path_wins_and_self_pay_and_local_block_take_precedence(): void
     {
-        $root = $this->fixture->assignment($this->ministry);
-        $this->save('ministry', $this->edge($root, $this->ministry, $this->school, 'ministry', delegable: true));
+        $root = $this->fixture->assignment($this->sponsor);
+        $this->save('sponsor', $this->edge($root, $this->sponsor, $this->school, 'sponsor', delegable: true));
         $this->save('student-via-school', $this->edge($root, $this->school, $this->student, 'via-school', priority: -100));
-        $this->save('student-direct', $this->edge($root, $this->ministry, $this->student, 'direct', priority: 100));
+        $this->save('student-direct', $this->edge($root, $this->sponsor, $this->student, 'direct', priority: 100));
         $query = $this->fixture->query($this->student);
         $decide = $this->app->make(DecideAccess::class);
         self::assertSame('student-direct', $decide->decide($query)->coverageSelector);
@@ -303,7 +305,7 @@ final class CoveragePostgresTest extends TestCase
         $context = SponsorshipApplication::CONTEXT;
         $start = new DateTimeImmutable(SponsorshipApplication::START);
         $feature = $this->fixture->featureId;
-        $authority = $this->fixture->relationship('ministry')->authority;
+        $authority = $this->fixture->relationship('sponsor')->authority;
         $evidence = new Ref('test', 'evidence', 'subject-block');
         $input = SetOverride::input($this->school, $feature, OverrideAction::LocalBlock, $start, null, $authority, $evidence, $context);
         $blocked = $this->app->make(SetOverride::class)->override(
@@ -314,9 +316,9 @@ final class CoveragePostgresTest extends TestCase
         $schoolQuery = $this->fixture->query($this->school);
         self::assertRoute($this->reads->decision(fn () => $decide->decide($schoolQuery), searchesCoverage: false), ['deny', 'local_block']);
 
-        $other = new Ref('test', 'ministry', 'M2');
+        $other = new Ref('test', 'sponsor', 'M2');
         $otherRoot = $this->fixture->assignment($other);
-        $this->save('ministry', $this->edge($otherRoot, $other, $this->school, 'ministry-2'), 1);
+        $this->save('sponsor', $this->edge($otherRoot, $other, $this->school, 'sponsor-2'), 1);
         self::assertRoute($this->reads->decision(fn () => $decide->decide($schoolQuery), searchesCoverage: false), ['deny', 'local_block']);
 
         $schoolA = new Ref('test', 'school', 'A');
@@ -348,15 +350,15 @@ final class CoveragePostgresTest extends TestCase
         self::assertSame($before->planVersionId, $historical->planVersionId);
         self::assertSame($before->assignmentRevisionId, $historical->assignmentRevisionId);
         self::assertSame([$otherRoot, $otherRoot], $this->database->table('trf_coverages')
-            ->where('space_id', $this->fixture->space->externalId)->whereIn('coverage_key', ['ministry', 'second-school'])
+            ->where('space_id', $this->fixture->space->externalId)->whereIn('coverage_key', ['sponsor', 'second-school'])
             ->whereRaw('upper_inf(known)')->pluck('sponsor_assignment_id')->all());
         self::assertRoute($this->reads->decision(fn () => $decide->decide($schoolQuery), searchesCoverage: false), ['deny', 'local_block']);
     }
 
     public function test_coverage_fk_rejects_a_sponsor_assignment_from_another_space(): void
     {
-        $root = $this->fixture->assignment($this->ministry);
-        $this->save('school-B', $this->edge($root, $this->ministry, $this->school, 'school-B'));
+        $root = $this->fixture->assignment($this->sponsor);
+        $this->save('school-B', $this->edge($root, $this->sponsor, $this->school, 'school-B'));
         $edge = $this->database->table('trf_coverages')->where('space_id', $this->fixture->space->externalId)
             ->where('coverage_key', 'school-B');
         self::assertSame($root, $edge->value('sponsor_assignment_id'));
@@ -365,7 +367,7 @@ final class CoveragePostgresTest extends TestCase
         self::assertSame($root, $local->assignmentId);
 
         $foreign = new SponsorshipApplication($this->app);
-        $foreignRoot = $foreign->assignment($this->ministry);
+        $foreignRoot = $foreign->assignment($this->sponsor);
         self::assertNotSame($this->fixture->space->externalId, $foreign->space->externalId);
         self::assertRoute($this->reads->decision(fn () => $this->app->make(DecideAccess::class)->decide($foreign->query($this->school)),
             searchesCoverage: true), ['deny', 'no_rule']);
@@ -380,12 +382,12 @@ final class CoveragePostgresTest extends TestCase
 
     public function test_equal_rank_coalesces_only_equivalent_funding_and_explains_a_tie(): void
     {
-        $root = $this->fixture->assignment($this->ministry);
-        $budget = new Ref('test', 'basis', 'ministry-budget');
+        $root = $this->fixture->assignment($this->sponsor);
+        $budget = new Ref('test', 'basis', 'sponsor-budget');
         $overage = new Ref('test', 'basis', 'school-contract');
-        $this->save('a', $this->edge($root, $this->ministry, $this->school, 'a', included: $budget, overage: $overage, payer: $this->school));
-        $this->save('b', $this->edge($root, $this->ministry, $this->school, 'b', included: $budget, overage: $overage, payer: $this->school));
-        $this->save('c', $this->edge($root, $this->ministry, $this->school, 'c', priority: 1));
+        $this->save('a', $this->edge($root, $this->sponsor, $this->school, 'a', included: $budget, overage: $overage, payer: $this->school));
+        $this->save('b', $this->edge($root, $this->sponsor, $this->school, 'b', included: $budget, overage: $overage, payer: $this->school));
+        $this->save('c', $this->edge($root, $this->sponsor, $this->school, 'c', priority: 1));
         $query = $this->fixture->query($this->school);
         $explain = $this->app->make(ExplainAccess::class);
         $equivalent = $explain->explain($query);
@@ -396,10 +398,10 @@ final class CoveragePostgresTest extends TestCase
         ));
 
         $otherBudget = new Ref('test', 'basis', 'other-budget');
-        $this->save('b', $this->edge($root, $this->ministry, $this->school, 'b', included: $otherBudget, overage: $overage, payer: $this->school), 1);
+        $this->save('b', $this->edge($root, $this->sponsor, $this->school, 'b', included: $otherBudget, overage: $overage, payer: $this->school), 1);
         self::assertSame(DecisionReason::AmbiguousCoverage, $explain->explain($query)->reason);
 
-        $other = new Ref('test', 'ministry', 'M2');
+        $other = new Ref('test', 'sponsor', 'M2');
         $otherRoot = $this->fixture->assignment($other);
         $this->save('b', $this->edge($otherRoot, $other, $this->school, 'b', included: $budget, overage: $overage, payer: $other), 2);
         $tied = $this->reads->decision(fn () => $explain->explain($query), searchesCoverage: true);
@@ -410,20 +412,24 @@ final class CoveragePostgresTest extends TestCase
 
     public function test_writes_reject_cycles_and_missing_delegation_and_reads_reject_broken_chains(): void
     {
-        $root = $this->fixture->assignment($this->ministry);
-        $parent = $this->edge($root, $this->ministry, $this->school, 'parent');
+        $root = $this->fixture->assignment($this->sponsor);
+        $parent = $this->edge($root, $this->sponsor, $this->school, 'parent');
         $this->save('parent', $parent);
         $child = $this->edge($root, $this->school, $this->student, 'child');
         self::assertSame('delegation_unavailable', $this->fixture->set('child', $child)->rejection);
-        $this->save('parent', $this->edge($root, $this->ministry, $this->school, 'parent', delegable: true), 1);
+        $this->save('parent', $this->edge($root, $this->sponsor, $this->school, 'parent', delegable: true), 1);
         $this->fixture->requireResult($this->fixture->set('child', $child, attempt: '-after-grant'));
-        $back = $this->edge($root, $this->student, $this->ministry, 'back');
+        $back = $this->edge($root, $this->student, $this->sponsor, 'back');
         self::assertSame('coverage_cycle', $this->fixture->set('cycle', $back)->rejection);
-        self::assertSame('coverage_cycle', $this->fixture->set('self', $this->edge($root, $this->ministry, $this->ministry, 'self-loop'))->rejection);
+        self::assertSame('coverage_cycle', $this->fixture->set('self', $this->edge($root, $this->sponsor, $this->sponsor, 'self-loop'))->rejection);
 
         $decide = $this->app->make(DecideAccess::class);
         $query = $this->fixture->query($this->student);
-        self::assertSame(DecisionReason::Delegated, $decide->decide($query)->reason);
+        $decision = $decide->decide($query);
+        self::assertSame(DecisionReason::Delegated, $decision->reason);
+        self::assertSame(['parent', 'child'], array_column($decision->coveragePath, 'coverageKey'));
+        self::assertEquals([$this->sponsor, $this->school], array_column($decision->coveragePath, 'fromRef'));
+        self::assertEquals([$this->school, $this->student], array_column($decision->coveragePath, 'beneficiaryRef'));
         $evidence = $this->fixture->relations;
         $this->fixture->relations = ['child'];
         self::assertSame(DecisionReason::UnresolvedChain, $decide->decide($query)->reason);
@@ -440,12 +446,12 @@ final class CoveragePostgresTest extends TestCase
 
     public function test_retroactive_correction_replays_and_preserves_both_sides_and_previous_knowledge(): void
     {
-        $root = $this->fixture->assignment($this->ministry);
+        $root = $this->fixture->assignment($this->sponsor);
         $base = new Ref('test', 'basis', 'base');
         $replacement = new Ref('test', 'basis', 'replacement');
-        $previous = $this->fixture->set('journal', $this->edge($root, $this->ministry, $this->school, 'journal', included: $base));
+        $previous = $this->fixture->set('journal', $this->edge($root, $this->sponsor, $this->school, 'journal', included: $base));
         $this->fixture->requireResult($previous);
-        $correction = $this->edge($root, $this->ministry, $this->school, 'journal', included: $replacement);
+        $correction = $this->edge($root, $this->sponsor, $this->school, 'journal', included: $replacement);
         $period = new CoveragePeriod(new DateTimeImmutable('2026-10-03T00:00:00Z'), new DateTimeImmutable('2026-10-07T00:00:00Z'));
         $badProof = $this->fixture->proof(SetCoverage::ACTION, 'journal', 'invalid-payload', 1, []);
         self::assertSame('invalid_admin_proof', $this->app->make(SetCoverage::class)->setCoverage('journal', 1, $correction, $period, $badProof)->rejection);
@@ -477,8 +483,8 @@ final class CoveragePostgresTest extends TestCase
     public function test_the_sponsored_term_keeps_its_context_requirement_after_a_new_definition(): void
     {
         $this->fixture = new SponsorshipApplication($this->app, requiresContext: true);
-        $root = $this->fixture->assignment($this->ministry);
-        $this->save('journal', new CoverageEdge($root, $this->ministry, $this->school, $this->fixture->grantRelationship('journal')));
+        $root = $this->fixture->assignment($this->sponsor);
+        $this->save('journal', new CoverageEdge($root, $this->sponsor, $this->school, $this->fixture->grantRelationship('journal')));
         $this->fixture->publishDefinition((string) Str::uuid(), 2, requiresContext: false);
 
         $decide = $this->app->make(DecideAccess::class);
@@ -488,8 +494,8 @@ final class CoveragePostgresTest extends TestCase
 
     public function test_space_fence_is_acquired_before_journaling(): void
     {
-        $root = $this->fixture->assignment($this->ministry);
-        $edge = $this->edge($root, $this->ministry, $this->school, 'journal');
+        $root = $this->fixture->assignment($this->sponsor);
+        $edge = $this->edge($root, $this->sponsor, $this->school, 'journal');
         Config::set('tariffler.lock_timeout_ms', 30);
         Config::set('tariffler.retry.max_attempts', 1);
 

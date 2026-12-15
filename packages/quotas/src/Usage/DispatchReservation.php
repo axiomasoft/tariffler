@@ -13,6 +13,7 @@ use Tariffler\Core\Access\DecideAccess;
 use Tariffler\Core\Catalog\CatalogRejection;
 use Tariffler\Core\Contracts\AuthorityVerifier;
 use Tariffler\Core\Data\AccessQuery;
+use Tariffler\Core\Data\AuthorityProof;
 use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\CommandEffect;
 use Tariffler\Core\Data\CommandIdentity;
@@ -20,9 +21,11 @@ use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Enums\DecisionOutcome;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Core\Storage\CommandJournal;
+use Tariffler\Quotas\Data\PreparedDispatchCommand;
 use Tariffler\Quotas\Data\ReservationReceipt;
 use Tariffler\Quotas\Enums\ReservationState;
 use Tariffler\Quotas\Funding\ConfigureFunding;
+use Tariffler\Quotas\Storage\IssuesPreparedCommands;
 use Tariffler\Quotas\Storage\QuotaStore;
 use Tariffler\Quotas\Storage\UsageStore;
 
@@ -32,6 +35,8 @@ use Tariffler\Quotas\Storage\UsageStore;
  */
 final readonly class DispatchReservation
 {
+    use IssuesPreparedCommands;
+
     public const string AUTHORIZE = 'authorize_dispatch';
 
     public const string RENEW = 'renew_reservation';
@@ -50,7 +55,9 @@ final readonly class DispatchReservation
         private ConfigureFunding $funding,
         private QuotaStore $quotas,
         private UsageStore $store,
-    ) {}
+    ) {
+        $this->issued = new \WeakMap;
+    }
 
     /** @return array<string, mixed> */
     public static function input(
@@ -93,6 +100,34 @@ final readonly class DispatchReservation
         }
 
         return $this->transition($identity, $query, $noEffect === null ? self::RELEASE : self::NO_EFFECT,
+            $reservationId, $stateVersion, $fence, $attempt, noEffect: $noEffect);
+    }
+
+    public function prepareAuthorize(
+        CommandIdentity $identity, AccessQuery $query, string $reservationId, int $stateVersion, int $fence, string $attempt,
+    ): PreparedDispatchCommand {
+        return $this->prepareDispatch($identity, $query, self::AUTHORIZE, $reservationId, $stateVersion, $fence, $attempt);
+    }
+
+    public function prepareRenew(
+        CommandIdentity $identity, AccessQuery $query, string $reservationId, int $stateVersion, int $fence, DateTimeImmutable $leaseUntil,
+    ): PreparedDispatchCommand {
+        return $this->prepareDispatch($identity, $query, self::RENEW, $reservationId, $stateVersion, $fence, leaseUntil: $leaseUntil);
+    }
+
+    /**
+     * After dispatch, the verifier must attest to no effect for the supplied evidence and exact attempt.
+     * The no-effect authority is distinct from the authority to cancel a held reservation.
+     */
+    public function prepareRelease(
+        CommandIdentity $identity, AccessQuery $query, string $reservationId, int $stateVersion, int $fence,
+        ?string $attempt = null, ?Ref $noEffect = null,
+    ): PreparedDispatchCommand {
+        if (($attempt === null) !== ($noEffect === null)) {
+            throw new InvalidArgumentException('No-effect release requires both an attempt and evidence reference.');
+        }
+
+        return $this->prepareDispatch($identity, $query, $noEffect === null ? self::RELEASE : self::NO_EFFECT,
             $reservationId, $stateVersion, $fence, $attempt, noEffect: $noEffect);
     }
 
@@ -141,96 +176,127 @@ final readonly class DispatchReservation
         CommandIdentity $identity, AccessQuery $query, string $action, string $id, int $version, int $fence,
         ?string $attempt = null, ?DateTimeImmutable $leaseUntil = null, ?Ref $noEffect = null,
     ): ReservationReceipt {
-        $id = UsageStore::uuid($id);
-        $attempt = Ref::normalizeId($attempt);
-        UsageStore::matchIdentity($identity, $query, $action, self::input($query, $id, $version, $fence, $attempt, $leaseUntil, $noEffect));
-        $direct = $this->store->outsideTransaction();
-        $proof = $this->verifier->verify($query, $action, $identity->operationKey);
-        if (($failure = $this->store->checkProof($direct, $identity, $query, $proof)) !== null) {
-            return UsageStore::refused($direct, $identity, $failure);
-        }
-
-        $receipt = $this->journal->run($identity, function (PostgresConnection $db) use (
-            $identity, $query, $proof, $action, $id, $version, $fence, $attempt, $leaseUntil, $noEffect,
-        ): CommandEffect {
-            $space = $identity->space->externalId;
-            $decision = null;
-            if ($action === self::AUTHORIZE || $action === self::RENEW) {
-                $decision = $this->access->decideInTransaction($db, UsageStore::currentQuery($query), $proof, $action, $identity->operationKey);
-                if ($decision->outcome !== DecisionOutcome::Allow) {
-                    return UsageStore::reject($decision->reason->value, $decision->outcome);
-                }
-            } else {
-                $this->quotas->policyEpoch($db, $space, lock: true);
-                if (($failure = $this->store->checkProof($db, $identity, $query, $proof, lock: true)) !== null) {
-                    return UsageStore::reject($failure->value);
-                }
-            }
-            $windows = $this->store->lockReservationWindows($db, $space, $id);
-            $row = $this->store->reservation($db, $space, $id, lock: true);
-            if ($row === null || Ref::fromKey($row->source_ref)?->key() !== $identity->source->key()) {
-                return UsageStore::reject('reservation_unavailable');
-            }
-            $snapshot = $this->store->snapshot($db, $row);
-            if (! UsageStore::sameSubject($query, $snapshot)) {
-                return UsageStore::reject('reservation_unavailable');
-            }
-            if ($row->fence !== $fence || $row->state_version !== $version) {
-                return UsageStore::reject('stale');
-            }
-            $now = CommandJournal::now($db);
-            $failure = $this->authority->check($db, $space, $decision === null ? $proof->evidences : $decision->verifiedEvidences, $action, $now);
-            if ($failure !== null) {
-                return UsageStore::reject($failure->value);
-            }
-            if ($decision === null) {
-                return $this->releaseLocked($db, $row, $identity, $attempt, $noEffect, $now);
-            }
-
-            if ($row->state !== ReservationState::Held->value || $now >= new DateTimeImmutable($row->lease_until)) {
-                return UsageStore::reject('stale');
-            }
-            foreach ($windows as $window) {
-                if ($window->status !== 'open') {
-                    return UsageStore::reject('stream_window_sealed');
-                }
-            }
-            if ($windows === [] || $now >= new DateTimeImmutable($snapshot->admitted_until)
-                || CanonicalJson::encode($snapshot->coverage) !== CanonicalJson::encode(UsageStore::coverageKey($decision))) {
-                return UsageStore::reject('stale_admission');
-            }
-            $binding = $this->funding->bindingAt($db, $space, $decision, $snapshot->meter->id, $now)['binding'];
-            if ($binding === null || $binding->id !== $snapshot->binding_id) {
-                return UsageStore::reject('stale_admission');
-            }
-            if ($snapshot->billable_max !== '0') {
-                $basis = $decision->overageFunding;
-                $consent = $basis === null ? null : $this->funding->consentAt(
-                    $db, $space, $basis, $snapshot->meter->id, $now, $decision->policyEpoch, $decision->payerRef,
-                );
-                if ($consent === null || ! isset($snapshot->consent) || $consent->id !== $snapshot->consent->id
-                    || $consent->billing_route_version !== $snapshot->consent->billing_route_version) {
-                    return UsageStore::reject('stale_admission');
-                }
-            }
-
-            if ($action === self::RENEW) {
-                if ($leaseUntil === null || $leaseUntil <= new DateTimeImmutable($row->lease_until)
-                    || $leaseUntil > new DateTimeImmutable($snapshot->admitted_until)) {
-                    return UsageStore::reject('lease_outside_admission');
-                }
-                $row = $this->store->cas($db, $row, ReservationState::Held, ['lease_until' => CatalogStore::timestamp($leaseUntil)]);
-
-                return new CommandEffect(ref: $id, body: UsageStore::stateBody($row));
-            }
-            $row = $this->store->cas($db, $row, ReservationState::Dispatching, [
-                'dispatch_attempt' => $attempt, 'lease_until' => CatalogStore::timestamp($now->modify('+60 seconds')),
-            ]);
-
-            return new CommandEffect(ref: $id, body: UsageStore::stateBody($row));
-        });
+        $prepared = $this->prepareDispatch($identity, $query, $action, $id, $version, $fence, $attempt, $leaseUntil, $noEffect);
+        $receipt = $this->journal->standalone($identity, fn (PostgresConnection $db) => $this->executePreparedDispatch($db, $prepared)->command);
 
         return new ReservationReceipt($receipt, committedDispatch: $action === self::AUTHORIZE);
+    }
+
+    public function prepareDispatch(
+        CommandIdentity $identity, AccessQuery $query, string $action, string $reservationId, int $stateVersion, int $fence,
+        ?string $attempt = null, ?DateTimeImmutable $leaseUntil = null, ?Ref $noEffect = null,
+    ): PreparedDispatchCommand {
+        $this->store->outsideTransaction();
+        $valid = match ($action) {
+            self::AUTHORIZE => $attempt !== null && $leaseUntil === null && $noEffect === null,
+            self::RENEW => $attempt === null && $leaseUntil !== null && $noEffect === null,
+            self::RELEASE => $attempt === null && $leaseUntil === null && $noEffect === null,
+            self::NO_EFFECT => $attempt !== null && $noEffect !== null && $leaseUntil === null,
+            default => false,
+        };
+        if (! $valid) {
+            throw new InvalidArgumentException('Invalid reservation transition or action-specific arguments.');
+        }
+        $id = UsageStore::uuid($reservationId);
+        $attempt = Ref::normalizeId($attempt);
+        [$proof, $previous] = $this->store->prepareAuthority($this->verifier, $identity, $query, $action,
+            self::input($query, $id, $stateVersion, $fence, $attempt, $leaseUntil, $noEffect));
+
+        return $this->issue(new PreparedDispatchCommand($identity, $query, $proof, $action, $id, $stateVersion, $fence,
+            $attempt, $leaseUntil, $noEffect, $previous === null ? null : new ReservationReceipt($previous)));
+    }
+
+    public function executePreparedDispatch(PostgresConnection $db, PreparedDispatchCommand $prepared): ReservationReceipt
+    {
+        $this->requireIssued($prepared);
+        $receipt = $this->store->runRevisionInTransaction($db, $prepared->identity, $prepared->query, $prepared->proof,
+            $prepared->immediateReceipt?->command,
+            fn (PostgresConnection $tx) => $this->transitionLocked($tx, $prepared->identity, $prepared->query, $prepared->proof,
+                $prepared->action, $prepared->reservationId, $prepared->stateVersion, $prepared->fence,
+                $prepared->attempt, $prepared->leaseUntil, $prepared->noEffect));
+
+        return new ReservationReceipt($receipt);
+    }
+
+    private function transitionLocked(PostgresConnection $db, CommandIdentity $identity, AccessQuery $query, AuthorityProof $proof,
+        string $action, string $id, int $version, int $fence, ?string $attempt, ?DateTimeImmutable $leaseUntil, ?Ref $noEffect): CommandEffect
+    {
+        $space = $identity->space->externalId;
+        $decision = null;
+        if ($action === self::AUTHORIZE || $action === self::RENEW) {
+            $decision = $this->access->decideInTransaction($db, UsageStore::currentQuery($query), $proof, $action, $identity->operationKey);
+            if ($decision->outcome !== DecisionOutcome::Allow) {
+                return UsageStore::reject($decision->reason->value, $decision->outcome);
+            }
+        } else {
+            $this->quotas->policyEpoch($db, $space, lock: true);
+            if (($failure = $this->store->checkProof($db, $identity, $query, $proof, lock: true)) !== null) {
+                return UsageStore::reject($failure->value);
+            }
+        }
+        $windows = $this->store->lockReservationWindows($db, $space, $id);
+        $row = $this->store->reservation($db, $space, $id, lock: true);
+        if ($row === null || Ref::fromKey($row->source_ref)?->key() !== $identity->source->key()) {
+            return UsageStore::reject('reservation_unavailable');
+        }
+        $snapshot = $this->store->snapshot($db, $row);
+        if (! UsageStore::sameSubject($query, $snapshot)) {
+            return UsageStore::reject('reservation_unavailable');
+        }
+        if ($row->fence !== $fence || $row->state_version !== $version) {
+            return UsageStore::reject('stale');
+        }
+        $now = CommandJournal::now($db);
+        $failure = $this->authority->check($db, $space, $decision === null ? $proof->evidences : $decision->verifiedEvidences, $action, $now);
+        if ($failure !== null) {
+            return UsageStore::reject($failure->value);
+        }
+        if ($decision === null) {
+            return $this->releaseLocked($db, $row, $identity, $attempt, $noEffect, $now);
+        }
+
+        if ($row->state !== ReservationState::Held->value || $now >= new DateTimeImmutable($row->lease_until)) {
+            return UsageStore::reject('stale');
+        }
+        foreach ($windows as $window) {
+            if ($window->status !== 'open') {
+                return UsageStore::reject('stream_window_sealed');
+            }
+        }
+        if ($windows === [] || $now >= new DateTimeImmutable($snapshot->admitted_until)
+            || CanonicalJson::encode($snapshot->coverage) !== CanonicalJson::encode(UsageStore::coverageKey($decision))) {
+            return UsageStore::reject('stale_admission');
+        }
+        $binding = $this->funding->bindingAt($db, $space, $decision, $snapshot->meter->id, $now, coveragePath: $query->coveragePath)['binding'];
+        if ($binding === null || $binding->id !== $snapshot->binding_id) {
+            return UsageStore::reject('stale_admission');
+        }
+        if ($snapshot->billable_max !== '0') {
+            $basis = $decision->overageFunding;
+            $consent = $basis === null ? null : $this->funding->consentAt(
+                $db, $space, $basis, $snapshot->meter->id, $now, $decision->policyEpoch, $decision->payerRef,
+            );
+            if ($consent === null || ! isset($snapshot->consent) || $consent->id !== $snapshot->consent->id
+                || $consent->billing_route_version !== $snapshot->consent->billing_route_version) {
+                return UsageStore::reject('stale_admission');
+            }
+        }
+
+        if ($action === self::RENEW) {
+            if ($leaseUntil === null || $leaseUntil <= new DateTimeImmutable($row->lease_until)
+                || $leaseUntil > new DateTimeImmutable($snapshot->admitted_until)) {
+                return UsageStore::reject('lease_outside_admission');
+            }
+            $row = $this->store->cas($db, $row, ReservationState::Held, ['lease_until' => CatalogStore::timestamp($leaseUntil)]);
+
+            return new CommandEffect(ref: $id, body: UsageStore::stateBody($row));
+        }
+        $row = $this->store->cas($db, $row, ReservationState::Dispatching, [
+            'dispatch_attempt' => $attempt, 'lease_until' => CatalogStore::timestamp($now->modify('+60 seconds')),
+        ]);
+
+        return new CommandEffect(ref: $id, body: UsageStore::stateBody($row));
+
     }
 
     /** @param Reservation $row */

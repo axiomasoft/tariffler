@@ -85,7 +85,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/php
         with:
-          php: '8.4'
+          php: '8.6'
       - name: Validate manifests, audit locked dependencies and analyse
         run: |
           composer validate --strict
@@ -101,7 +101,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ['8.4', '8.5']
+        php: ['8.4', '8.5', '8.6']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -118,7 +118,7 @@ jobs:
     timeout-minutes: 25
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:19.0-trixie
         env:
           POSTGRES_USER: tariffler
           POSTGRES_PASSWORD: tariffler_ci
@@ -141,7 +141,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/php
         with:
-          php: '8.4'
+          php: '8.6'
       - env:
           TARIFFLER_E72_RECOVERY_REPORT: ${{ runner.temp }}/recovery.json
         run: |
@@ -169,7 +169,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/php
         with:
-          php: '8.4'
+          php: '8.6'
       - id: build
         env:
           TARIFFLER_DIST: ${{ runner.temp }}/tariffler-dist
@@ -197,10 +197,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php: ['8.4', '8.5']
+        php: ['8.4', '8.5', '8.6']
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:19.0-trixie
         env:
           POSTGRES_USER: tariffler
           POSTGRES_PASSWORD: tariffler_ci

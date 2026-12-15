@@ -1,0 +1,11 @@
+{
+  "package": "axiomasoft/tariffler",
+  "version": "v1",
+  "migrations": "migrations/manifest.json",
+  "fixtures": {
+    "reserve": 1,
+    "replay_idempotent": 1,
+    "expire": 1,
+    "plan_switch": 1
+  }
+}
