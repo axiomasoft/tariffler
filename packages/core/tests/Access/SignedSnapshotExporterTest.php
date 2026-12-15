@@ -57,6 +57,10 @@ final class SignedSnapshotExporterTest extends TestCase
             'conf:resto',
             'addon:ai_autopilot',
             'addon:local_ai_airgap',
+            'conf:enterprise',
+            'addon:seat_single',
+            'addon:ai_subscription',
+            'addon:ai_metered',
         ];
 
         self::assertSame($expectedCanonical, SlotRegistry::canonicalKeys());
@@ -85,7 +89,7 @@ final class SignedSnapshotExporterTest extends TestCase
         }
         $first = AccountingSlotsSeeder::definitionsForSpace($spaceId);
         $second = AccountingSlotsSeeder::definitionsForSpace($spaceId);
-        self::assertCount(9, $first);
+        self::assertCount(13, $first);
         self::assertSame($first, $second);
         self::assertSame($expectedCanonical, array_column($first, 'feature_key'));
         self::assertSame(BuiltinFeatureEvaluator::ID, AccountingSlotsSeeder::HANDLER_ID);
@@ -122,7 +126,7 @@ final class SignedSnapshotExporterTest extends TestCase
         );
         $compiled = $compiler->compile($this->fakeTermRowConnection($termRows), $spaceId, $versionId, null);
 
-        self::assertCount(9, $compiled['terms']);
+        self::assertCount(13, $compiled['terms']);
         self::assertSame($expectedCanonical, array_keys($compiled['terms']));
         self::assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', $compiled['digest']);
         foreach ($expectedCanonical as $slotKey) {

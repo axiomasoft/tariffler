@@ -13,6 +13,7 @@ final class LegacyUuidBridge
 
     /** @var array<string, string> */
     public const array ENTITY_PREFIXES = [
+        'assignment_revision' => 'trf_rev_',
         'tenant' => 'ten_', 'reservation' => 'ail_', 'seat_allocation' => 'lse_', 'consent' => 'cns_',
         'payer' => 'pyr_', 'organization' => 'org_', 'user' => 'usr_', 'instance' => 'inst_',
     ];

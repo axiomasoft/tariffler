@@ -100,6 +100,7 @@ final readonly class SignedSnapshotExporter
     /** @var list<string> */
     private const array COMMERCIAL_QUOTA_INT_FIELDS = [
         'max_active_orgs',
+        'max_active_venues',
         'max_concurrent_seats',
         'occupied_seats',
     ];
@@ -518,6 +519,12 @@ final readonly class SignedSnapshotExporter
             $payload['metadata'] = self::toCanonicalObject($metadata);
         }
 
+        // Expose signed metadata to the SDK's TarifflerSnapshotPayloadV1 parser.
+        foreach (['product_code', 'edition', 'scope_key', 'scope_attrs'] as $field) {
+            if (array_key_exists($field, $metadata)) {
+                $payload[$field] = $metadata[$field];
+            }
+        }
         self::assertNoForbiddenEnvelopeKeys($payload);
 
         $canonicalJson = CanonicalJson::encode($payload);
@@ -2011,8 +2018,14 @@ final readonly class SignedSnapshotExporter
                 continue;
             }
             if (in_array($keyStr, self::COMMERCIAL_QUOTA_INT_FIELDS, true)) {
-                if (! is_int($value) || $value < 0 || $value > self::MAX_SAFE_JCS_INT) {
-                    throw new InvalidArgumentException("Commercial quota [$keyStr] must be a non-negative safe integer.");
+                if ($value === null && $keyStr !== 'occupied_seats') {
+                    $normalized[$keyStr] = null;
+
+                    continue;
+                }
+                $maximum = $keyStr === 'occupied_seats' ? self::MAX_SAFE_JCS_INT : 4_294_967_295;
+                if (! is_int($value) || $value < 0 || $value > $maximum) {
+                    throw new InvalidArgumentException("Commercial quota [$keyStr] must be a non-negative integer up to $maximum.");
                 }
                 $normalized[$keyStr] = $value;
 

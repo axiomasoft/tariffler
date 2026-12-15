@@ -125,6 +125,42 @@ final readonly class SlotRegistry
             'degradation_mode' => 'deterministic_fallback',
             'feature_kind' => 'boolean',
         ],
+        'conf:enterprise' => [
+            'key' => 'conf:enterprise',
+            'category' => 'configuration',
+            'title' => 'Enterprise',
+            'aliases' => [],
+            'requires' => [self::SLOT_APP_ACCOUNTING],
+            'degradation_mode' => 'read_only_historical',
+            'feature_kind' => 'boolean',
+        ],
+        'addon:seat_single' => [
+            'key' => 'addon:seat_single',
+            'category' => 'addon',
+            'title' => 'Single additional seat',
+            'aliases' => [],
+            'requires' => [self::SLOT_APP_ACCOUNTING],
+            'degradation_mode' => 'deterministic_fallback',
+            'feature_kind' => 'boolean',
+        ],
+        'addon:ai_subscription' => [
+            'key' => 'addon:ai_subscription',
+            'category' => 'addon',
+            'title' => 'AI subscription',
+            'aliases' => [],
+            'requires' => [self::SLOT_APP_ACCOUNTING],
+            'degradation_mode' => 'deterministic_fallback',
+            'feature_kind' => 'boolean',
+        ],
+        'addon:ai_metered' => [
+            'key' => 'addon:ai_metered',
+            'category' => 'addon',
+            'title' => 'Metered AI',
+            'aliases' => [],
+            'requires' => [self::SLOT_APP_ACCOUNTING],
+            'degradation_mode' => 'deterministic_fallback',
+            'feature_kind' => 'metered',
+        ],
     ];
 
     /**
