@@ -20,6 +20,7 @@ final class S21MigrationGuardTest extends TestCase
     {
         $app = new Application(dirname(__DIR__, 2));
         $app->instance('config', clone $this->app->make('config'));
+        $app->make('config')->set('database.default', 'pgsql');
         $app->make('config')->set('packman.schema.auto_load_migrations', false);
 
         foreach ([
@@ -83,6 +84,7 @@ final class S21MigrationGuardTest extends TestCase
     {
         $app = new Application(dirname(__DIR__, 2));
         $app->instance('config', clone $this->app->make('config'));
+        $app->make('config')->set('database.default', 'pgsql');
 
         foreach (['files', 'events', 'db.factory', 'db', 'migration.repository', 'migrator'] as $service) {
             $app->instance($service, $this->app->make($service));
