@@ -284,7 +284,7 @@ final readonly class UsageRevisions
             $held = $settling ? $max : '0';
             if ($isIncluded) {
                 $balance = $resources['pools'][$part->pool_id];
-                $grant = $resources['grants'][$part->grant_id] ?? null;
+                $grant = $part->grant_id !== null ? ($resources['grants'][$part->grant_id] ?? null) : null;
                 $free = match (true) {
                     $balance->granted === null => bcsub(self::NUMERIC_MAX, $balance->used, 0),
                     $settling => $held,
@@ -309,7 +309,8 @@ final readonly class UsageRevisions
                     }
                 }
             } else {
-                $cap = $resources['consents'][$part->consent_window_id];
+                $consentWindowId = $part->consent_window_id ?? throw new LogicException('A paid part requires its consent window.');
+                $cap = $resources['consents'][$consentWindowId];
                 $consent = $snapshot->consent ?? throw new LogicException('A paid part requires its original consent.');
                 $limit = MinorUnits::min($cap->cap_minor, $snapshot->consent_window_limit ?? $consent->cap_minor);
                 $free = $settling ? $held : MinorUnits::max('0', bcsub(bcsub($limit, $cap->held, 0), $cap->used, 0));

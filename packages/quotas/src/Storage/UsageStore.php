@@ -646,7 +646,7 @@ final readonly class UsageStore
         /** @var array<string, numeric-string> $partsHeldByWindow */
         $partsHeldByWindow = [];
         foreach (array_reverse($parts) as $part) {
-            $grant = $grants[$part->grant_id] ?? null;
+            $grant = $part->grant_id !== null ? ($grants[$part->grant_id] ?? null) : null;
             $expired = self::closed($grant, $at);
             $heldDelta = bcsub('0', $part->included_max, 0);
             $this->move($db, $space, $part, $source, $at, $kind, $heldDelta,

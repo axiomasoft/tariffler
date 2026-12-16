@@ -21,6 +21,11 @@ final class ProviderTest extends TestCase
         return [PluginsServiceProvider::class, TarifflerServiceProvider::class];
     }
 
+    protected function defineEnvironment($app): void
+    {
+        $app['config']->set('database.default', 'pgsql');
+    }
+
     public function test_provider_registers_config_plugin_and_migration(): void
     {
         self::assertInstanceOf(TarifflerServiceProvider::class, $this->app->getProvider(TarifflerServiceProvider::class));

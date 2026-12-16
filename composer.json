@@ -16,14 +16,232 @@
                 }
             }
         },
-        "packman": {
-            "type": "composer",
-            "url": "https://raw.githubusercontent.com/axiomasoft/packman/v0.1.2/resources/distribution/packages.json",
-            "only": ["axiomasoft/packman", "axiomasoft/packman-plugins", "axiomasoft/packman-schema"]
+        "axiomasoft-packman": {
+            "type": "package",
+            "package": {
+                "name": "axiomasoft/packman",
+                "description": "Packman unified ecosystem kernel — attributes, foundation registrars, context contracts, JsonDocument, configuration options/compiler/cache, RFC 9457 error registry, doctor diagnostics, domain events, features, and settings contracts.",
+                "type": "library",
+                "license": "MIT",
+                "keywords": [
+                    "packman",
+                    "php",
+                    "kernel",
+                    "attributes",
+                    "config",
+                    "errors",
+                    "doctor",
+                    "laravel"
+                ],
+                "authors": [
+                    {
+                        "name": "Dmitry Vostrikov",
+                        "email": "dv.vostrikov@gmail.com"
+                    }
+                ],
+                "homepage": "https://github.com/axiomasoft/packman",
+                "support": {
+                    "issues": "https://github.com/axiomasoft/packman/issues",
+                    "source": "https://github.com/axiomasoft/packman",
+                    "security": "https://github.com/axiomasoft/packman/blob/main/SECURITY.md"
+                },
+                "require": {
+                    "php": ">=8.5 <8.7",
+                    "psr/clock": "^1.0"
+                },
+                "suggest": {
+                    "illuminate/console": "Optional Laravel Artisan console commands (`packman:doctor`, `packman:config:validate`).",
+                    "illuminate/contracts": "Optional Laravel container, event dispatcher, config, and validation bindings.",
+                    "illuminate/database": "Optional schema status checks in Laravel applications.",
+                    "illuminate/support": "Optional PackmanServiceProvider auto-discovery and Laravel adapters."
+                },
+                "autoload": {
+                    "psr-4": {
+                        "Packman\\": "packages/core/src/"
+                    }
+                },
+                "autoload-dev": {
+                    "psr-4": {
+                        "Packman\\Core\\Tests\\": "packages/core/tests/"
+                    }
+                },
+                "extra": {
+                    "packman": {
+                        "schema-version": 1,
+                        "package-type": "kernel",
+                        "stability": "stable",
+                        "error-prefix": "packman",
+                        "owns": [
+                            "Attributes",
+                            "Config",
+                            "Context",
+                            "Data",
+                            "Doctor",
+                            "Errors",
+                            "Events",
+                            "Features",
+                            "Foundation",
+                            "Settings"
+                        ]
+                    },
+                    "laravel": {
+                        "providers": [
+                            "Packman\\PackmanServiceProvider"
+                        ]
+                    },
+                    "branch-alias": {
+                        "dev-main": "0.1.x-dev"
+                    }
+                },
+                "version": "0.1.4",
+                "source": {
+                    "type": "git",
+                    "url": "https://github.com/axiomasoft/packman.git",
+                    "reference": "909b7472e57af20eb65e85bbc7434a2c912655bb"
+                },
+                "dist": {
+                    "type": "zip",
+                    "url": "https://github.com/axiomasoft/packman/archive/909b7472e57af20eb65e85bbc7434a2c912655bb.zip",
+                    "reference": "909b7472e57af20eb65e85bbc7434a2c912655bb"
+                }
+            }
+        },
+        "axiomasoft-packman-plugins": {
+            "type": "package",
+            "package": {
+                "name": "axiomasoft/packman-plugins",
+                "description": "Universal Packman intra-package plugin graph compiler, capabilities, typed slots, and immutable contribution registry.",
+                "type": "library",
+                "license": "MIT",
+                "authors": [
+                    {
+                        "name": "Dmitry Vostrikov",
+                        "email": "dv.vostrikov@gmail.com"
+                    }
+                ],
+                "homepage": "https://github.com/axiomasoft/packman",
+                "support": {
+                    "issues": "https://github.com/axiomasoft/packman/issues",
+                    "source": "https://github.com/axiomasoft/packman",
+                    "security": "https://github.com/axiomasoft/packman/blob/main/SECURITY.md"
+                },
+                "require": {
+                    "php": ">=8.5 <8.7",
+                    "axiomasoft/packman": "^0.1.1",
+                    "illuminate/console": "^12.0|^13.0",
+                    "illuminate/container": "^12.0|^13.0",
+                    "illuminate/contracts": "^12.0|^13.0",
+                    "illuminate/support": "^12.0|^13.0"
+                },
+                "conflict": {
+                    "axiomasoft/packman-schema": "<0.1.1"
+                },
+                "suggest": {
+                    "axiomasoft/packman-schema": "Optional schema ownership integration for plugins declaring owned schema nouns."
+                },
+                "autoload": {
+                    "psr-4": {
+                        "Packman\\Plugins\\": "packages/plugins/src/"
+                    }
+                },
+                "autoload-dev": {
+                    "psr-4": {
+                        "Packman\\Plugins\\Tests\\": "packages/plugins/tests/"
+                    }
+                },
+                "extra": {
+                    "packman": {
+                        "error-prefix": "plugins"
+                    },
+                    "laravel": {
+                        "providers": [
+                            "Packman\\Plugins\\Laravel\\PluginsServiceProvider"
+                        ]
+                    },
+                    "branch-alias": {
+                        "dev-main": "0.1.x-dev"
+                    }
+                },
+                "version": "0.1.4",
+                "source": {
+                    "type": "git",
+                    "url": "https://github.com/axiomasoft/packman.git",
+                    "reference": "909b7472e57af20eb65e85bbc7434a2c912655bb"
+                },
+                "dist": {
+                    "type": "zip",
+                    "url": "https://github.com/axiomasoft/packman/archive/909b7472e57af20eb65e85bbc7434a2c912655bb.zip",
+                    "reference": "909b7472e57af20eb65e85bbc7434a2c912655bb"
+                }
+            }
+        },
+        "axiomasoft-packman-schema": {
+            "type": "package",
+            "package": {
+                "name": "axiomasoft/packman-schema",
+                "description": "Universal Packman schema governance, schema sets, table ownership, prefix fingerprinting, PostgreSQL constraint naming, and step compiler.",
+                "type": "library",
+                "license": "MIT",
+                "authors": [
+                    {
+                        "name": "Dmitry Vostrikov",
+                        "email": "dv.vostrikov@gmail.com"
+                    }
+                ],
+                "homepage": "https://github.com/axiomasoft/packman",
+                "support": {
+                    "issues": "https://github.com/axiomasoft/packman/issues",
+                    "source": "https://github.com/axiomasoft/packman",
+                    "security": "https://github.com/axiomasoft/packman/blob/main/SECURITY.md"
+                },
+                "require": {
+                    "php": ">=8.5 <8.7",
+                    "axiomasoft/packman": "^0.1",
+                    "illuminate/console": "^12.0|^13.0",
+                    "illuminate/contracts": "^12.0|^13.0",
+                    "illuminate/database": "^12.0|^13.0",
+                    "illuminate/support": "^12.0|^13.0",
+                    "psr/clock": "^1.0"
+                },
+                "autoload": {
+                    "psr-4": {
+                        "Packman\\Schema\\": "packages/schema/src/"
+                    }
+                },
+                "autoload-dev": {
+                    "psr-4": {
+                        "Packman\\Schema\\Tests\\": "packages/schema/tests/"
+                    }
+                },
+                "extra": {
+                    "packman": {
+                        "error-prefix": "schema"
+                    },
+                    "laravel": {
+                        "providers": [
+                            "Packman\\Schema\\Laravel\\SchemaServiceProvider"
+                        ]
+                    },
+                    "branch-alias": {
+                        "dev-main": "0.1.x-dev"
+                    }
+                },
+                "version": "0.1.4",
+                "source": {
+                    "type": "git",
+                    "url": "https://github.com/axiomasoft/packman.git",
+                    "reference": "909b7472e57af20eb65e85bbc7434a2c912655bb"
+                },
+                "dist": {
+                    "type": "zip",
+                    "url": "https://github.com/axiomasoft/packman/archive/909b7472e57af20eb65e85bbc7434a2c912655bb.zip",
+                    "reference": "909b7472e57af20eb65e85bbc7434a2c912655bb"
+                }
+            }
         }
     },
     "require": {
-        "php": ">=8.4 <8.7",
+        "php": ">=8.5 <8.7",
         "axiomasoft/tariffler": "dev-main as 0.1.0",
         "axiomasoft/tariffler-quotas": "dev-main",
         "axiomasoft/tariffler-sponsorship": "dev-main"

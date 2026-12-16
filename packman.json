@@ -1,9 +1,9 @@
 {
-    "$schema": "https://raw.githubusercontent.com/axiomasoft/packman/v0.1.2/schemas/packman.schema.json",
+    "$schema": "https://raw.githubusercontent.com/axiomasoft/packman/909b7472e57af20eb65e85bbc7434a2c912655bb/schemas/packman.schema.json",
     "schema_version": 1,
     "name": "axiomasoft/tariffler-monorepo",
     "profile": "modular-platform",
-    "php": ">=8.4 <8.7",
+    "php": ">=8.5 <8.7",
     "phpstan_level": "max",
     "packages": [
         {

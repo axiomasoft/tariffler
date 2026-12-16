@@ -4,7 +4,7 @@
     "type": "library",
     "license": "proprietary",
     "require": {
-        "php": ">=8.4 <8.7",
+        "php": ">=8.5 <8.7",
         "ext-bcmath": "*",
         "axiomasoft/packman": "^0.1.2",
         "axiomasoft/packman-plugins": "^0.1.2",
@@ -16,9 +16,15 @@
         "axiomasoft/packman-schema": "Optional Packman schema set governance (^0.1.2)."
     },
     "autoload": {
-        "psr-4": {"Tariffler\\Quotas\\": "src/"}
+        "psr-4": {
+            "Tariffler\\Quotas\\": "src/"
+        }
     },
     "extra": {
-        "laravel": {"providers": ["Tariffler\\Quotas\\QuotasServiceProvider"]}
+        "laravel": {
+            "providers": [
+                "Tariffler\\Quotas\\QuotasServiceProvider"
+            ]
+        }
     }
 }
