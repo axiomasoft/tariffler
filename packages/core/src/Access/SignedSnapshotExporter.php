@@ -2352,7 +2352,7 @@ final readonly class SignedSnapshotExporter
             } else {
                 $borrow = 0;
             }
-            $result = chr($diff + 48).$result;
+            $result = chr(($diff + 48) & 0xFF).$result;
             $i--;
             $j--;
         }
