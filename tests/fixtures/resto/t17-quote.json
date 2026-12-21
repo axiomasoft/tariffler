@@ -1,0 +1,31 @@
+{
+  "venues": ["ven_01J00000000000000000000001", "ven_01J00000000000000000000002", "ven_01J00000000000000000000003", "ven_01J00000000000000000000004", "ven_01J00000000000000000000005"],
+  "timezone": "Europe/Berlin",
+  "activation": "2026-09-15T22:00:00Z",
+  "quote": {
+    "billing_account_ref": "ten_01J00000000000000000000001",
+    "source_revision": "B4.demo.free.v1",
+    "currency": "RUB",
+    "period_start": "2026-08-31T22:00:00Z",
+    "period_end": "2026-09-30T22:00:00Z",
+    "total_amount": {"minor":"72750","currency":"RUB"},
+    "lines": [
+      {"line_ref":"ven_01J00000000000000000000001.venue","base_amount":{"currency":"RUB","minor":"10000"},"quantity":"1","numerator":"1","denominator":"1","rounding_mode":"HALF_EVEN","amount":{"currency":"RUB","minor":"10000"},"tax_regime":"demo","revrec_policy":"OVER_TIME_DAILY"},
+      {"line_ref":"ven_01J00000000000000000000001.hosting","base_amount":{"currency":"RUB","minor":"3000"},"quantity":"1","numerator":"1","denominator":"1","rounding_mode":"HALF_EVEN","amount":{"currency":"RUB","minor":"3000"},"tax_regime":"demo","revrec_policy":"OVER_TIME_DAILY"},
+      {"line_ref":"ven_01J00000000000000000000001.extraPos","base_amount":{"currency":"RUB","minor":"2000"},"quantity":"1","numerator":"1","denominator":"1","rounding_mode":"HALF_EVEN","amount":{"currency":"RUB","minor":"2000"},"tax_regime":"demo","revrec_policy":"OVER_TIME_DAILY"},
+      {"line_ref":"ven_01J00000000000000000000001.delivery","base_amount":{"currency":"RUB","minor":"1500"},"quantity":"1","numerator":"1","denominator":"1","rounding_mode":"HALF_EVEN","amount":{"currency":"RUB","minor":"1500"},"tax_regime":"demo","revrec_policy":"OVER_TIME_DAILY"},
+      {"line_ref":"ven_01J00000000000000000000001.externalLoyalty","base_amount":{"currency":"RUB","minor":"0"},"quantity":"1","numerator":"1","denominator":"1","rounding_mode":"HALF_EVEN","amount":{"currency":"RUB","minor":"0"},"tax_regime":"demo","revrec_policy":"OVER_TIME_DAILY"},
+      {"line_ref":"ven_01J00000000000000000000002.venue","base_amount":{"currency":"RUB","minor":"10000"},"quantity":"1","numerator":"1","denominator":"1","rounding_mode":"HALF_EVEN","amount":{"currency":"RUB","minor":"10000"},"tax_regime":"demo","revrec_policy":"OVER_TIME_DAILY"},
+      {"line_ref":"ven_01J00000000000000000000002.hosting","base_amount":{"currency":"RUB","minor":"3000"},"quantity":"1","numerator":"1","denominator":"1","rounding_mode":"HALF_EVEN","amount":{"currency":"RUB","minor":"3000"},"tax_regime":"demo","revrec_policy":"OVER_TIME_DAILY"},
+      {"line_ref":"ven_01J00000000000000000000002.extraPos","base_amount":{"currency":"RUB","minor":"2000"},"quantity":"1","numerator":"1","denominator":"1","rounding_mode":"HALF_EVEN","amount":{"currency":"RUB","minor":"2000"},"tax_regime":"demo","revrec_policy":"OVER_TIME_DAILY"},
+      {"line_ref":"ven_01J00000000000000000000002.delivery","base_amount":{"currency":"RUB","minor":"1500"},"quantity":"1","numerator":"1","denominator":"1","rounding_mode":"HALF_EVEN","amount":{"currency":"RUB","minor":"1500"},"tax_regime":"demo","revrec_policy":"OVER_TIME_DAILY"},
+      {"line_ref":"ven_01J00000000000000000000003.venue","base_amount":{"currency":"RUB","minor":"10000"},"quantity":"1","numerator":"1","denominator":"1","rounding_mode":"HALF_EVEN","amount":{"currency":"RUB","minor":"10000"},"tax_regime":"demo","revrec_policy":"OVER_TIME_DAILY"},
+      {"line_ref":"ven_01J00000000000000000000003.hosting","base_amount":{"currency":"RUB","minor":"3000"},"quantity":"1","numerator":"1","denominator":"1","rounding_mode":"HALF_EVEN","amount":{"currency":"RUB","minor":"3000"},"tax_regime":"demo","revrec_policy":"OVER_TIME_DAILY"},
+      {"line_ref":"ven_01J00000000000000000000003.delivery","base_amount":{"currency":"RUB","minor":"1500"},"quantity":"1","numerator":"15","denominator":"30","rounding_mode":"HALF_EVEN","amount":{"currency":"RUB","minor":"750"},"tax_regime":"demo","revrec_policy":"OVER_TIME_DAILY"},
+      {"line_ref":"ven_01J00000000000000000000004.venue","base_amount":{"currency":"RUB","minor":"10000"},"quantity":"1","numerator":"1","denominator":"1","rounding_mode":"HALF_EVEN","amount":{"currency":"RUB","minor":"10000"},"tax_regime":"demo","revrec_policy":"OVER_TIME_DAILY"},
+      {"line_ref":"ven_01J00000000000000000000004.hosting","base_amount":{"currency":"RUB","minor":"3000"},"quantity":"1","numerator":"1","denominator":"1","rounding_mode":"HALF_EVEN","amount":{"currency":"RUB","minor":"3000"},"tax_regime":"demo","revrec_policy":"OVER_TIME_DAILY"},
+      {"line_ref":"ven_01J00000000000000000000005.venue","base_amount":{"currency":"RUB","minor":"10000"},"quantity":"1","numerator":"1","denominator":"1","rounding_mode":"HALF_EVEN","amount":{"currency":"RUB","minor":"10000"},"tax_regime":"demo","revrec_policy":"OVER_TIME_DAILY"},
+      {"line_ref":"ven_01J00000000000000000000005.hosting","base_amount":{"currency":"RUB","minor":"3000"},"quantity":"1","numerator":"1","denominator":"1","rounding_mode":"HALF_EVEN","amount":{"currency":"RUB","minor":"3000"},"tax_regime":"demo","revrec_policy":"OVER_TIME_DAILY"}
+    ]
+  }
+}

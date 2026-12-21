@@ -1,0 +1,39 @@
+{
+    "version": "B4.demo.free.v1",
+    "demoOnly": true,
+    "unit": "active_venue_per_contract_month",
+    "includedActivePosPerVenue": 1,
+    "coldReserveRatio": null,
+    "prices": {
+        "venue": {
+            "minor": "10000",
+            "currency": "RUB"
+        },
+        "hosting": {
+            "minor": "3000",
+            "currency": "RUB"
+        },
+        "extraPos": {
+            "minor": "2000",
+            "currency": "RUB"
+        },
+        "delivery": {
+            "minor": "1500",
+            "currency": "RUB"
+        },
+        "externalLoyalty": {
+            "minor": "0",
+            "currency": "RUB"
+        }
+    },
+    "bundle": {
+        "optIn": true,
+        "discountPercent": 20,
+        "selected": false
+    },
+    "nightSla": null,
+    "compensation": null,
+    "networkControlFrom": 5,
+    "turnoverPercent": 0,
+    "roundingMode": "HALF_EVEN"
+}
