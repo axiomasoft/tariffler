@@ -30,6 +30,7 @@ use Tariffler\Core\Enums\DecisionOutcome;
 use Tariffler\Core\Enums\DecisionReason;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Core\Storage\CommandJournal;
+use Tariffler\Quotas\Contracts\UsageTransitionGuard;
 use Tariffler\Quotas\Data\AllocationResult;
 use Tariffler\Quotas\Data\BillingRouteProof;
 use Tariffler\Quotas\Data\PreparedCommit;
@@ -68,8 +69,12 @@ final readonly class UsageStore
 {
     use IssuesPreparedCommands;
 
-    public function __construct(private QuotaStore $quotas, private AuthorityHeads $authority, private CommandJournal $journal)
-    {
+    public function __construct(
+        private QuotaStore $quotas,
+        private AuthorityHeads $authority,
+        private CommandJournal $journal,
+        private ?UsageTransitionGuard $guard = null,
+    ) {
         $this->issued = new \WeakMap;
     }
 
@@ -496,8 +501,9 @@ final readonly class UsageStore
     /** @param list<Window> $windows */
     public function reopenWindows(PostgresConnection $db, string $space, array $windows): void
     {
-        $this->table($db, 'trf_stream_windows', $space)->whereIn('id', array_column($windows, 'id'))
-            ->where('status', 'sealed')->update(['status' => 'open']);
+        $query = $this->table($db, 'trf_stream_windows', $space)->whereIn('id', array_column($windows, 'id'))
+            ->where('status', 'sealed');
+        self::guardedUpdate($query, ['status' => 'open'], $this->guard === null ? null : $this->guard->reopenWindows(...));
     }
 
     /** @return Reservation|null */
@@ -519,10 +525,11 @@ final readonly class UsageStore
      */
     public function cas(PostgresConnection $db, stdClass $row, ReservationState $state, array $changes = []): stdClass
     {
-        $changes += ['state' => $state->value, 'state_version' => $row->state_version + 1, 'fence' => $row->fence + 1];
-        $updated = $this->table($db, 'trf_reservations', $row->space_id)->where([
+        $changes = ['state' => $state->value, 'state_version' => $row->state_version + 1, 'fence' => $row->fence + 1] + $changes;
+        $query = $this->table($db, 'trf_reservations', $row->space_id)->where([
             'id' => $row->id, 'state' => $row->state, 'state_version' => $row->state_version, 'fence' => $row->fence,
-        ])->update($changes);
+        ]);
+        $updated = self::guardedUpdate($query, $changes, $this->guard === null ? null : $this->guard->casReservation(...));
         if ($updated !== 1) {
             throw new LogicException('The locked reservation changed before CAS.');
         }
@@ -534,6 +541,44 @@ final readonly class UsageStore
         $row->dispatch_attempt = $changes['dispatch_attempt'] ?? $row->dispatch_attempt;
 
         return $row;
+    }
+
+    /**
+     * @param  array<string, mixed>  $changes
+     * @param  (Closure(PostgresConnection, Closure(): void): void)|null  $guard
+     */
+    private static function guardedUpdate(Builder $query, array $changes, ?Closure $guard): int
+    {
+        if ($guard === null) {
+            return $query->update($changes);
+        }
+
+        $db = $query->getConnection();
+        if (! $db instanceof PostgresConnection || $db->transactionLevel() < 1 || ! $db->getPdo()->inTransaction()) {
+            throw new LogicException('A guarded usage transition requires an active PostgreSQL transaction.');
+        }
+        $pdo = $db->getPdo();
+        $xid = $db->scalar('SELECT pg_catalog.pg_current_xact_id()::text');
+        $updated = null;
+        try {
+            $guard($db, static function () use (&$query, $changes, $db, $pdo, $xid, &$updated): void {
+                $pending = $query ?? throw new LogicException('The usage update is no longer available.');
+                $query = null;
+                if (
+                    $db->getPdo() !== $pdo
+                    || ! $pdo->inTransaction()
+                    || $db->scalar('SELECT pg_catalog.pg_current_xact_id()::text') !== $xid
+                ) {
+                    throw new LogicException('The usage transaction changed before the update.');
+                }
+                $updated = $pending->update($changes);
+            });
+        } finally {
+            // Revoke a retained callback even if the guard declined or threw before the update.
+            $query = null;
+        }
+
+        return $updated ?? throw new LogicException('The guard did not execute the usage update.');
     }
 
     /**
