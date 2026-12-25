@@ -109,6 +109,8 @@ final readonly class SignedSnapshotExporter
 
     private const string MAX_SIGNED_INT64 = '9223372036854775807';
 
+    private const int MAX_CONSISTENT_EXPORT_ATTEMPTS = 3;
+
     /**
      * @param  (Closure(SubjectRef, DecisionBatch, ?string): array<string, mixed>)|null  $storageGaugeReader
      * @param  (Closure(SubjectRef, DecisionBatch, ?string): ?array<string, mixed>)|null  $seatOccupancyReader
@@ -152,19 +154,34 @@ final readonly class SignedSnapshotExporter
         array $context = [],
         ?DateTimeImmutable $issuedAt = null,
     ): SignedSnapshot {
-        $batch = $this->decide->decideMany($subject, $featureKeys, $context);
-        $epoch = $batch->policyEpoch ?? 0;
+        $historical = self::isHistoricalContext($context);
+        for ($attempt = 1; $attempt <= self::MAX_CONSISTENT_EXPORT_ATTEMPTS; $attempt++) {
+            $batch = $this->decide->decideMany($subject, $featureKeys, $context);
+            $epoch = $batch->policyEpoch ?? 0;
+            $drift = $batch->policyEpoch === null
+                ? null
+                : $this->detectEpochDrift($subject->space->externalId, $batch->policyEpoch, $historical);
+            if ($drift !== null) {
+                if ($attempt === self::MAX_CONSISTENT_EXPORT_ATTEMPTS) {
+                    throw new RuntimeException($drift);
+                }
 
-        return $this->exportFromBatch(
-            $subject,
-            $batch,
-            $epoch,
-            $keyId,
-            $secretKey,
-            $expiresAt,
-            $quotas,
-            $issuedAt ?? $batch->knownAt,
-        );
+                continue;
+            }
+
+            return $this->exportFromBatch(
+                $subject,
+                $batch,
+                $epoch,
+                $keyId,
+                $secretKey,
+                $expiresAt,
+                $quotas,
+                $issuedAt ?? $batch->knownAt,
+            );
+        }
+
+        throw new RuntimeException('Snapshot export aborted after exhausting consistent boundary retries.');
     }
 
     /**
@@ -328,15 +345,23 @@ final readonly class SignedSnapshotExporter
         $subjectRef = new SubjectRef(new Ref('tariffler', 'space', $normalizedSpaceId), $subject);
         $activeSlots = self::registry($metadata)->normalize($activeSlots);
         $syntheticBatch = new DecisionBatch($policyEpoch, $issuedAt, $issuedAt, []);
-
-        $authoritativeStorageGauge = $this->resolveAuthoritativeStorageGauge(
+        $captured = $this->captureCommercialInputs(
             $subjectRef,
             $syntheticBatch,
             null,
             $assignmentRevisionId,
             $activeRevisions,
             $activeSlots,
+            checkBatchEpoch: false,
+            historical: false,
+            loadActiveRevisions: false,
+            readFiniteGrants: true,
         );
+        if (is_string($captured)) {
+            throw new RuntimeException($captured);
+        }
+
+        $authoritativeStorageGauge = $captured['storage_gauge'];
         if ($storageGauge !== null
             && CanonicalJson::encode(self::toCanonicalValue($storageGauge)) !== CanonicalJson::encode(self::toCanonicalValue($authoritativeStorageGauge))) {
             throw new InvalidArgumentException('Supplied storage_gauge does not match authoritative StorageGauge reading.');
@@ -354,15 +379,8 @@ final readonly class SignedSnapshotExporter
             }
         }
 
-        $authoritativeFiniteGrants = $this->resolveAuthoritativeFiniteGrants(
-            $subjectRef,
-            $syntheticBatch,
-            null,
-            $assignmentRevisionId,
-            $activeRevisions,
-            $activeSlots,
-        );
-        if ($finiteGrants !== null
+        $authoritativeFiniteGrants = $captured['finite_grants'];
+        if ($finiteGrants !== null && $authoritativeFiniteGrants !== null
             && CanonicalJson::encode(self::toCanonicalValue($finiteGrants)) !== CanonicalJson::encode(self::toCanonicalValue($authoritativeFiniteGrants))) {
             throw new InvalidArgumentException('Supplied finite_grants does not match authoritative FiniteGrants reading.');
         }
@@ -370,6 +388,18 @@ final readonly class SignedSnapshotExporter
             && $finiteGrants === null
             && ! array_key_exists('finite_grants', $quotas)) {
             throw new InvalidArgumentException('Plane C commercial snapshot quotas require [monthly_ai_credits_minor] as a non-negative 64-bit decimal string.');
+        }
+
+        self::assertSeparateStoreConsistency(
+            $policyEpoch,
+            $authoritativeStorageGauge,
+            $effectiveSeatOccupancy,
+            $authoritativeFiniteGrants,
+        );
+
+        $postDrift = $this->detectCapturedInputDrift($subjectRef, $syntheticBatch, $captured);
+        if ($postDrift !== null) {
+            throw new RuntimeException($postDrift);
         }
 
         return $this->signCommercialSnapshot(
@@ -603,31 +633,47 @@ final readonly class SignedSnapshotExporter
         $keysToEvaluate = $slotKeys === []
             ? $registry->keys
             : $registry->normalize($slotKeys);
-        $batch = $this->decide->decideMany($subject, $keysToEvaluate, $context);
         $serviceContext = $context['service_context'] ?? $context['serviceContext'] ?? null;
         if ($serviceContext !== null && ! is_string($serviceContext)) {
             throw new InvalidArgumentException('Context key [service_context] must be a string or null.');
         }
 
-        return $this->exportCommercialFromBatch(
-            subject: $subject,
-            batch: $batch,
-            assignmentRevisionId: null,
-            fundingMode: null,
-            serviceKeyId: $serviceKeyId,
-            secretKey: $secretKey,
-            expiresAt: $expiresAt,
-            quotas: $quotas,
-            paidThroughPeriod: $paidThroughPeriod,
-            slotPaidThrough: $slotPaidThrough,
-            seatOccupancy: $seatOccupancy,
-            storageGauge: null,
-            finiteGrants: $finiteGrants,
-            metadata: $metadata,
-            issuedAt: $issuedAt,
-            activeRevisions: $activeRevisions,
-            serviceContext: $serviceContext,
-        );
+        $historical = self::isHistoricalContext($context);
+        for ($attempt = 1; $attempt <= self::MAX_CONSISTENT_EXPORT_ATTEMPTS; $attempt++) {
+            $batch = $this->decide->decideMany($subject, $keysToEvaluate, $context);
+            $result = $this->tryExportCommercialFromBatch(
+                subject: $subject,
+                batch: $batch,
+                assignmentRevisionId: null,
+                fundingMode: null,
+                serviceKeyId: $serviceKeyId,
+                secretKey: $secretKey,
+                expiresAt: $expiresAt,
+                quotas: $quotas,
+                paidThroughPeriod: $paidThroughPeriod,
+                slotPaidThrough: $slotPaidThrough,
+                seatOccupancy: $seatOccupancy,
+                storageGauge: null,
+                finiteGrants: $finiteGrants,
+                metadata: $metadata,
+                issuedAt: $issuedAt,
+                activeRevisions: $activeRevisions,
+                serviceContext: $serviceContext,
+                historical: $historical,
+                checkBatchEpoch: ! $historical,
+            );
+            if (is_string($result)) {
+                if ($attempt === self::MAX_CONSISTENT_EXPORT_ATTEMPTS) {
+                    throw new RuntimeException($result);
+                }
+
+                continue;
+            }
+
+            return $result;
+        }
+
+        throw new RuntimeException('Commercial snapshot export aborted after exhausting consistent boundary retries.');
     }
 
     /**
@@ -669,16 +715,118 @@ final readonly class SignedSnapshotExporter
             throw new InvalidArgumentException('Plane C snapshot requires a resolved non-negative DecisionBatch policy_epoch.');
         }
 
-        if ($activeRevisions === null && $this->catalog !== null) {
-            $activeRevisions = $this->catalog->assignmentsAt(
-                $subject->space->externalId,
-                $subject->beneficiary,
-                $serviceContext,
-                $batch->effectiveAt,
-                $batch->policyEpoch,
-                includeFallback: true,
-            );
+        $result = $this->tryExportCommercialFromBatch(
+            subject: $subject,
+            batch: $batch,
+            assignmentRevisionId: $assignmentRevisionId,
+            fundingMode: $fundingMode,
+            serviceKeyId: $serviceKeyId,
+            secretKey: $secretKey,
+            expiresAt: $expiresAt,
+            quotas: $quotas,
+            paidThroughPeriod: $paidThroughPeriod,
+            slotPaidThrough: $slotPaidThrough,
+            seatOccupancy: $seatOccupancy,
+            storageGauge: $storageGauge,
+            finiteGrants: $finiteGrants,
+            metadata: $metadata,
+            issuedAt: $issuedAt,
+            activeRevisions: $activeRevisions,
+            serviceContext: $serviceContext,
+            historical: false,
+            checkBatchEpoch: false,
+        );
+        if (is_string($result)) {
+            throw new RuntimeException($result);
         }
+
+        return $result;
+    }
+
+    /**
+     * @param  array<string, mixed>  $quotas
+     * @param  array<string, string>  $slotPaidThrough
+     * @param  array<string, mixed>|null  $seatOccupancy
+     * @param  array<string, mixed>|null  $storageGauge
+     * @param  list<array<string, mixed>>|null  $finiteGrants
+     * @param  array<string, mixed>  $metadata
+     * @param  list<object>|null  $activeRevisions
+     * @return SignedSnapshot|string Returns SignedSnapshot on success or a drift reason string on boundary change.
+     */
+    private function tryExportCommercialFromBatch(
+        SubjectRef $subject,
+        DecisionBatch $batch,
+        ?string $assignmentRevisionId,
+        ?string $fundingMode,
+        string $serviceKeyId,
+        string $secretKey,
+        DateTimeImmutable $expiresAt,
+        array $quotas,
+        ?string $paidThroughPeriod,
+        array $slotPaidThrough,
+        ?array $seatOccupancy,
+        ?array $storageGauge,
+        ?array $finiteGrants,
+        array $metadata,
+        ?DateTimeImmutable $issuedAt,
+        ?array $activeRevisions,
+        ?string $serviceContext,
+        bool $historical,
+        bool $checkBatchEpoch,
+    ): SignedSnapshot|string {
+        if ($batch->policyEpoch === null || $batch->policyEpoch < 0 || $batch->policyEpoch > self::MAX_SAFE_JCS_INT) {
+            throw new InvalidArgumentException('Plane C snapshot requires a resolved non-negative DecisionBatch policy_epoch.');
+        }
+
+        // Phase 1: Capture boundary, active revisions, and catalog metering inside ONE consistent snapshot.
+        $spaceId = Ref::normalizeId($subject->space->externalId);
+        $shouldLoadRevisions = $activeRevisions === null && $this->catalog !== null;
+        $preCapture = $this->withConsistentCatalogRead(function (?PostgresConnection $db) use (
+            $subject,
+            $batch,
+            $spaceId,
+            $serviceContext,
+            $activeRevisions,
+            $shouldLoadRevisions,
+            $historical,
+            $checkBatchEpoch,
+        ): array|string {
+            $startEpoch = null;
+            if ($db !== null && self::isRealPostgres($db)) {
+                $startEpoch = self::currentSpaceEpoch($db, $spaceId);
+                if ($startEpoch === null) {
+                    throw new InvalidArgumentException("Space [$spaceId] not found for snapshot export.");
+                }
+                if ($batch->policyEpoch > $startEpoch) {
+                    throw new InvalidArgumentException("DecisionBatch policy_epoch [{$batch->policyEpoch}] exceeds current space policy_epoch [$startEpoch].");
+                }
+                if ($checkBatchEpoch && ! $historical && $startEpoch !== $batch->policyEpoch) {
+                    return "Snapshot boundary changed before input capture: batch policy_epoch [{$batch->policyEpoch}], current [$startEpoch].";
+                }
+            }
+
+            $resolvedRevisions = $shouldLoadRevisions && $this->catalog !== null
+                ? $this->catalog->assignmentsAt(
+                    $subject->space->externalId,
+                    $subject->beneficiary,
+                    $serviceContext,
+                    $batch->effectiveAt,
+                    $batch->policyEpoch,
+                    $db,
+                    includeFallback: true,
+                )
+                : $activeRevisions;
+
+            return [
+                'start_epoch' => $startEpoch,
+                'active_revisions' => $resolvedRevisions,
+            ];
+        });
+        if (is_string($preCapture)) {
+            return $preCapture;
+        }
+        $activeRevisions = $preCapture['active_revisions'];
+        $startEpoch = $preCapture['start_epoch'];
         $activeById = $activeRevisions !== null ? self::indexActiveRevisions($activeRevisions) : null;
 
         $features = [];
@@ -807,14 +955,31 @@ final readonly class SignedSnapshotExporter
             $resolvedFundingMode = $derivedFundingMode;
         }
 
-        $authoritativeStorageGauge = $this->resolveAuthoritativeStorageGauge(
+        $shouldReadFiniteGrants = $this->finiteGrantsReader !== null;
+        if (! $shouldReadFiniteGrants && $batchAiCreditsLimit === null) {
+            $callerCredits = $quotas['monthly_ai_credits_minor'] ?? null;
+            $hasCallerFiniteGrants = $finiteGrants !== null || array_key_exists('finite_grants', $quotas);
+            $shouldReadFiniteGrants = $hasCallerFiniteGrants || ($callerCredits !== null && $callerCredits !== '0');
+        }
+
+        $captured = $this->captureCommercialInputs(
             $subject,
             $batch,
             $serviceContext,
             $resolvedRevisionId,
             $activeRevisions,
             $activeSlots,
+            checkBatchEpoch: $checkBatchEpoch,
+            historical: $historical,
+            loadActiveRevisions: false,
+            readFiniteGrants: $shouldReadFiniteGrants,
+            expectedStartEpoch: $startEpoch,
         );
+        if (is_string($captured)) {
+            return $captured;
+        }
+
+        $authoritativeStorageGauge = $captured['storage_gauge'];
         if ($storageGauge !== null
             && CanonicalJson::encode(self::toCanonicalValue($storageGauge)) !== CanonicalJson::encode(self::toCanonicalValue($authoritativeStorageGauge))) {
             throw new InvalidArgumentException('Supplied storage_gauge does not match authoritative StorageGauge reading.');
@@ -833,8 +998,8 @@ final readonly class SignedSnapshotExporter
         }
 
         $effectiveFiniteGrants = $finiteGrants;
-        if ($this->finiteGrantsReader !== null) {
-            $authoritativeGrants = ($this->finiteGrantsReader)($subject, $batch, $serviceContext);
+        if ($shouldReadFiniteGrants) {
+            $authoritativeGrants = $captured['finite_grants'];
             if ($authoritativeGrants === null) {
                 throw new InvalidArgumentException('Authoritative FiniteGrants reader returned null; caller-supplied finite_grants or monthly_ai_credits_minor cannot be signed without authoritative FiniteGrants reading.');
             }
@@ -843,24 +1008,18 @@ final readonly class SignedSnapshotExporter
                 throw new InvalidArgumentException('Supplied finite_grants does not match authoritative FiniteGrants reading.');
             }
             $effectiveFiniteGrants = $authoritativeGrants;
-        } elseif ($batchAiCreditsLimit === null) {
-            $callerCredits = $quotas['monthly_ai_credits_minor'] ?? null;
-            $hasCallerFiniteGrants = $effectiveFiniteGrants !== null || array_key_exists('finite_grants', $quotas);
-            if ($hasCallerFiniteGrants || ($callerCredits !== null && $callerCredits !== '0')) {
-                $authoritativeGrants = $this->resolveAuthoritativeFiniteGrants(
-                    $subject,
-                    $batch,
-                    $serviceContext,
-                    $resolvedRevisionId,
-                    $activeRevisions,
-                    $activeSlots,
-                );
-                if ($effectiveFiniteGrants !== null
-                    && CanonicalJson::encode(self::toCanonicalValue($effectiveFiniteGrants)) !== CanonicalJson::encode(self::toCanonicalValue($authoritativeGrants))) {
-                    throw new InvalidArgumentException('Supplied finite_grants does not match authoritative FiniteGrants reading.');
-                }
-                $effectiveFiniteGrants = $authoritativeGrants;
-            }
+        }
+
+        self::assertSeparateStoreConsistency(
+            $batch->policyEpoch,
+            $authoritativeStorageGauge,
+            $effectiveSeatOccupancy,
+            $effectiveFiniteGrants,
+        );
+
+        $postDrift = $this->detectCapturedInputDrift($subject, $batch, $captured);
+        if ($postDrift !== null) {
+            return $postDrift;
         }
 
         $effectiveQuotas = $quotas;
@@ -915,31 +1074,20 @@ final readonly class SignedSnapshotExporter
      *
      * @param  list<object>|null  $activeRevisions
      * @param  list<string>  $activeSlots
-     * @return array<string, mixed>
+     * @return array{reading: array<string, mixed>, meter_id: ?string, pool_id: ?string}
      */
-    private function resolveAuthoritativeStorageGauge(
+    private function resolveAuthoritativeStorageGaugeFromCatalog(
+        ?PostgresConnection $db,
         SubjectRef $subject,
         DecisionBatch $batch,
-        ?string $serviceContext,
         ?string $assignmentRevisionId = null,
         ?array $activeRevisions = null,
         array $activeSlots = [],
     ): array {
-        if ($this->storageGaugeReader !== null) {
-            $reading = ($this->storageGaugeReader)($subject, $batch, $serviceContext);
-            if ($reading === [] || ! array_key_exists('max_storage_bytes', $reading) || ! is_string($reading['max_storage_bytes'])) {
-                throw new InvalidArgumentException('Authoritative StorageGauge reader must return a 64-bit decimal string [max_storage_bytes].');
-            }
-            self::assertInt64String($reading['max_storage_bytes'], 'storage_gauge.max_storage_bytes');
-
-            return $reading;
-        }
-
-        if ($this->catalog !== null) {
+        if ($db !== null && $this->catalog !== null) {
             $spaceId = Ref::normalizeId($subject->space->externalId);
             $beneficiaryKey = $subject->beneficiary->key();
             try {
-                $db = $this->catalog->connection();
                 $pool = $this->resolveAuthoritativePoolFromCatalog(
                     $db,
                     $spaceId,
@@ -997,7 +1145,11 @@ final readonly class SignedSnapshotExporter
                         $reading['used_bytes'] = $usedBytes;
                     }
 
-                    return $reading;
+                    return [
+                        'reading' => $reading,
+                        'meter_id' => isset($pool->meter_id) ? $pool->meter_id : null,
+                        'pool_id' => isset($pool->pool_id) ? $pool->pool_id : null,
+                    ];
                 }
             } catch (InvalidArgumentException $e) {
                 throw $e;
@@ -1015,37 +1167,25 @@ final readonly class SignedSnapshotExporter
     }
 
     /**
-     * Resolve authoritative FiniteGrants data from the configured reader or CatalogStore database.
+     * Resolve authoritative FiniteGrants data from the CatalogStore database.
      *
-     * Fails closed when no authoritative FiniteGrants source is available or the reader returns null.
+     * Fails closed when no authoritative FiniteGrants source is available.
      *
      * @param  list<object>|null  $activeRevisions
      * @param  list<string>  $activeSlots
-     * @return list<array<string, mixed>>
+     * @return array{reading: list<array<string, mixed>>, pool_id: ?string}
      */
-    private function resolveAuthoritativeFiniteGrants(
+    private function resolveAuthoritativeFiniteGrantsFromCatalog(
+        ?PostgresConnection $db,
         SubjectRef $subject,
         DecisionBatch $batch,
-        ?string $serviceContext,
         ?string $assignmentRevisionId = null,
         ?array $activeRevisions = null,
         array $activeSlots = [],
     ): array {
-        if ($this->finiteGrantsReader !== null) {
-            $reading = ($this->finiteGrantsReader)($subject, $batch, $serviceContext);
-            if ($reading === null) {
-                throw new InvalidArgumentException(
-                    'Authoritative FiniteGrants reader returned null; caller-supplied finite_grants or monthly_ai_credits_minor cannot be signed without authoritative FiniteGrants reading.',
-                );
-            }
-
-            return $reading;
-        }
-
-        if ($this->catalog !== null) {
+        if ($db !== null && $this->catalog !== null) {
             $spaceId = Ref::normalizeId($subject->space->externalId);
             try {
-                $db = $this->catalog->connection();
                 $pool = $this->resolveAuthoritativePoolFromCatalog(
                     $db,
                     $spaceId,
@@ -1221,7 +1361,10 @@ final readonly class SignedSnapshotExporter
                         ];
                     }
 
-                    return $grants;
+                    return [
+                        'reading' => $grants,
+                        'pool_id' => $pool->pool_id,
+                    ];
                 }
             } catch (InvalidArgumentException $e) {
                 throw $e;
@@ -1236,6 +1379,462 @@ final readonly class SignedSnapshotExporter
         throw new InvalidArgumentException(
             'Plane C commercial snapshot requires an authoritative FiniteGrants reader; caller-supplied finite_grants or monthly_ai_credits_minor cannot be signed without reading FiniteGrants.',
         );
+    }
+
+    /**
+     * Capture commercial metering inputs and their boundary version from one consistent catalog read.
+     * External readers run after the catalog snapshot closes so concurrent DB commits can be detected
+     * during pre-issuance verification without holding idle-in-transaction locks.
+     *
+     * @param  list<object>|null  $activeRevisions
+     * @param  list<string>  $activeSlots
+     * @return array{
+     *     start_epoch: ?int,
+     *     storage_gauge: array<string, mixed>,
+     *     finite_grants: ?list<array<string, mixed>>,
+     *     storage_meter_id: ?string,
+     *     storage_pool_id: ?string,
+     *     grants_pool_id: ?string,
+     *     meter_fingerprint: ?string
+     * }|string
+     */
+    private function captureCommercialInputs(
+        SubjectRef $subject,
+        DecisionBatch $batch,
+        ?string $serviceContext,
+        ?string $assignmentRevisionId,
+        ?array $activeRevisions,
+        array $activeSlots,
+        bool $checkBatchEpoch,
+        bool $historical,
+        bool $loadActiveRevisions,
+        bool $readFiniteGrants,
+        ?int $expectedStartEpoch = null,
+    ): array|string {
+        $spaceId = Ref::normalizeId($subject->space->externalId);
+        $beneficiaryKey = $subject->beneficiary->key();
+        $batchEpoch = $batch->policyEpoch ?? 0;
+        unset($loadActiveRevisions);
+
+        /** @var array{start_epoch: ?int, storage_gauge: ?array<string, mixed>, finite_grants: ?list<array<string, mixed>>, storage_meter_id: ?string, storage_pool_id: ?string, grants_pool_id: ?string, meter_fingerprint: ?string}|string $catalogCapture */
+        $catalogCapture = $this->withConsistentCatalogRead(function (?PostgresConnection $db) use (
+            $subject,
+            $batch,
+            $spaceId,
+            $beneficiaryKey,
+            $batchEpoch,
+            $assignmentRevisionId,
+            $activeRevisions,
+            $activeSlots,
+            $checkBatchEpoch,
+            $historical,
+            $readFiniteGrants,
+            $expectedStartEpoch,
+        ): array|string {
+            $startEpoch = null;
+            if ($db !== null && self::isRealPostgres($db)) {
+                $startEpoch = self::currentSpaceEpoch($db, $spaceId);
+                if ($startEpoch === null) {
+                    throw new InvalidArgumentException("Space [$spaceId] not found for snapshot export.");
+                }
+                if ($batchEpoch > $startEpoch) {
+                    throw new InvalidArgumentException("Snapshot policy_epoch [$batchEpoch] exceeds current space policy_epoch [$startEpoch].");
+                }
+                if ($expectedStartEpoch !== null && $startEpoch !== $expectedStartEpoch) {
+                    return "Snapshot boundary changed during input capture: expected policy_epoch [$expectedStartEpoch], current [$startEpoch].";
+                }
+                if ($checkBatchEpoch && ! $historical && $startEpoch !== $batchEpoch) {
+                    return "Snapshot boundary changed before input capture: batch policy_epoch [$batchEpoch], current [$startEpoch].";
+                }
+            }
+
+            $catalogStorage = null;
+            $storageMeterId = null;
+            $storagePoolId = null;
+            if ($this->storageGaugeReader === null) {
+                $resolvedStorage = $this->resolveAuthoritativeStorageGaugeFromCatalog(
+                    $db,
+                    $subject,
+                    $batch,
+                    $assignmentRevisionId,
+                    $activeRevisions,
+                    $activeSlots,
+                );
+                $catalogStorage = $resolvedStorage['reading'];
+                $storageMeterId = $resolvedStorage['meter_id'];
+                $storagePoolId = $resolvedStorage['pool_id'];
+            }
+
+            $catalogGrants = null;
+            $grantsPoolId = null;
+            if ($readFiniteGrants && $this->finiteGrantsReader === null) {
+                $resolvedGrants = $this->resolveAuthoritativeFiniteGrantsFromCatalog(
+                    $db,
+                    $subject,
+                    $batch,
+                    $assignmentRevisionId,
+                    $activeRevisions,
+                    $activeSlots,
+                );
+                $catalogGrants = $resolvedGrants['reading'];
+                $grantsPoolId = $resolvedGrants['pool_id'];
+            }
+
+            $meterFingerprint = null;
+            if ($db !== null && self::isRealPostgres($db) && ($storageMeterId !== null || $storagePoolId !== null || $grantsPoolId !== null)) {
+                $meterFingerprint = self::meterSourceFingerprint(
+                    $db,
+                    $spaceId,
+                    $beneficiaryKey,
+                    $batch->effectiveAt,
+                    $storageMeterId,
+                    $storagePoolId,
+                    $grantsPoolId,
+                );
+            }
+
+            return [
+                'start_epoch' => $startEpoch,
+                'storage_gauge' => $catalogStorage,
+                'finite_grants' => $catalogGrants,
+                'storage_meter_id' => $storageMeterId,
+                'storage_pool_id' => $storagePoolId,
+                'grants_pool_id' => $grantsPoolId,
+                'meter_fingerprint' => $meterFingerprint,
+            ];
+        });
+
+        if (is_string($catalogCapture)) {
+            return $catalogCapture;
+        }
+
+        if ($this->storageGaugeReader !== null) {
+            $reading = ($this->storageGaugeReader)($subject, $batch, $serviceContext);
+            if ($reading === [] || ! array_key_exists('max_storage_bytes', $reading) || ! is_string($reading['max_storage_bytes'])) {
+                throw new InvalidArgumentException('Authoritative StorageGauge reader must return a 64-bit decimal string [max_storage_bytes].');
+            }
+            self::assertInt64String($reading['max_storage_bytes'], 'storage_gauge.max_storage_bytes');
+            $storageGauge = $reading;
+        } else {
+            /** @var array<string, mixed> $storageGauge */
+            $storageGauge = $catalogCapture['storage_gauge'];
+        }
+
+        $finiteGrants = $catalogCapture['finite_grants'];
+        if ($readFiniteGrants && $this->finiteGrantsReader !== null) {
+            $reading = ($this->finiteGrantsReader)($subject, $batch, $serviceContext);
+            if ($reading === null) {
+                throw new InvalidArgumentException(
+                    'Authoritative FiniteGrants reader returned null; caller-supplied finite_grants or monthly_ai_credits_minor cannot be signed without authoritative FiniteGrants reading.',
+                );
+            }
+            $finiteGrants = $reading;
+        }
+
+        return [
+            'start_epoch' => $catalogCapture['start_epoch'],
+            'storage_gauge' => $storageGauge,
+            'finite_grants' => $finiteGrants,
+            'storage_meter_id' => $catalogCapture['storage_meter_id'],
+            'storage_pool_id' => $catalogCapture['storage_pool_id'],
+            'grants_pool_id' => $catalogCapture['grants_pool_id'],
+            'meter_fingerprint' => $catalogCapture['meter_fingerprint'],
+        ];
+    }
+
+    /**
+     * Re-verify the space policy_epoch and catalog metering version right before signing.
+     *
+     * @param  array{
+     *     start_epoch: ?int,
+     *     storage_gauge: array<string, mixed>,
+     *     finite_grants: ?list<array<string, mixed>>,
+     *     storage_meter_id: ?string,
+     *     storage_pool_id: ?string,
+     *     grants_pool_id: ?string,
+     *     meter_fingerprint: ?string
+     * }  $captured
+     */
+    private function detectCapturedInputDrift(SubjectRef $subject, DecisionBatch $batch, array $captured): ?string
+    {
+        if ($this->catalog === null || $captured['start_epoch'] === null) {
+            return null;
+        }
+        $db = $this->catalog->connection();
+        if (! self::isRealPostgres($db)) {
+            return null;
+        }
+        $spaceId = Ref::normalizeId($subject->space->externalId);
+        $endEpoch = self::currentSpaceEpoch($db, $spaceId);
+        if ($endEpoch === null || $endEpoch !== $captured['start_epoch']) {
+            $endLabel = $endEpoch === null ? 'missing' : (string) $endEpoch;
+
+            return "Snapshot boundary changed during export: expected policy_epoch [{$captured['start_epoch']}], current [$endLabel].";
+        }
+        if ($captured['meter_fingerprint'] !== null) {
+            $endFingerprint = self::meterSourceFingerprint(
+                $db,
+                $spaceId,
+                $subject->beneficiary->key(),
+                $batch->effectiveAt,
+                $captured['storage_meter_id'],
+                $captured['storage_pool_id'],
+                $captured['grants_pool_id'],
+            );
+            if ($endFingerprint !== $captured['meter_fingerprint']) {
+                return "Metering source version changed during export at policy_epoch [{$captured['start_epoch']}].";
+            }
+        }
+
+        return null;
+    }
+
+    private function detectEpochDrift(string $spaceId, int $expectedEpoch, bool $historical): ?string
+    {
+        if ($this->catalog === null || $historical) {
+            return null;
+        }
+        $db = $this->catalog->connection();
+        if (! self::isRealPostgres($db)) {
+            return null;
+        }
+        $current = self::currentSpaceEpoch($db, $spaceId);
+        if ($current === null || $current !== $expectedEpoch) {
+            $currentLabel = $current === null ? 'missing' : (string) $current;
+
+            return "Snapshot boundary changed before issuance: expected policy_epoch [$expectedEpoch], current [$currentLabel].";
+        }
+
+        return null;
+    }
+
+    /**
+     * @template T
+     *
+     * @param  callable(?PostgresConnection): T  $read
+     * @return T
+     */
+    private function withConsistentCatalogRead(callable $read): mixed
+    {
+        if ($this->catalog === null) {
+            return $read(null);
+        }
+        $db = $this->catalog->connection();
+        if (self::isRealPostgres($db) && $db->transactionLevel() === 0) {
+            return PolicyView::snapshot($this->catalog, $read);
+        }
+
+        return $read($db);
+    }
+
+    private static function isRealPostgres(PostgresConnection $db): bool
+    {
+        try {
+            return $db->getPdo()->getAttribute(\PDO::ATTR_DRIVER_NAME) === 'pgsql';
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    private static function currentSpaceEpoch(PostgresConnection $db, string $spaceId): ?int
+    {
+        /** @var (stdClass&object{policy_epoch: int|string})|null $row */
+        $row = $db->table('trf_spaces')
+            ->useWritePdo()
+            ->where('id', Ref::normalizeId($spaceId))
+            ->first(['policy_epoch']);
+
+        return $row === null ? null : (int) $row->policy_epoch;
+    }
+
+    private static function meterSourceFingerprint(
+        PostgresConnection $db,
+        string $spaceId,
+        string $beneficiaryKey,
+        DateTimeImmutable $effectiveAt,
+        ?string $storageMeterId,
+        ?string $storagePoolId,
+        ?string $grantsPoolId,
+    ): string {
+        $effectiveTs = CatalogStore::timestamp($effectiveAt);
+        $parts = [];
+
+        if ($storagePoolId !== null) {
+            /** @var object{granted?: ?string, held?: ?string, used?: ?string, expired?: ?string, frozen?: ?string}|null $bal */
+            $bal = $db->table('trf_pool_balances')
+                ->useWritePdo()
+                ->where('space_id', $spaceId)
+                ->where('pool_id', $storagePoolId)
+                ->first(['granted', 'held', 'used', 'expired', 'frozen']);
+            $parts['storage_pool'] = $bal === null ? null : [
+                $bal->granted ?? null,
+                $bal->held ?? null,
+                $bal->used ?? null,
+                $bal->expired ?? null,
+                $bal->frozen ?? null,
+            ];
+        }
+
+        if ($storageMeterId !== null) {
+            /** @var object{cnt?: int|string, max_obs?: int|string|null, max_rev?: int|string|null, max_src?: int|string|null}|null $gauge */
+            $gauge = $db->table('trf_gauge_samples')
+                ->useWritePdo()
+                ->where('space_id', $spaceId)
+                ->where('meter_id', $storageMeterId)
+                ->where('series_ref', $beneficiaryKey)
+                ->where('event_at', '<=', $effectiveTs)
+                ->selectRaw('COUNT(*) AS cnt, MAX(observation_seq) AS max_obs, MAX(revision) AS max_rev, MAX(source_seq) AS max_src')
+                ->first();
+            $parts['gauge'] = $gauge === null ? null : [
+                (string) ($gauge->cnt ?? '0'),
+                isset($gauge->max_obs) ? (string) $gauge->max_obs : null,
+                isset($gauge->max_rev) ? (string) $gauge->max_rev : null,
+                isset($gauge->max_src) ? (string) $gauge->max_src : null,
+            ];
+        }
+
+        if ($grantsPoolId !== null) {
+            /** @var object{cnt?: int|string, sum_granted?: ?string, sum_used?: ?string, sum_frozen?: ?string, max_voided?: ?string}|null $grants */
+            $grants = $db->table('trf_grants')
+                ->useWritePdo()
+                ->where('space_id', $spaceId)
+                ->where('pool_id', $grantsPoolId)
+                ->selectRaw('COUNT(*) AS cnt, COALESCE(SUM(granted), 0)::text AS sum_granted, COALESCE(SUM(used), 0)::text AS sum_used, COALESCE(SUM(frozen), 0)::text AS sum_frozen, MAX(voided_at)::text AS max_voided')
+                ->first();
+            /** @var object{cnt?: int|string}|null $movements */
+            $movements = $db->table('trf_movements')
+                ->useWritePdo()
+                ->where('space_id', $spaceId)
+                ->where('pool_id', $grantsPoolId)
+                ->where('effective_at', '<=', $effectiveTs)
+                ->selectRaw('COUNT(*) AS cnt')
+                ->first();
+            $parts['grants'] = $grants === null ? null : [
+                (string) ($grants->cnt ?? '0'),
+                $grants->sum_granted ?? '0',
+                $grants->sum_used ?? '0',
+                $grants->sum_frozen ?? '0',
+                $grants->max_voided ?? null,
+                (string) ($movements->cnt ?? '0'),
+            ];
+        }
+
+        return hash('sha256', CanonicalJson::encode($parts));
+    }
+
+    /**
+     * Validate optional cross-store boundary metadata (policy_epoch / epoch / control_position / snapshot_position)
+     * across separate metering source readings without mutating signed payloads.
+     *
+     * @param  array<string, mixed>|null  $storageGauge
+     * @param  array<string, mixed>|null  $seatOccupancy
+     * @param  list<array<string, mixed>>|null  $finiteGrants
+     */
+    private static function assertSeparateStoreConsistency(
+        int $policyEpoch,
+        ?array $storageGauge,
+        ?array $seatOccupancy,
+        ?array $finiteGrants,
+    ): void {
+        $sources = [
+            'storage_gauge' => $storageGauge,
+            'seat_occupancy' => $seatOccupancy,
+        ];
+        /** @var array<string, string|null> $positions */
+        $positions = [];
+        $hasAnyPosition = false;
+
+        foreach ($sources as $name => $reading) {
+            if ($reading === null) {
+                continue;
+            }
+            foreach (['policy_epoch', 'epoch'] as $epochKey) {
+                if (array_key_exists($epochKey, $reading)) {
+                    $srcEpoch = $reading[$epochKey];
+                    if (! is_int($srcEpoch) || $srcEpoch !== $policyEpoch) {
+                        $shown = is_scalar($srcEpoch) ? (string) $srcEpoch : get_debug_type($srcEpoch);
+                        throw new RuntimeException("Cross-store boundary mismatch: [$name.$epochKey] is [$shown], expected [$policyEpoch].");
+                    }
+                }
+            }
+            $pos = self::extractControlPosition($reading);
+            if ($pos !== null) {
+                $hasAnyPosition = true;
+            }
+            $positions[$name] = $pos;
+        }
+
+        if ($finiteGrants !== null && $finiteGrants !== []) {
+            $grantPos = null;
+            foreach ($finiteGrants as $index => $grant) {
+                foreach (['policy_epoch', 'epoch'] as $epochKey) {
+                    if (array_key_exists($epochKey, $grant)) {
+                        $srcEpoch = $grant[$epochKey];
+                        if (! is_int($srcEpoch) || $srcEpoch !== $policyEpoch) {
+                            $shown = is_scalar($srcEpoch) ? (string) $srcEpoch : get_debug_type($srcEpoch);
+                            throw new RuntimeException("Cross-store boundary mismatch: [finite_grants.$index.$epochKey] is [$shown], expected [$policyEpoch].");
+                        }
+                    }
+                }
+                $entryPos = self::extractControlPosition($grant);
+                if ($entryPos !== null) {
+                    $hasAnyPosition = true;
+                    if ($grantPos !== null && $grantPos !== $entryPos) {
+                        throw new RuntimeException("Cross-store consistency is unproven: conflicting control positions [$grantPos] and [$entryPos] inside [finite_grants].");
+                    }
+                    $grantPos = $entryPos;
+                }
+            }
+            $positions['finite_grants'] = $grantPos;
+        }
+
+        if (! $hasAnyPosition) {
+            return;
+        }
+
+        $expectedPos = null;
+        foreach ($positions as $name => $pos) {
+            if ($pos === null) {
+                throw new RuntimeException("Cross-store consistency is unproven: source [$name] is missing a shared control_position/snapshot_position.");
+            }
+            if ($expectedPos === null) {
+                $expectedPos = $pos;
+            } elseif ($pos !== $expectedPos) {
+                throw new RuntimeException("Cross-store consistency is unproven: source [$name] control position [$pos] does not match [$expectedPos].");
+            }
+        }
+    }
+
+    /** @param  array<string, mixed>  $reading */
+    private static function extractControlPosition(array $reading): ?string
+    {
+        foreach (['control_position', 'snapshot_position'] as $key) {
+            if (! array_key_exists($key, $reading) || $reading[$key] === null) {
+                continue;
+            }
+            $value = $reading[$key];
+            if (is_int($value) || is_string($value)) {
+                $normalized = trim((string) $value);
+                if ($normalized !== '') {
+                    return $normalized;
+                }
+            }
+            throw new RuntimeException("Invalid cross-store [$key] value: expected non-empty string or integer.");
+        }
+
+        return null;
+    }
+
+    /** @param  array<string, mixed>  $context */
+    private static function isHistoricalContext(array $context): bool
+    {
+        foreach (['known_at', 'knownAt', 'known_epoch', 'knownEpoch'] as $key) {
+            if (array_key_exists($key, $context) && $context[$key] !== null) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -1293,10 +1892,22 @@ final readonly class SignedSnapshotExporter
                 self::applyPoolKindFilter($base, $poolFilterKind);
 
                 if ($batch->policyEpoch !== null) {
-                    $base->whereRaw(
-                        'pb.valid @> ?::timestamptz AND pb.known @> ?::bigint',
-                        [CatalogStore::timestamp($batch->effectiveAt), $batch->policyEpoch],
-                    );
+                    if ($db->getTablePrefix() === '') {
+                        $base->whereRaw(
+                            'pb.valid @> ?::timestamptz AND pb.known @> ?::bigint',
+                            [CatalogStore::timestamp($batch->effectiveAt), $batch->policyEpoch],
+                        );
+                    } else {
+                        $base->whereIn('pb.id', static function (Builder $sub) use ($spaceId, $batch): void {
+                            $sub->from('trf_pool_bindings')
+                                ->select('id')
+                                ->where('space_id', $spaceId)
+                                ->whereRaw(
+                                    'valid @> ?::timestamptz AND known @> ?::bigint',
+                                    [CatalogStore::timestamp($batch->effectiveAt), $batch->policyEpoch],
+                                );
+                        });
+                    }
                 }
 
                 foreach ($target['selectors'] as $selector) {
