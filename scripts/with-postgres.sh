@@ -43,8 +43,10 @@ if [[ -n ${AIRESTO_SUPERVISOR_STATE_DIR:-} ]]; then
     )
 fi
 container=$(docker run --detach --rm "${labels[@]}" --publish "$DB_HOST::5432" \
+    --tmpfs /var/lib/postgresql:rw,size=1g \
     --env POSTGRES_DB="$DB_DATABASE" --env POSTGRES_USER="$DB_USERNAME" \
-    --env POSTGRES_PASSWORD="$DB_PASSWORD" "$PG_IMAGE" -c max_connections=300)
+    --env POSTGRES_PASSWORD="$DB_PASSWORD" "$PG_IMAGE" \
+    -c max_connections=300 -c fsync=off -c synchronous_commit=off -c full_page_writes=off)
 trap 'docker stop "$container" >/dev/null' EXIT
 binding=$(docker port "$container" 5432/tcp)
 export DB_PORT=${binding##*:} TARIFFLER_PG_CONTAINER="$container"
