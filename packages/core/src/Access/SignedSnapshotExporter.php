@@ -25,6 +25,7 @@ use Tariffler\Core\Data\SubjectRef;
 use Tariffler\Core\Enums\DecisionOutcome;
 use Tariffler\Core\Enums\FundingMode;
 use Tariffler\Core\Enums\RuleState;
+use Tariffler\Core\Enums\SnapshotProfile;
 use Tariffler\Core\Storage\CatalogStore;
 use Throwable;
 
@@ -110,6 +111,23 @@ final readonly class SignedSnapshotExporter
     private const string MAX_SIGNED_INT64 = '9223372036854775807';
 
     private const int MAX_CONSISTENT_EXPORT_ATTEMPTS = 3;
+
+    private const string UUID_PATTERN = '/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i';
+
+    /**
+     * Assert that this exporter supports issuing the requested wire format profile.
+     *
+     * SignedSnapshotExporter strictly emits `tariffler_php_extended_v1`; legacy closed
+     * Paritone envelopes must never be synthesized or converted here.
+     */
+    public static function assertProfileCompatible(SnapshotProfile $profile): void
+    {
+        if ($profile !== SnapshotProfile::TarifflerPhpExtendedV1) {
+            throw new InvalidArgumentException(
+                "SignedSnapshotExporter only supports issuing profile [{$profile->value} is incompatible; expected ".SnapshotProfile::TarifflerPhpExtendedV1->value.'].',
+            );
+        }
+    }
 
     /**
      * @param  (Closure(SubjectRef, DecisionBatch, ?string): array<string, mixed>)|null  $storageGaugeReader
@@ -459,6 +477,8 @@ final readonly class SignedSnapshotExporter
         ?array $finiteGrants,
         array $metadata,
         ?array $activeRevisions = null,
+        ?DateTimeImmutable $termAt = null,
+        bool $verifyRevisionFundingMode = true,
     ): SignedSnapshot {
         $storageGauge = $authoritativeStorageGauge;
         self::assertSodium();
@@ -476,20 +496,22 @@ final readonly class SignedSnapshotExporter
         $assignmentRevisionId = Ref::normalizeId($assignmentRevisionId);
         self::assertFundingMode($fundingMode);
 
-        if ($activeRevisions !== null) {
-            $activeById = self::indexActiveRevisions($activeRevisions);
-            if (! array_key_exists($assignmentRevisionId, $activeById)) {
-                throw new InvalidArgumentException("Supplied assignment_revision_id [$assignmentRevisionId] is not active in bitemporal trf_assignment_revisions.");
-            }
-            $derivedFromActive = self::deriveFundingModeFromRevisions($activeById);
-            if ($derivedFromActive === null || $fundingMode !== $derivedFromActive) {
-                throw new InvalidArgumentException("Supplied funding_mode [$fundingMode] does not match active bitemporal revision funding_mode.");
-            }
-        }
-
         $registry = self::registry($metadata);
         $normalizedPaidThrough = $paidThroughPeriod !== null ? self::normalizePeriod($paidThroughPeriod, 'paid_through_period') : null;
         $normalizedSlotPaidThrough = self::normalizeSlotPaidThrough($slotPaidThrough, $registry);
+
+        self::validateCommercialIssuance(
+            assignmentRevisionId: $assignmentRevisionId,
+            fundingMode: $fundingMode,
+            issuedAt: $issuedAt,
+            termAt: $termAt ?? $issuedAt,
+            normalizedPaidThrough: $normalizedPaidThrough,
+            normalizedSlotPaidThrough: $normalizedSlotPaidThrough,
+            metadata: $metadata,
+            activeRevisions: $activeRevisions,
+            verifyRevisionFundingMode: $verifyRevisionFundingMode,
+        );
+
         $normalizedFeatures = self::normalizeFeatures($features);
         $normalizedQuotas = self::normalizeCommercialQuotas(
             $quotas,
@@ -566,7 +588,9 @@ final readonly class SignedSnapshotExporter
         // Expose signed metadata to the SDK's TarifflerSnapshotPayloadV1 parser.
         foreach (['product_code', 'edition', 'scope_key', 'scope_attrs'] as $field) {
             if (array_key_exists($field, $metadata)) {
-                $payload[$field] = $metadata[$field];
+                $payload[$field] = $field === 'scope_attrs' && (is_array($metadata[$field]) || $metadata[$field] instanceof stdClass)
+                    ? self::toCanonicalObject(is_array($metadata[$field]) ? $metadata[$field] : get_object_vars($metadata[$field]))
+                    : $metadata[$field];
             }
         }
         self::assertNoForbiddenEnvelopeKeys($payload);
@@ -1064,6 +1088,9 @@ final readonly class SignedSnapshotExporter
             $authoritativeStorageGauge,
             $effectiveFiniteGrants,
             $metadata,
+            activeRevisions: $activeRevisions,
+            termAt: $batch->effectiveAt,
+            verifyRevisionFundingMode: false,
         );
     }
 
@@ -1390,6 +1417,8 @@ final readonly class SignedSnapshotExporter
      * @param  list<string>  $activeSlots
      * @return array{
      *     start_epoch: ?int,
+     *     assignment_revision_id: ?string,
+     *     revision_fingerprint: ?string,
      *     storage_gauge: array<string, mixed>,
      *     finite_grants: ?list<array<string, mixed>>,
      *     storage_meter_id: ?string,
@@ -1416,7 +1445,7 @@ final readonly class SignedSnapshotExporter
         $batchEpoch = $batch->policyEpoch ?? 0;
         unset($loadActiveRevisions);
 
-        /** @var array{start_epoch: ?int, storage_gauge: ?array<string, mixed>, finite_grants: ?list<array<string, mixed>>, storage_meter_id: ?string, storage_pool_id: ?string, grants_pool_id: ?string, meter_fingerprint: ?string}|string $catalogCapture */
+        /** @var array{start_epoch: ?int, revision_fingerprint: ?string, storage_gauge: ?array<string, mixed>, finite_grants: ?list<array<string, mixed>>, storage_meter_id: ?string, storage_pool_id: ?string, grants_pool_id: ?string, meter_fingerprint: ?string}|string $catalogCapture */
         $catalogCapture = $this->withConsistentCatalogRead(function (?PostgresConnection $db) use (
             $subject,
             $batch,
@@ -1493,8 +1522,20 @@ final readonly class SignedSnapshotExporter
                 );
             }
 
+            $revisionFingerprint = null;
+            if ($db !== null && self::isRealPostgres($db) && $assignmentRevisionId !== null) {
+                $revisionFingerprint = self::revisionSourceFingerprint(
+                    $db,
+                    $spaceId,
+                    $assignmentRevisionId,
+                    $batch->effectiveAt,
+                    $batchEpoch,
+                );
+            }
+
             return [
                 'start_epoch' => $startEpoch,
+                'revision_fingerprint' => $revisionFingerprint,
                 'storage_gauge' => $catalogStorage,
                 'finite_grants' => $catalogGrants,
                 'storage_meter_id' => $storageMeterId,
@@ -1533,6 +1574,8 @@ final readonly class SignedSnapshotExporter
 
         return [
             'start_epoch' => $catalogCapture['start_epoch'],
+            'assignment_revision_id' => $assignmentRevisionId,
+            'revision_fingerprint' => $catalogCapture['revision_fingerprint'],
             'storage_gauge' => $storageGauge,
             'finite_grants' => $finiteGrants,
             'storage_meter_id' => $catalogCapture['storage_meter_id'],
@@ -1547,6 +1590,8 @@ final readonly class SignedSnapshotExporter
      *
      * @param  array{
      *     start_epoch: ?int,
+     *     assignment_revision_id: ?string,
+     *     revision_fingerprint: ?string,
      *     storage_gauge: array<string, mixed>,
      *     finite_grants: ?list<array<string, mixed>>,
      *     storage_meter_id: ?string,
@@ -1570,6 +1615,18 @@ final readonly class SignedSnapshotExporter
             $endLabel = $endEpoch === null ? 'missing' : (string) $endEpoch;
 
             return "Snapshot boundary changed during export: expected policy_epoch [{$captured['start_epoch']}], current [$endLabel].";
+        }
+        if ($captured['revision_fingerprint'] !== null && $captured['assignment_revision_id'] !== null) {
+            $endRevisionFingerprint = self::revisionSourceFingerprint(
+                $db,
+                $spaceId,
+                $captured['assignment_revision_id'],
+                $batch->effectiveAt,
+                $batch->policyEpoch ?? $captured['start_epoch'],
+            );
+            if ($endRevisionFingerprint !== $captured['revision_fingerprint']) {
+                return "Assignment revision [{$captured['assignment_revision_id']}] boundary changed or expired during export.";
+            }
         }
         if ($captured['meter_fingerprint'] !== null) {
             $endFingerprint = self::meterSourceFingerprint(
@@ -1645,6 +1702,190 @@ final readonly class SignedSnapshotExporter
             ->first(['policy_epoch']);
 
         return $row === null ? null : (int) $row->policy_epoch;
+    }
+
+    private static function revisionSourceFingerprint(
+        PostgresConnection $db,
+        string $spaceId,
+        string $revisionId,
+        DateTimeImmutable $effectiveAt,
+        int $policyEpoch,
+    ): ?string {
+        $normalizedRev = Ref::normalizeId($revisionId);
+        if (preg_match(self::UUID_PATTERN, $normalizedRev) !== 1) {
+            return null;
+        }
+        $effectiveTs = CatalogStore::timestamp($effectiveAt);
+        /** @var object{id: string, plan_version_id: string, funding_mode: string, valid_range: string, known_range: string, closed_by_revision: int|string|null, valid_now: bool, known_now: bool}|null $row */
+        $row = $db->table('trf_assignment_revisions')
+            ->useWritePdo()
+            ->where('space_id', Ref::normalizeId($spaceId))
+            ->where('id', $normalizedRev)
+            ->selectRaw(
+                'id, plan_version_id, funding_mode, valid::text AS valid_range, known::text AS known_range, closed_by_revision, (valid @> ?::timestamptz) AS valid_now, (known @> ?::bigint) AS known_now',
+                [$effectiveTs, $policyEpoch],
+            )
+            ->first();
+        if ($row === null) {
+            return 'missing';
+        }
+
+        return hash('sha256', CanonicalJson::encode([
+            $row->id,
+            $row->plan_version_id,
+            $row->funding_mode,
+            $row->valid_range,
+            $row->known_range,
+            $row->closed_by_revision === null ? null : (int) $row->closed_by_revision,
+            (bool) $row->valid_now,
+            (bool) $row->known_now,
+        ]));
+    }
+
+    /**
+     * Pure pre-issuance gate separating wire profile, slot-term, and revision-term checks
+     * from both DecideAccess evaluation and Ed25519 signing.
+     *
+     * @param  array<string, mixed>  $metadata
+     * @param  list<object>|null  $activeRevisions
+     */
+    private static function validateCommercialIssuance(
+        string $assignmentRevisionId,
+        string $fundingMode,
+        DateTimeImmutable $issuedAt,
+        DateTimeImmutable $termAt,
+        ?string $normalizedPaidThrough,
+        ?stdClass $normalizedSlotPaidThrough,
+        array $metadata,
+        ?array $activeRevisions,
+        bool $verifyRevisionFundingMode = true,
+    ): void {
+        self::assertIssuanceProfileMetadata($metadata);
+        self::assertSlotTermsNotExpired($normalizedPaidThrough, $normalizedSlotPaidThrough, $issuedAt);
+
+        if ($activeRevisions !== null) {
+            $activeById = self::indexActiveRevisions($activeRevisions);
+            if (! array_key_exists($assignmentRevisionId, $activeById)) {
+                throw new InvalidArgumentException("Supplied assignment_revision_id [$assignmentRevisionId] is not active in bitemporal trf_assignment_revisions.");
+            }
+            if ($verifyRevisionFundingMode) {
+                $derivedFromActive = self::deriveFundingModeFromRevisions($activeById);
+                if ($derivedFromActive === null || $fundingMode !== $derivedFromActive) {
+                    throw new InvalidArgumentException("Supplied funding_mode [$fundingMode] does not match active bitemporal revision funding_mode.");
+                }
+            }
+            self::assertRevisionTermValid($activeById[$assignmentRevisionId], $termAt, $assignmentRevisionId);
+        }
+    }
+
+    /** @param array<string, mixed> $metadata */
+    private static function assertIssuanceProfileMetadata(array $metadata): void
+    {
+        foreach (['snapshot_profile', 'wire_profile'] as $profileKey) {
+            if (! array_key_exists($profileKey, $metadata)) {
+                continue;
+            }
+            $requested = $metadata[$profileKey];
+            if (! is_string($requested)) {
+                throw new InvalidArgumentException("Snapshot [$profileKey] must be a string profile identifier.");
+            }
+            $profile = SnapshotProfile::tryFrom($requested);
+            if ($profile === null) {
+                throw new InvalidArgumentException("Unknown snapshot [$profileKey] value [$requested].");
+            }
+            self::assertProfileCompatible($profile);
+        }
+
+        foreach (['edition', 'scope_key'] as $stringField) {
+            if (! array_key_exists($stringField, $metadata)) {
+                continue;
+            }
+            $value = $metadata[$stringField];
+            if (! is_string($value) || trim($value) === '') {
+                throw new InvalidArgumentException("Snapshot metadata [$stringField] must be a non-empty string.");
+            }
+        }
+
+        if (array_key_exists('scope_attrs', $metadata)) {
+            $attrs = $metadata['scope_attrs'];
+            if (! is_array($attrs) && ! $attrs instanceof stdClass) {
+                throw new InvalidArgumentException('Snapshot metadata [scope_attrs] must be an object mapping strings to strings.');
+            }
+            $entries = $attrs instanceof stdClass ? get_object_vars($attrs) : $attrs;
+            foreach ($entries as $attrKey => $attrValue) {
+                if (! is_string($attrKey) || $attrKey === '' || ! is_string($attrValue)) {
+                    throw new InvalidArgumentException("Snapshot metadata [scope_attrs.$attrKey] must map non-empty string keys to string values.");
+                }
+            }
+        }
+    }
+
+    private static function assertSlotTermsNotExpired(
+        ?string $paidThroughPeriod,
+        ?stdClass $slotPaidThrough,
+        DateTimeImmutable $issuedAt,
+    ): void {
+        $issuedPeriod = $issuedAt->setTimezone(new DateTimeZone('UTC'))->format('Y-m');
+        if ($paidThroughPeriod !== null && $paidThroughPeriod < $issuedPeriod) {
+            throw new InvalidArgumentException(
+                "Commercial snapshot paid_through_period [$paidThroughPeriod] expired before issuance period [$issuedPeriod].",
+            );
+        }
+        if ($slotPaidThrough !== null) {
+            foreach (get_object_vars($slotPaidThrough) as $slotKey => $period) {
+                if (is_string($period) && $period < $issuedPeriod) {
+                    throw new InvalidArgumentException(
+                        "Slot [$slotKey] paid_through period [$period] expired before issuance period [$issuedPeriod].",
+                    );
+                }
+            }
+        }
+    }
+
+    private static function assertRevisionTermValid(
+        object $revision,
+        DateTimeImmutable $at,
+        string $revisionId,
+    ): void {
+        if (property_exists($revision, 'valid') && is_string($revision->valid) && trim($revision->valid) !== '') {
+            $range = trim($revision->valid);
+            if (preg_match('/\A([\[(])([^,]*),([^\]\)]*)([\])])\z/', $range, $m) === 1) {
+                $lowerInc = $m[1] === '[';
+                $lowerRaw = trim($m[2], " \t\"");
+                $upperInc = $m[4] === ']';
+                $upperRaw = trim($m[3], " \t\"");
+                if ($lowerRaw !== '' && $lowerRaw !== '-infinity') {
+                    $lower = new DateTimeImmutable($lowerRaw);
+                    if ($at < $lower || (! $lowerInc && $at == $lower)) {
+                        throw new InvalidArgumentException("Assignment revision [$revisionId] is not yet valid at issuance boundary.");
+                    }
+                }
+                if ($upperRaw !== '' && $upperRaw !== 'infinity') {
+                    $upper = new DateTimeImmutable($upperRaw);
+                    if ($at > $upper || (! $upperInc && $at == $upper)) {
+                        throw new InvalidArgumentException("Assignment revision [$revisionId] term expired before issuance boundary.");
+                    }
+                }
+            }
+        }
+
+        if (property_exists($revision, 'valid_from') && $revision->valid_from !== null) {
+            $from = $revision->valid_from instanceof \DateTimeInterface
+                ? DateTimeImmutable::createFromInterface($revision->valid_from)
+                : (is_string($revision->valid_from) ? new DateTimeImmutable($revision->valid_from) : null);
+            if ($from !== null && $at < $from) {
+                throw new InvalidArgumentException("Assignment revision [$revisionId] is not yet valid at issuance boundary.");
+            }
+        }
+
+        if (property_exists($revision, 'valid_to') && $revision->valid_to !== null) {
+            $to = $revision->valid_to instanceof \DateTimeInterface
+                ? DateTimeImmutable::createFromInterface($revision->valid_to)
+                : (is_string($revision->valid_to) ? new DateTimeImmutable($revision->valid_to) : null);
+            if ($to !== null && $at >= $to) {
+                throw new InvalidArgumentException("Assignment revision [$revisionId] term expired before issuance boundary.");
+            }
+        }
     }
 
     private static function meterSourceFingerprint(
