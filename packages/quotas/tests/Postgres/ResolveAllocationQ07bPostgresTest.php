@@ -232,7 +232,12 @@ final class ResolveAllocationQ07bPostgresTest extends TestCase
         self::assertTrue($inputs->attest(Fixture::SPACE, $this->windowM1Id, 'worker/period-1', $source, 1, '1', '3', '3',
             DeliveryDigest::pairs($pairs), $watermark));
         $feed = $this->app->make(BillableFeed::class);
-        [$feedWindow] = $feed->listWindows(Fixture::SPACE);
+        $m1Windows = array_values(array_filter(
+            $feed->listWindows(Fixture::SPACE),
+            fn (BillableWindow $window): bool => $window->id === $this->windowM1Id,
+        ));
+        self::assertCount(1, $m1Windows);
+        [$feedWindow] = $m1Windows;
         [$outboxLine] = $feed->readAfter($feedWindow);
         $acks = new Q07bAcknowledgements([[$outboxLine->outSeq, $outboxLine->digest]]);
         $this->app->instance(DeliveryEvidence::class, $acks);
