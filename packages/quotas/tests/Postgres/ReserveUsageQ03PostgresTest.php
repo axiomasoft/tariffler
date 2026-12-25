@@ -275,20 +275,35 @@ final class ReserveUsageQ03PostgresTest extends TestCase
 
     public function test_expected_balance_version_conflict_rejects_atomically_and_fresh_version_succeeds(): void
     {
-        $this->seedFunding('300', '1000');
+        $grantExpiresAt = $this->start->modify('+30 days');
+        $this->seedFunding('300', '1000', grantExpiresAt: $grantExpiresAt);
         $reserve = $this->app->make(ReserveUsage::class);
         $reader = $this->app->make(ReadUsage::class);
         $verify = $this->app->make(VerifyProjections::class);
+
+        // Verify grant has a non-null expires_at in PG19 and consent held is 0 before A/B
+        $grantRow = $this->db->table('trf_grants')->where('pool_id', $this->poolA)->sole();
+        self::assertNotNull($grantRow->expires_at);
+        self::assertSame('0', $this->db->table('trf_consent_windows')->value('held') ?? '0');
+
+        // Real pre-reserve balance version computed from committed DB state BEFORE A=800 (no DB window UUIDs)
+        $versionBeforeA = $this->computePreReserveBalanceVersionForB();
 
         $queryA = Fixture::query('A');
         $identityA = $this->fixture->identity($queryA, ReserveUsage::ACTION, 'reserve-a', ReserveUsage::input($queryA, $this->meter, '800'));
         $receiptA = $reserve->reserve($identityA, $queryA, $this->meter, '800');
         self::assertSame(CommandResultCode::Succeeded, $receiptA->command->resultCode);
 
+        // Real pre-reserve balance version computed from committed DB state AFTER A=800 (no DB window UUIDs)
+        $versionAfterA = $this->computePreReserveBalanceVersionForB();
+        $versionAfterAIso = $this->computePreReserveBalanceVersionForB(CatalogStore::timestamp($grantExpiresAt));
+        self::assertNotSame($versionBeforeA, $versionAfterA);
+        self::assertSame($versionAfterA, $versionAfterAIso);
+
+        // Stale real version (from before A=800) must reject atomically with zero B rows
         $queryB = Fixture::query('B');
         $staleIdentityB = $this->fixture->identity($queryB, ReserveUsage::ACTION, 'reserve-b-stale', ReserveUsage::input($queryB, $this->meter, '500'));
-        $staleVersion = str_repeat('0', 64);
-        $rejected = $reserve->reserve($staleIdentityB, $queryB, $this->meter, '500', expectedBalanceVersion: $staleVersion);
+        $rejected = $reserve->reserve($staleIdentityB, $queryB, $this->meter, '500', expectedBalanceVersion: $versionBeforeA);
 
         self::assertSame(CommandResultCode::Rejected, $rejected->command->resultCode);
         self::assertSame('balance_version_conflict', $rejected->reason);
@@ -299,12 +314,15 @@ final class ReserveUsageQ03PostgresTest extends TestCase
         self::assertSame('0', $this->db->table('trf_consent_windows')->value('held') ?? '0');
         self::assertSame([], $verify->verify(Fixture::SPACE));
 
-        // Now reserve B with the exact current balance version (computed from locked state after A=800)
+        // Now reserve B with the exact current balance version computed BEFORE calling reserve B
         $freshIdentityB = $this->fixture->identity($queryB, ReserveUsage::ACTION, 'reserve-b-fresh', ReserveUsage::input($queryB, $this->meter, '500'));
-        $freshReceipt = $reserve->reserve($freshIdentityB, $queryB, $this->meter, '500');
+        $freshReceipt = $reserve->reserve($freshIdentityB, $queryB, $this->meter, '500', expectedBalanceVersion: $versionAfterA);
         self::assertSame(CommandResultCode::Succeeded, $freshReceipt->command->resultCode);
         self::assertSame('200', $freshReceipt->includedMax);
         self::assertSame('300', $freshReceipt->billableMax);
+        $snapshotRow = $this->db->table('trf_decision_snapshots')->where('id', $freshReceipt->snapshotId)->sole();
+        $snapshotBody = CanonicalJson::decodeStoredObject($snapshotRow->body);
+        self::assertSame($versionAfterA, $snapshotBody->balance_version);
         self::assertSame([], $verify->verify(Fixture::SPACE));
     }
 
@@ -358,7 +376,7 @@ final class ReserveUsageQ03PostgresTest extends TestCase
         self::assertSame([], $this->app->make(VerifyProjections::class)->verify(Fixture::SPACE));
     }
 
-    private function seedFunding(string $cap, string $initial, bool $separatePools = false): void
+    private function seedFunding(string $cap, string $initial, bool $separatePools = false, ?DateTimeImmutable $grantExpiresAt = null): void
     {
         $this->db->table('trf_spaces')->insert([
             'id' => Fixture::SPACE, 'seller_namespace' => 'fixture', 'seller_type' => 'seller',
@@ -388,8 +406,8 @@ final class ReserveUsageQ03PostgresTest extends TestCase
             'scale' => 0, 'aggregation' => 'additive', 'dimension_schema' => '{}', 'handler_id' => 'tokens',
             'handler_version' => 'v1', 'digest' => str_repeat('a', 64),
         ]);
-        $this->poolA = $this->pool('A', $initial);
-        $this->poolB = $separatePools ? $this->pool('B', $initial) : $this->poolA;
+        $this->poolA = $this->pool('A', $initial, $grantExpiresAt);
+        $this->poolB = $separatePools ? $this->pool('B', $initial, $grantExpiresAt) : $this->poolA;
 
         $basis = Fixture::ref('basis', 'M1');
         $payer = Fixture::ref('payer', 'M1');
@@ -430,7 +448,7 @@ final class ReserveUsageQ03PostgresTest extends TestCase
         ]);
     }
 
-    private function pool(string $label, string $initial): string
+    private function pool(string $label, string $initial, ?DateTimeImmutable $grantExpiresAt = null): string
     {
         $owner = Fixture::ref('owner', $label);
         $args = [$owner, $this->meter, PoolMode::FiniteGrants, $this->calendar];
@@ -441,7 +459,7 @@ final class ReserveUsageQ03PostgresTest extends TestCase
         self::assertSame(CommandResultCode::Succeeded, $receipt->resultCode);
         $pool = (string) $receipt->resultRef;
         if ($initial !== '0') {
-            $args = ['initial', $owner, '1', $initial, $this->start, null, Fixture::ref('evidence', 'grant')];
+            $args = ['initial', $owner, '1', $initial, $this->start, $grantExpiresAt, Fixture::ref('evidence', 'grant')];
             $grant = $this->app->make(GrantLedger::class)->issueGrant(
                 $this->proof(GrantLedger::ISSUE_GRANT, $pool, 'grant-'.$label, GrantLedger::issueInput(...$args)), ...$args,
             );
@@ -449,6 +467,85 @@ final class ReserveUsageQ03PostgresTest extends TestCase
         }
 
         return $pool;
+    }
+
+    /**
+     * Compute ReservePlanner::balanceVersion() strictly from committed PG19 state BEFORE calling reserve B,
+     * without knowing any lazily-materialized trf_binding_windows.id or trf_consent_windows.id.
+     */
+    private function computePreReserveBalanceVersionForB(?string $expiresAtOverride = null): string
+    {
+        $policyEpoch = (int) $this->db->table('trf_spaces')->where('id', Fixture::SPACE)->value('policy_epoch');
+        $binding = $this->db->table('trf_pool_bindings')->where('id', $this->bindingBId)->sole();
+        $poolRow = $this->db->table('trf_pools')->where('id', $binding->pool_id)->sole();
+        $balanceRow = $this->db->table('trf_pool_balances')->where('pool_id', $binding->pool_id)->sole();
+        $grants = [];
+        foreach ($this->db->table('trf_grants')->where('pool_id', $binding->pool_id)->get() as $grant) {
+            $grants[] = [
+                'id' => $grant->id,
+                'pool_id' => $grant->pool_id,
+                'granted' => (string) $grant->granted,
+                'held' => (string) $grant->held,
+                'used' => (string) $grant->used,
+                'expired' => (string) $grant->expired,
+                'frozen' => (string) ($grant->frozen ?? '0'),
+                'expires_at' => $expiresAtOverride ?? ($grant->expires_at !== null ? (string) $grant->expires_at : null),
+                'voided_at' => $grant->voided_at !== null ? (string) $grant->voided_at : null,
+            ];
+        }
+
+        $periodKey = $this->calendar->period(CommandJournal::now($this->db))['key'];
+        $bindingWindows = [];
+        if ($binding->sublimit_key !== null && $binding->sublimit_minor !== null) {
+            $winRow = $this->db->table('trf_binding_windows')
+                ->where('pool_id', $binding->pool_id)
+                ->where('sublimit_key', $binding->sublimit_key)
+                ->where('period_key', $periodKey)
+                ->first();
+            $committed = $winRow === null ? '0' : bcadd((string) $winRow->held, (string) $winRow->used, 0);
+            $available = bccomp((string) $binding->sublimit_minor, $committed, 0) > 0
+                ? bcsub((string) $binding->sublimit_minor, $committed, 0)
+                : '0';
+            $bindingWindows[] = [
+                'limit' => (string) $binding->sublimit_minor,
+                'available' => $available,
+                'binding_ids' => [$binding->id],
+            ];
+        }
+
+        $consentRow = $this->db->table('trf_consents')->where('id', $this->consentId)->sole();
+        $consentWinRow = $this->db->table('trf_consent_windows')->first();
+        $capCommitted = $consentWinRow === null ? '0' : bcadd((string) $consentWinRow->held, (string) $consentWinRow->used, 0);
+        $capAvailable = bccomp((string) $consentRow->cap_minor, $capCommitted, 0) > 0
+            ? bcsub((string) $consentRow->cap_minor, $capCommitted, 0)
+            : '0';
+
+        return ReservePlanner::balanceVersion(
+            $policyEpoch,
+            $binding->id,
+            (int) $binding->revision,
+            [$binding->pool_id => [
+                'pool_id' => $binding->pool_id,
+                'mode' => (string) $poolRow->mode,
+                'granted' => $balanceRow->granted !== null ? (string) $balanceRow->granted : null,
+                'held' => (string) $balanceRow->held,
+                'used' => (string) $balanceRow->used,
+                'expired' => (string) ($balanceRow->expired ?? '0'),
+                'frozen' => (string) ($balanceRow->frozen ?? '0'),
+            ]],
+            [$binding->pool_id => $grants],
+            $bindingWindows,
+            [
+                'id' => $consentRow->id,
+                'revision' => (int) $consentRow->revision,
+                'mode' => (string) $consentRow->mode,
+                'unit' => (string) $consentRow->unit,
+                'billing_route_version' => $consentRow->billing_route_version !== null ? (string) $consentRow->billing_route_version : null,
+                'cap_id' => null,
+                'cap_limit' => (string) $consentRow->cap_minor,
+                'cap_available' => $capAvailable,
+            ],
+        );
     }
 
     private function seedHead(string $kind, string $key): void

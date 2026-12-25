@@ -116,7 +116,7 @@ final class ReservePlanner
      *
      * @param  array<string, BalanceSnapshot|stdClass>  $balances
      * @param  array<string, list<GrantSnapshot|stdClass>>  $grantsByPool
-     * @param  array<string, BindingWindowSnapshot>  $bindingWindows
+     * @param  array<int|string, BindingWindowSnapshot>  $bindingWindows
      * @param  ConsentSnapshot|null  $consent
      */
     public static function balanceVersion(
@@ -163,13 +163,19 @@ final class ReservePlanner
         }
 
         $normalizedWindows = [];
-        foreach (LockOrder::sortIds(array_keys($bindingWindows)) as $winId) {
-            $win = $bindingWindows[$winId];
-            $normalizedWindows[$winId] = [
-                'limit' => $win['limit'],
-                'available' => $win['available'],
+        foreach ($bindingWindows as $win) {
+            $normalizedWindows[] = [
+                'binding_ids' => LockOrder::sortIds($win['binding_ids']),
+                'limit' => MinorUnits::validate($win['limit']),
+                'available' => MinorUnits::validate($win['available']),
             ];
         }
+        usort($normalizedWindows, static function (array $left, array $right): int {
+            $leftKey = implode(',', $left['binding_ids']).'|'.$left['limit'].'|'.$left['available'];
+            $rightKey = implode(',', $right['binding_ids']).'|'.$right['limit'].'|'.$right['available'];
+
+            return strcmp($leftKey, $rightKey);
+        });
 
         $normalizedConsent = $consent === null ? null : [
             'id' => $consent['id'],
@@ -177,8 +183,8 @@ final class ReservePlanner
             'mode' => $consent['mode'],
             'unit' => $consent['unit'],
             'billing_route_version' => $consent['billing_route_version'],
-            'cap_id' => $consent['cap_id'],
-            'cap_available' => $consent['cap_available'],
+            'cap_limit' => isset($consent['cap_limit']) ? MinorUnits::validate($consent['cap_limit']) : null,
+            'cap_available' => $consent['cap_available'] !== null ? MinorUnits::validate($consent['cap_available']) : null,
         ];
 
         return CanonicalJson::commandDigest([
@@ -367,7 +373,8 @@ final class ReservePlanner
                 }
                 $expiresAt = self::parseInstant($grant['expires_at']);
                 $voidedAt = self::parseInstant($grant['voided_at']);
-                if (($expiresAt instanceof DateTimeImmutable && $expiresAt <= $now)
+                if ($expiresAt === false || $voidedAt === false
+                    || ($expiresAt instanceof DateTimeImmutable && $expiresAt <= $now)
                     || ($voidedAt instanceof DateTimeImmutable && $voidedAt <= $now)) {
                     continue;
                 }
@@ -709,8 +716,15 @@ final class ReservePlanner
         if ($value instanceof DateTimeImmutable) {
             return CatalogStore::timestamp($value);
         }
-
-        return self::str($value);
+        $raw = self::str($value);
+        if ($raw === '') {
+            return '';
+        }
+        try {
+            return CatalogStore::timestamp(new DateTimeImmutable($raw));
+        } catch (DateMalformedStringException) {
+            return $raw;
+        }
     }
 
     /** @return numeric-string|null */

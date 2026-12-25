@@ -333,4 +333,133 @@ final class ReservePlannerTest extends TestCase
         self::assertSame([], $zero['parts']);
         self::assertSame([], $zero['movements']);
     }
+
+    public function test_balance_version_is_independent_of_random_window_uuids_and_canonicalizes_pg_timestamps(): void
+    {
+        $now = new DateTimeImmutable('2026-11-15T12:00:00.000000Z');
+        $balances = [
+            self::POOL_A => [
+                'pool_id' => self::POOL_A,
+                'mode' => PoolMode::FiniteGrants->value,
+                'granted' => '1000',
+                'held' => '800',
+                'used' => '0',
+                'expired' => '0',
+                'frozen' => '0',
+            ],
+        ];
+        $grantsIso = [
+            self::POOL_A => [[
+                'id' => self::GRANT_1,
+                'pool_id' => self::POOL_A,
+                'granted' => '1000',
+                'held' => '800',
+                'used' => '0',
+                'expired' => '0',
+                'frozen' => '0',
+                'expires_at' => '2026-12-01T00:00:00.000000Z',
+                'voided_at' => null,
+            ]],
+        ];
+        $grantsPgTimestamptz = [
+            self::POOL_A => [[
+                'id' => self::GRANT_1,
+                'pool_id' => self::POOL_A,
+                'granted' => '1000',
+                'held' => '800',
+                'used' => '0',
+                'expired' => '0',
+                'frozen' => '0',
+                'expires_at' => '2026-12-01 00:00:00+00',
+                'voided_at' => null,
+            ]],
+        ];
+        $grantsOffsetTimestamptz = [
+            self::POOL_A => [[
+                'id' => self::GRANT_1,
+                'pool_id' => self::POOL_A,
+                'granted' => '1000',
+                'held' => '800',
+                'used' => '0',
+                'expired' => '0',
+                'frozen' => '0',
+                'expires_at' => '2026-12-01 03:00:00+03',
+                'voided_at' => null,
+            ]],
+        ];
+
+        $unmaterializedWindows = [
+            ['limit' => '1000', 'available' => '1000', 'binding_ids' => [self::BINDING_ID]],
+        ];
+        $materializedWindowsA = [
+            '11111111-1111-4111-8111-111111111111' => ['limit' => '1000', 'available' => '1000', 'binding_ids' => [self::BINDING_ID]],
+        ];
+        $materializedWindowsB = [
+            '22222222-2222-4222-8222-222222222222' => ['limit' => '1000', 'available' => '1000', 'binding_ids' => [self::BINDING_ID]],
+        ];
+
+        $unmaterializedConsent = [
+            'id' => self::CONSENT_ID,
+            'revision' => 1,
+            'mode' => 'postpaid',
+            'unit' => 'token',
+            'billing_route_version' => 'v1',
+            'cap_id' => null,
+            'cap_available' => '300',
+            'cap_limit' => '300',
+        ];
+        $materializedConsent = [
+            'id' => self::CONSENT_ID,
+            'revision' => 1,
+            'mode' => 'postpaid',
+            'unit' => 'token',
+            'billing_route_version' => 'v1',
+            'cap_id' => '33333333-3333-4333-8333-333333333333',
+            'cap_available' => '300',
+            'cap_limit' => '300',
+        ];
+
+        $preReserveVersion = ReservePlanner::balanceVersion(
+            2, self::BINDING_ID, 1, $balances, $grantsIso, $unmaterializedWindows, $unmaterializedConsent,
+        );
+        $lockedPgVersion = ReservePlanner::balanceVersion(
+            2, self::BINDING_ID, 1, $balances, $grantsPgTimestamptz, $materializedWindowsA, $materializedConsent,
+        );
+        $lockedOffsetVersion = ReservePlanner::balanceVersion(
+            2, self::BINDING_ID, 1, $balances, $grantsOffsetTimestamptz, $materializedWindowsB, $materializedConsent,
+        );
+
+        self::assertSame($preReserveVersion, $lockedPgVersion);
+        self::assertSame($preReserveVersion, $lockedOffsetVersion);
+
+        // Real cap availability change must change the version
+        $reducedCapConsent = $materializedConsent;
+        $reducedCapConsent['cap_available'] = '100';
+        self::assertNotSame(
+            $preReserveVersion,
+            ReservePlanner::balanceVersion(2, self::BINDING_ID, 1, $balances, $grantsPgTimestamptz, $materializedWindowsA, $reducedCapConsent),
+        );
+
+        // Malformed expires_at fails closed (grant is skipped rather than treated as unexpired)
+        $malformedGrants = [
+            self::POOL_A => [[
+                'id' => self::GRANT_1,
+                'pool_id' => self::POOL_A,
+                'granted' => '1000',
+                'held' => '0',
+                'used' => '0',
+                'expired' => '0',
+                'expires_at' => 'not-a-timestamp',
+                'voided_at' => null,
+            ]],
+        ];
+        $malformedPlan = ReservePlanner::plan(
+            self::METER, 'token', '100', $now, 2, null, self::BINDING_ID, 1, self::POOL_A,
+            [1 => self::POOL_A], self::BINDING_WIN, [self::BINDING_WIN], [],
+            $balances, $malformedGrants, $materializedWindowsA, 'basis:M1',
+        );
+        self::assertFalse($malformedPlan['ok']);
+        self::assertSame('overage_not_permitted', $malformedPlan['reason']);
+        self::assertSame([], $malformedPlan['parts']);
+    }
 }
