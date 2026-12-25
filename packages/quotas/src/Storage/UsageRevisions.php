@@ -22,6 +22,7 @@ use Tariffler\Quotas\Enums\AllocationKind;
 use Tariffler\Quotas\Funding\MinorUnits;
 use Tariffler\Quotas\Meters\StorageGauge;
 use Tariffler\Quotas\Usage\AllocateUsage;
+use Tariffler\Quotas\Usage\CorrectionPlanner;
 use Tariffler\Quotas\Usage\SettlePlanner;
 
 /**
@@ -143,6 +144,7 @@ final readonly class UsageRevisions
         ?string $reservation = null, ?stdClass $previous = null, ?Ref $reason = null,
         ?stdClass $reservationRow = null, ?string $expectedSettlementVersion = null,
         ?int $expectedStateVersion = null, ?int $expectedFence = null,
+        ?string $expectedCorrectionVersion = null, ?int $expectedHeadRevision = null, ?string $expectedHeadDigest = null,
     ): CommandEffect {
         if ($snapshot->allocator_version !== '1') {
             throw new LogicException('Unsupported usage allocator version.');
@@ -159,6 +161,7 @@ final readonly class UsageRevisions
             ->pluck('quantity', 'slice_key')->all();
         $settling = $reservation !== null && $previous === null;
         $settlePlan = null;
+        $correctionPlan = null;
         if ($settling && $reservationRow !== null) {
             $plannerParts = [];
             foreach ($parts as $part) {
@@ -219,6 +222,97 @@ final readonly class UsageRevisions
                 throw new CatalogRejection($settlePlan['reason'] ?? 'conflict');
             }
         }
+        if ($previous !== null) {
+            $consentSnapshot = $snapshot->consent ?? null;
+            $plannerParts = [];
+            foreach ($parts as $part) {
+                $isIncluded = $part->pool_id !== null;
+                $pool = $isIncluded ? $resources['pools'][$part->pool_id] : null;
+                $grant = $part->grant_id !== null ? ($resources['grants'][$part->grant_id] ?? null) : null;
+                $cap = ! $isIncluded && $part->consent_window_id !== null
+                    ? ($resources['consents'][$part->consent_window_id] ?? null)
+                    : null;
+                $plannerParts[] = [
+                    'id' => $part->id,
+                    'pool_id' => $part->pool_id,
+                    'grant_id' => $part->grant_id,
+                    'binding_window_id' => $part->binding_window_id,
+                    'consent_window_id' => $part->consent_window_id,
+                    'included_max' => $part->included_max,
+                    'billable_max' => $part->billable_max,
+                    'pool_granted' => $pool?->granted,
+                    'pool_mode' => $pool?->mode,
+                    'pool_held' => $pool !== null ? $pool->held : '0',
+                    'pool_used' => $pool !== null ? $pool->used : '0',
+                    'grant_free' => $grant !== null ? QuotaStore::free($grant) : null,
+                    'grant_expires_at' => $grant?->expires_at,
+                    'grant_voided_at' => $grant?->voided_at,
+                    'consent_cap_minor' => $cap !== null ? $cap->cap_minor : '0',
+                    'consent_held' => $cap !== null ? $cap->held : '0',
+                    'consent_used' => $cap !== null ? $cap->used : '0',
+                ];
+            }
+            $bindingLimits = [];
+            foreach ($bindingWindowIds as $winId) {
+                if (isset($resources['bindings'][$winId])) {
+                    $limit = $resources['bindings'][$winId];
+                    $bindingLimits[$winId] = [
+                        'limit_minor' => $limit->limit_minor,
+                        'held' => $limit->held,
+                        'used' => $limit->used,
+                    ];
+                }
+            }
+            $correctionPlan = CorrectionPlanner::plan(
+                $fact->quantity,
+                $fact->revision,
+                $fact->final,
+                $fact->predecessorDigest,
+                $fact->workRef,
+                $fact->attempt,
+                $fact->meter,
+                $fact->unit,
+                $fact->from,
+                $fact->until,
+                $at,
+                [
+                    'id' => $previous->id,
+                    'revision' => $previous->revision,
+                    'digest' => $previous->digest,
+                    'work_ref' => $previous->work_ref,
+                    'attempt_ref' => $previous->attempt_ref,
+                    'snapshot_id' => $previous->snapshot_id,
+                ],
+                [
+                    'id' => $snapshot->id,
+                    'meter_id' => $snapshot->meter->id,
+                    'unit' => $snapshot->meter->unit,
+                    'included_max' => $snapshot->included_max,
+                    'billable_max' => $snapshot->billable_max,
+                    'period_ref' => $snapshot->period_ref,
+                    'commercial_window_id' => $snapshot->commercial_window_id ?? null,
+                    'original_basis_ref' => $snapshot->original_basis_ref,
+                    'payer_ref' => self::refKey($consentSnapshot?->payer_ref),
+                    'consent_window_limit' => $snapshot->consent_window_limit ?? $consentSnapshot?->cap_minor,
+                    'windows' => array_map(static fn (object $w): array => [
+                        'id' => $w->id,
+                        'starts_at' => $w->starts_at,
+                        'ends_at' => $w->ends_at,
+                    ], $snapshot->windows),
+                    'binding_windows' => $bindingWindowIds,
+                ],
+                $plannerParts,
+                $prior,
+                $bindingLimits,
+                expectedCorrectionVersion: $expectedCorrectionVersion,
+                expectedHeadRevision: $expectedHeadRevision,
+                expectedHeadDigest: $expectedHeadDigest,
+                factSnapshotId: $fact->snapshotId,
+            );
+            if (! $correctionPlan['ok']) {
+                throw new CatalogRejection($correctionPlan['reason'] ?? 'conflict');
+            }
+        }
         $slices = $this->slices($snapshot, $parts, $resources, $prior, $settling, $at, $bindingWindowIds);
         $totals = ['included' => ['previous' => '0', 'free' => '0'], 'billable' => ['previous' => '0', 'free' => '0']];
         foreach ($slices as $slice) {
@@ -235,8 +329,18 @@ final readonly class UsageRevisions
                 'export_quantity' => $settlePlan['export_quantity'],
                 'new_billable_lines' => $settlePlan['new_billable_lines'],
             ]
-            : $this->allocate->allocate($fact->quantity, $snapshot->included_max, $snapshot->billable_max,
-                $totals['included']['previous'], $totals['billable']['previous'], $totals['included']['free'], $totals['billable']['free']);
+            : ($correctionPlan !== null
+                ? [
+                    'included' => $correctionPlan['included'],
+                    'billable' => $correctionPlan['billable'],
+                    'unresolved' => $correctionPlan['unresolved'],
+                    'billable_delta' => $correctionPlan['billable_delta'],
+                    'reason' => $correctionPlan['reason'],
+                    'export_quantity' => $correctionPlan['export_quantity'],
+                    'new_billable_lines' => $correctionPlan['new_billable_lines'],
+                ]
+                : $this->allocate->allocate($fact->quantity, $snapshot->included_max, $snapshot->billable_max,
+                    $totals['included']['previous'], $totals['billable']['previous'], $totals['included']['free'], $totals['billable']['free']));
         $consent = $snapshot->consent ?? null;
         $paidBasis = self::refKey($consent?->overage_basis_ref);
         $payer = self::refKey($consent?->payer_ref);
@@ -332,6 +436,17 @@ final readonly class UsageRevisions
             $match = SettlePlanner::matchMovements($settlePlan['movements'], $persistedMovements);
             if (! $match['matched']) {
                 throw new LogicException('Persisted settlement movements diverged from SettlePlanner.');
+            }
+        }
+        if ($correctionPlan !== null) {
+            /** @var list<stdClass> $persistedMovements */
+            $persistedMovements = $this->store->table($db, 'trf_movements', $space)
+                ->where('usage_revision_id', $id)
+                ->get()
+                ->all();
+            $match = CorrectionPlanner::matchMovements($correctionPlan['movements'], $persistedMovements);
+            if (! $match['matched']) {
+                throw new LogicException('Persisted correction movements diverged from CorrectionPlanner.');
             }
         }
         foreach ($allocations as $allocation) {

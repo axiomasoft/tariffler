@@ -31,6 +31,9 @@ final readonly class CorrectUsage
 
     private StreamStore $streams;
 
+    /** @var \WeakMap<object, array{correctionVersion: ?string, headRevision: ?int, headDigest: ?string}> */
+    private \WeakMap $expectedVersions;
+
     public function __construct(
         private UsageStore $store,
         private UsageRevisions $revisions,
@@ -39,6 +42,7 @@ final readonly class CorrectUsage
         private CommandJournal $journal = new CommandJournal,
     ) {
         $this->issued = new \WeakMap;
+        $this->expectedVersions = new \WeakMap;
 
         $this->streams = $streams ?? new StreamStore($store);
     }
@@ -49,16 +53,38 @@ final readonly class CorrectUsage
         return UsageStore::context($query) + ['fact' => $replacement->input(), 'reason' => $reason];
     }
 
-    public function correct(CommandIdentity $identity, AccessQuery $query, UsageFact $replacement, Ref $reason): AllocationResult
-    {
-        $prepared = $this->prepareCorrection($identity, $query, $replacement, $reason);
+    public function correct(
+        CommandIdentity $identity,
+        AccessQuery $query,
+        UsageFact $replacement,
+        Ref $reason,
+        ?string $expectedCorrectionVersion = null,
+        ?int $expectedHeadRevision = null,
+        ?string $expectedHeadDigest = null,
+    ): AllocationResult {
+        $prepared = $this->prepareCorrection(
+            $identity,
+            $query,
+            $replacement,
+            $reason,
+            $expectedCorrectionVersion,
+            $expectedHeadRevision,
+            $expectedHeadDigest,
+        );
 
         return new AllocationResult($this->journal->standalone($identity,
             fn (PostgresConnection $db) => $this->executePreparedCorrection($db, $prepared)->command));
     }
 
-    public function prepareCorrection(CommandIdentity $identity, AccessQuery $query, UsageFact $replacement, Ref $reason): PreparedCorrectionCommand
-    {
+    public function prepareCorrection(
+        CommandIdentity $identity,
+        AccessQuery $query,
+        UsageFact $replacement,
+        Ref $reason,
+        ?string $expectedCorrectionVersion = null,
+        ?int $expectedHeadRevision = null,
+        ?string $expectedHeadDigest = null,
+    ): PreparedCorrectionCommand {
         $this->store->outsideTransaction();
         if ($replacement->revision < 2 || $replacement->source->key() !== $identity->source->key()) {
             throw new InvalidArgumentException('A correction requires a later revision from the original command source.');
@@ -66,18 +92,38 @@ final readonly class CorrectUsage
         [$proof, $previous] = $this->store->prepareAuthority($this->verifier, $identity, $query, self::ACTION,
             self::input($query, $replacement, $reason));
 
-        return $this->issue(new PreparedCorrectionCommand($identity, $query, $proof, $replacement, $reason,
+        $prepared = $this->issue(new PreparedCorrectionCommand($identity, $query, $proof, $replacement, $reason,
             $previous === null ? null : new AllocationResult($previous)));
+        $this->expectedVersions[$prepared] = [
+            'correctionVersion' => $expectedCorrectionVersion,
+            'headRevision' => $expectedHeadRevision,
+            'headDigest' => $expectedHeadDigest,
+        ];
+
+        return $prepared;
     }
 
     public function executePreparedCorrection(PostgresConnection $db, PreparedCorrectionCommand $prepared): AllocationResult
     {
         $this->requireIssued($prepared);
+        $expected = $this->expectedVersions[$prepared] ?? [
+            'correctionVersion' => null,
+            'headRevision' => null,
+            'headDigest' => null,
+        ];
 
         return new AllocationResult($this->store->runRevisionInTransaction(
             $db, $prepared->identity, $prepared->query, $prepared->proof, $prepared->immediateResult?->command,
-            fn (PostgresConnection $tx) => $this->correctLocked($tx, $prepared->identity->space->externalId,
-                $prepared->query, $prepared->replacement, $prepared->reason),
+            fn (PostgresConnection $tx) => $this->correctLocked(
+                $tx,
+                $prepared->identity->space->externalId,
+                $prepared->query,
+                $prepared->replacement,
+                $prepared->reason,
+                expectedCorrectionVersion: $expected['correctionVersion'],
+                expectedHeadRevision: $expected['headRevision'],
+                expectedHeadDigest: $expected['headDigest'],
+            ),
         ));
     }
 
@@ -87,7 +133,15 @@ final readonly class CorrectUsage
      * @param  Window|null  $gaugeWindow
      */
     public function correctLocked(
-        PostgresConnection $db, string $space, AccessQuery $query, UsageFact $fact, Ref $reason, ?stdClass $gaugeWindow = null,
+        PostgresConnection $db,
+        string $space,
+        AccessQuery $query,
+        UsageFact $fact,
+        Ref $reason,
+        ?stdClass $gaugeWindow = null,
+        ?string $expectedCorrectionVersion = null,
+        ?int $expectedHeadRevision = null,
+        ?string $expectedHeadDigest = null,
     ): CommandEffect {
         $head = $this->revisions->revision($db, $space, $fact->source, $fact->factId);
         if ($head === null) {
@@ -118,16 +172,27 @@ final readonly class CorrectUsage
         $digest = UsageRevisions::digest($fact, $snapshot, $reason);
         if ($fact->revision <= $head->revision) {
             $existing = $this->revisions->revision($db, $space, $fact->source, $fact->factId, $fact->revision);
+            if ($existing !== null && hash_equals($existing->digest, $digest)) {
+                return UsageRevisions::replay($existing, $digest);
+            }
+            if (($expectedHeadRevision !== null && $expectedHeadRevision !== $head->revision)
+                || ($expectedHeadDigest !== null && ! hash_equals($expectedHeadDigest, $head->digest))) {
+                throw new CatalogRejection('version_conflict');
+            }
 
-            return $existing === null ? UsageStore::reject('conflict') : UsageRevisions::replay($existing, $digest);
+            return UsageStore::reject('conflict');
         }
         if ($fact->revision - 1 !== $head->revision) {
+            if (($expectedHeadRevision !== null && $expectedHeadRevision !== $head->revision)
+                || ($expectedHeadDigest !== null && ! hash_equals($expectedHeadDigest, $head->digest))) {
+                throw new CatalogRejection('version_conflict');
+            }
             throw new CatalogRejection('predecessor_expected');
         }
         if (! hash_equals($head->digest, $fact->predecessorDigest ?? '')) {
             return UsageStore::reject('conflict');
         }
-        if (count($windows) !== count($snapshot->windows)) {
+        if (! SettlePlanner::sameWindowSet($windows, $snapshot->windows)) {
             return UsageStore::reject('stream_window_unavailable');
         }
         if ($head->reservation_id !== null) {
@@ -136,7 +201,20 @@ final readonly class CorrectUsage
         $parts = $head->reservation_id === null
             ? (isset($snapshot->record_part) ? [$snapshot->record_part] : [])
             : $this->store->parts($db, $space, $head->reservation_id);
-        $result = $this->revisions->write($db, $space, $fact, $snapshot, $digest, $parts, $head->reservation_id, $head, $reason);
+        $result = $this->revisions->write(
+            $db,
+            $space,
+            $fact,
+            $snapshot,
+            $digest,
+            $parts,
+            $head->reservation_id,
+            $head,
+            $reason,
+            expectedCorrectionVersion: $expectedCorrectionVersion,
+            expectedHeadRevision: $expectedHeadRevision,
+            expectedHeadDigest: $expectedHeadDigest,
+        );
         if ($gaugeWindow === null) {
             $this->streams->recordRevision($db, $space, $windows, $fact, $snapshot, $result, $head->id);
         } else {
