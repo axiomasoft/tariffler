@@ -21,6 +21,7 @@ use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Enums\DecisionOutcome;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Core\Storage\CommandJournal;
+use Tariffler\Quotas\Console\SweepReservations;
 use Tariffler\Quotas\Data\PreparedDispatchCommand;
 use Tariffler\Quotas\Data\ReservationReceipt;
 use Tariffler\Quotas\Enums\ReservationState;
@@ -150,17 +151,33 @@ final readonly class DispatchReservation
                 $this->quotas->policyEpoch($db, $space, lock: true);
                 $this->store->lockReservationWindows($db, $space, $id);
                 $row = $this->store->reservation($db, $space, $id, lock: true);
-                if ($row === null || $row->fence !== $fence || $row->state_version !== $stateVersion || $row->state !== $expected->value) {
+                if ($row === null) {
                     return UsageStore::reject('stale');
                 }
-                if (CommandJournal::now($db) < new DateTimeImmutable($row->lease_until)) {
+                $decision = SweepReservations::classify(
+                    $expected,
+                    ReservationState::from($row->state),
+                    $stateVersion,
+                    $row->state_version,
+                    $fence,
+                    $row->fence,
+                    $row->dispatch_attempt,
+                    CommandJournal::now($db),
+                    new DateTimeImmutable($row->lease_until),
+                );
+                if ($decision === 'stale') {
+                    return UsageStore::reject('stale');
+                }
+                if ($decision === 'lease_not_due') {
                     throw new CatalogRejection('lease_not_due');
                 }
-                if ($expected === ReservationState::Held) {
+                if (! $decision instanceof ReservationState) {
+                    return UsageStore::reject('stale');
+                }
+                if ($decision === ReservationState::Expired) {
                     $this->store->returnHold($db, $row, $identity->source, 'reservation_expire');
                 }
-                $next = $expected === ReservationState::Held ? ReservationState::Expired : ReservationState::PendingReconciliation;
-                $row = $this->store->cas($db, $row, $next);
+                $row = $this->store->cas($db, $row, $decision);
 
                 return new CommandEffect(ref: $id, body: UsageStore::stateBody($row));
             });

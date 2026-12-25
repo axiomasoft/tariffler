@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tariffler\Quotas\Console;
 
+use DateTimeImmutable;
 use InvalidArgumentException;
 use stdClass;
 use Tariffler\Quotas\Data\ReservationReceipt;
@@ -15,6 +16,44 @@ use Tariffler\Quotas\Usage\DispatchReservation;
 final readonly class SweepReservations
 {
     public function __construct(private UsageStore $store, private DispatchReservation $dispatch) {}
+
+    /**
+     * Pure fail-closed classification of a locked reservation row during a sweep.
+     *
+     * Returns the next state (`expired` only for `held` without an attempt, `pending_reconciliation`
+     * for `dispatching` with an attempt) or a refusal reason (`stale` / `lease_not_due`).
+     */
+    public static function classify(
+        ReservationState $expected,
+        ReservationState $actual,
+        int $expectedVersion,
+        int $actualVersion,
+        int $expectedFence,
+        int $actualFence,
+        ?string $dispatchAttempt,
+        DateTimeImmutable $now,
+        DateTimeImmutable $leaseUntil,
+    ): ReservationState|string {
+        if (! in_array($expected, [ReservationState::Held, ReservationState::Dispatching], true)) {
+            return 'stale';
+        }
+        if ($actual !== $expected || $actualVersion !== $expectedVersion || $actualFence !== $expectedFence) {
+            return 'stale';
+        }
+        if ($actual === ReservationState::Held && $dispatchAttempt !== null) {
+            return 'stale';
+        }
+        if ($actual === ReservationState::Dispatching && ($dispatchAttempt === null || trim($dispatchAttempt) === '')) {
+            return 'stale';
+        }
+        if ($now < $leaseUntil) {
+            return 'lease_not_due';
+        }
+
+        return $actual === ReservationState::Held
+            ? ReservationState::Expired
+            : ReservationState::PendingReconciliation;
+    }
 
     /** @return list<ReservationReceipt> */
     public function __invoke(int $limit = 100): array
