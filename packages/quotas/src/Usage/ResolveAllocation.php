@@ -82,7 +82,7 @@ final readonly class ResolveAllocation
         if ($allocation->kind !== AllocationKind::Unresolved->value || $allocation->quantity === '0') {
             return UsageStore::reject('conflict');
         }
-        if (count($windows) !== count($snapshot->windows)) {
+        if (! SettlePlanner::sameWindowSet($windows, $snapshot->windows)) {
             return UsageStore::reject('stream_window_unavailable');
         }
         $body = ['quantity' => $allocation->quantity, 'disposition' => $disposition->value, 'usage_revision_id' => $revision->id, 'allocation_id' => $id];
