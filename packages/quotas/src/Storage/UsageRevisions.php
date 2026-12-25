@@ -9,6 +9,7 @@ use Illuminate\Database\PostgresConnection;
 use Illuminate\Database\Query\Builder;
 use LogicException;
 use stdClass;
+use Tariffler\Core\Catalog\CatalogRejection;
 use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\CommandEffect;
 use Tariffler\Core\Data\Ref;
@@ -21,10 +22,12 @@ use Tariffler\Quotas\Enums\AllocationKind;
 use Tariffler\Quotas\Funding\MinorUnits;
 use Tariffler\Quotas\Meters\StorageGauge;
 use Tariffler\Quotas\Usage\AllocateUsage;
+use Tariffler\Quotas\Usage\SettlePlanner;
 
 /**
  * @internal
  *
+ * @phpstan-import-type Reservation from UsageStore
  * @phpstan-import-type Snapshot from UsageStore
  * @phpstan-import-type StoredPart from UsageStore
  * @phpstan-import-type LockedParts from UsageStore
@@ -133,10 +136,13 @@ final readonly class UsageRevisions
      * @param  Snapshot  $snapshot
      * @param  list<StoredPart>  $parts
      * @param  Revision|null  $previous
+     * @param  Reservation|null  $reservationRow
      */
     public function write(
         PostgresConnection $db, string $space, UsageFact $fact, stdClass $snapshot, string $digest, array $parts,
         ?string $reservation = null, ?stdClass $previous = null, ?Ref $reason = null,
+        ?stdClass $reservationRow = null, ?string $expectedSettlementVersion = null,
+        ?int $expectedStateVersion = null, ?int $expectedFence = null,
     ): CommandEffect {
         if ($snapshot->allocator_version !== '1') {
             throw new LogicException('Unsupported usage allocator version.');
@@ -152,6 +158,67 @@ final readonly class UsageRevisions
             ->where('usage_revision_id', $previous->id)->where('kind', '<>', AllocationKind::Unresolved->value)
             ->pluck('quantity', 'slice_key')->all();
         $settling = $reservation !== null && $previous === null;
+        $settlePlan = null;
+        if ($settling && $reservationRow !== null) {
+            $plannerParts = [];
+            foreach ($parts as $part) {
+                $grant = $part->grant_id !== null ? ($resources['grants'][$part->grant_id] ?? null) : null;
+                $plannerParts[] = [
+                    'id' => $part->id ?? '',
+                    'pool_id' => $part->pool_id,
+                    'grant_id' => $part->grant_id,
+                    'binding_window_id' => $part->binding_window_id,
+                    'consent_window_id' => $part->consent_window_id,
+                    'included_max' => $part->included_max,
+                    'billable_max' => $part->billable_max,
+                    'grant_expires_at' => $grant?->expires_at,
+                    'grant_voided_at' => $grant?->voided_at,
+                ];
+            }
+            $settlePlan = SettlePlanner::plan(
+                $fact->quantity,
+                $fact->final,
+                $fact->workRef,
+                $fact->attempt,
+                $fact->meter,
+                $fact->unit,
+                $fact->from,
+                $fact->until,
+                $at,
+                [
+                    'id' => $reservationRow->id,
+                    'work_ref' => $reservationRow->work_ref,
+                    'state' => $reservationRow->state,
+                    'state_version' => (int) $reservationRow->state_version,
+                    'fence' => (int) $reservationRow->fence,
+                    'dispatch_attempt' => $reservationRow->dispatch_attempt,
+                    'snapshot_id' => $reservationRow->snapshot_id,
+                ],
+                [
+                    'id' => $snapshot->id,
+                    'meter_id' => $snapshot->meter->id,
+                    'unit' => $snapshot->meter->unit,
+                    'included_max' => $snapshot->included_max,
+                    'billable_max' => $snapshot->billable_max,
+                    'period_ref' => $snapshot->period_ref,
+                    'commercial_window_id' => $snapshot->commercial_window_id ?? null,
+                    'windows' => array_map(static fn (object $w): array => [
+                        'id' => $w->id,
+                        'starts_at' => $w->starts_at,
+                        'ends_at' => $w->ends_at,
+                    ], $snapshot->windows),
+                    'binding_windows' => $bindingWindowIds,
+                ],
+                $plannerParts,
+                expectedSettlementVersion: $expectedSettlementVersion,
+                expectedStateVersion: $expectedStateVersion,
+                expectedFence: $expectedFence,
+                factSnapshotId: $fact->snapshotId,
+            );
+            if (! $settlePlan['ok']) {
+                throw new CatalogRejection($settlePlan['reason'] ?? 'conflict');
+            }
+        }
         $slices = $this->slices($snapshot, $parts, $resources, $prior, $settling, $at, $bindingWindowIds);
         $totals = ['included' => ['previous' => '0', 'free' => '0'], 'billable' => ['previous' => '0', 'free' => '0']];
         foreach ($slices as $slice) {
@@ -159,8 +226,17 @@ final readonly class UsageRevisions
             $totals[$kind]['previous'] = bcadd($totals[$kind]['previous'], $slice['previous'], 0);
             $totals[$kind]['free'] = bcadd($totals[$kind]['free'], $slice['free'], 0);
         }
-        $split = $this->allocate->allocate($fact->quantity, $snapshot->included_max, $snapshot->billable_max,
-            $totals['included']['previous'], $totals['billable']['previous'], $totals['included']['free'], $totals['billable']['free']);
+        $split = $settlePlan !== null
+            ? [
+                'included' => $settlePlan['included'],
+                'billable' => $settlePlan['billable'],
+                'unresolved' => $settlePlan['unresolved'],
+                'reason' => $settlePlan['reason'],
+                'export_quantity' => $settlePlan['export_quantity'],
+                'new_billable_lines' => $settlePlan['new_billable_lines'],
+            ]
+            : $this->allocate->allocate($fact->quantity, $snapshot->included_max, $snapshot->billable_max,
+                $totals['included']['previous'], $totals['billable']['previous'], $totals['included']['free'], $totals['billable']['free']);
         $consent = $snapshot->consent ?? null;
         $paidBasis = self::refKey($consent?->overage_basis_ref);
         $payer = self::refKey($consent?->payer_ref);
@@ -246,6 +322,17 @@ final readonly class UsageRevisions
                 $db, $space, $fact->source, $at, $kind, $id, $bindingWindowIds,
                 $partsHeldByWindow, $partsUsedByWindow, $totalHeldDelta, $totalUsedDelta, $id,
             );
+        }
+        if ($settlePlan !== null) {
+            /** @var list<stdClass> $persistedMovements */
+            $persistedMovements = $this->store->table($db, 'trf_movements', $space)
+                ->where('usage_revision_id', $id)
+                ->get()
+                ->all();
+            $match = SettlePlanner::matchMovements($settlePlan['movements'], $persistedMovements);
+            if (! $match['matched']) {
+                throw new LogicException('Persisted settlement movements diverged from SettlePlanner.');
+            }
         }
         foreach ($allocations as $allocation) {
             $db->table('trf_usage_allocations')->insert($allocation);

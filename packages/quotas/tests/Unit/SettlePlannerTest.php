@@ -424,6 +424,193 @@ final class SettlePlannerTest extends TestCase
         self::assertCount(1, $mismatch['unexpected_in_persisted']);
     }
 
+    public function test_normalizes_uppercase_and_mixed_case_uuids_without_double_counting_binding_window_or_meter_conflict(): void
+    {
+        $upperBw = strtoupper(self::CW_ID);
+        $upperMeter = strtoupper(self::CW_ID);
+        $parts = $this->parts();
+        $parts[0]['id'] = strtoupper($parts[0]['id']);
+        $parts[0]['pool_id'] = strtoupper((string) $parts[0]['pool_id']);
+        $parts[0]['grant_id'] = strtoupper((string) $parts[0]['grant_id']);
+        $parts[0]['binding_window_id'] = $upperBw;
+        $parts[1]['consent_window_id'] = strtoupper((string) $parts[1]['consent_window_id']);
+
+        $reservation = $this->reservation([
+            'id' => strtoupper(self::RES_ID),
+            'snapshot_id' => strtoupper(self::SNAP_ID),
+        ]);
+        $snapshot = $this->snapshot([
+            'id' => self::SNAP_ID,
+            'meter_id' => self::CW_ID,
+            'commercial_window_id' => strtoupper(self::WIN1_ID),
+            'binding_windows' => [$upperBw],
+        ]);
+
+        $plan = SettlePlanner::plan(
+            '450',
+            true,
+            'work-B',
+            'attempt-B',
+            $upperMeter,
+            'token',
+            '2026-11-30T23:55:00.000000+00:00',
+            '2026-11-30T23:55:01.000000+00:00',
+            '2026-12-01T00:05:00.000000+00:00',
+            $reservation,
+            $snapshot,
+            $parts,
+            factSnapshotId: strtoupper(self::SNAP_ID),
+        );
+
+        self::assertTrue($plan['ok']);
+        self::assertSame(self::RES_ID, $plan['reservation_id']);
+        self::assertCount(2, $plan['movements']);
+        self::assertSame(self::CW_ID, $plan['movements'][0]['binding_window_id']);
+        self::assertSame('-200', $plan['movements'][0]['limit_held_delta']);
+        self::assertSame('200', $plan['movements'][0]['limit_used_delta']);
+        self::assertSame(self::CW_ID, $plan['movements'][1]['consent_window_id']);
+        self::assertSame(self::WIN1_ID, $plan['outbox']['window_id'] ?? null);
+
+        $persisted = [
+            (object) [
+                'kind' => 'settle',
+                'pool_id' => self::POOL_ID,
+                'grant_id' => self::GRANT_ID,
+                'binding_window_id' => self::CW_ID,
+                'consent_window_id' => null,
+                'delta_held' => '-200',
+                'delta_used' => '200',
+                'delta_expired' => '0',
+                'cap_held_delta' => '0',
+                'cap_used_delta' => '0',
+                'limit_held_delta' => '-200',
+                'limit_used_delta' => '200',
+            ],
+            (object) [
+                'kind' => 'settle',
+                'pool_id' => null,
+                'grant_id' => null,
+                'binding_window_id' => null,
+                'consent_window_id' => self::CW_ID,
+                'delta_held' => '0',
+                'delta_used' => '0',
+                'delta_expired' => '0',
+                'cap_held_delta' => '-300',
+                'cap_used_delta' => '250',
+                'limit_held_delta' => '0',
+                'limit_used_delta' => '0',
+            ],
+        ];
+        self::assertTrue(SettlePlanner::matchMovements($plan['movements'], $persisted)['matched']);
+    }
+
+    public function test_boundary_quantities_zero_exact_maximum_and_above_maximum(): void
+    {
+        $zero = SettlePlanner::plan(
+            '0',
+            true,
+            'work-B',
+            'attempt-B',
+            self::METER_ID,
+            'token',
+            '2026-11-30T23:55:00.000000+00:00',
+            '2026-11-30T23:55:01.000000+00:00',
+            '2026-12-01T00:05:00.000000+00:00',
+            $this->reservation(),
+            $this->snapshot(),
+            $this->parts(),
+        );
+        self::assertTrue($zero['ok']);
+        self::assertSame(['0', '0', '0'], [$zero['included'], $zero['billable'], $zero['unresolved']]);
+        self::assertSame(['200', '300', '500'], [$zero['released_included'], $zero['released_billable'], $zero['released_total']]);
+        self::assertNull($zero['outbox']);
+        self::assertSame([], $zero['allocations']);
+        self::assertCount(2, $zero['movements']);
+
+        $exact = SettlePlanner::plan(
+            '500',
+            true,
+            'work-B',
+            'attempt-B',
+            self::METER_ID,
+            'token',
+            '2026-11-30T23:55:00.000000+00:00',
+            '2026-11-30T23:55:01.000000+00:00',
+            '2026-12-01T00:05:00.000000+00:00',
+            $this->reservation(),
+            $this->snapshot(),
+            $this->parts(),
+        );
+        self::assertTrue($exact['ok']);
+        self::assertSame(['200', '300', '0'], [$exact['included'], $exact['billable'], $exact['unresolved']]);
+        self::assertSame('0', $exact['released_total']);
+        self::assertSame('300', $exact['outbox']['quantity'] ?? null);
+
+        $above = SettlePlanner::plan(
+            '550',
+            true,
+            'work-B',
+            'attempt-B',
+            self::METER_ID,
+            'token',
+            '2026-11-30T23:55:00.000000+00:00',
+            '2026-11-30T23:55:01.000000+00:00',
+            '2026-12-01T00:05:00.000000+00:00',
+            $this->reservation(),
+            $this->snapshot(),
+            $this->parts(),
+        );
+        self::assertTrue($above['ok']);
+        self::assertSame('above_original_maximum', $above['reason']);
+        self::assertSame(['200', '300', '50'], [$above['included'], $above['billable'], $above['unresolved']]);
+        self::assertSame('0', $above['released_total']);
+        self::assertSame('300', $above['outbox']['quantity'] ?? null);
+        self::assertSame(AllocationKind::Unresolved, $above['allocations'][0]['kind']);
+        self::assertSame('50', $above['allocations'][0]['quantity']);
+    }
+
+    public function test_rejects_mismatched_fact_snapshot_id_and_invalid_grant_timestamp(): void
+    {
+        $wrongSnap = SettlePlanner::plan(
+            '450',
+            true,
+            'work-B',
+            'attempt-B',
+            self::METER_ID,
+            'token',
+            '2026-11-30T23:55:00.000000+00:00',
+            '2026-11-30T23:55:01.000000+00:00',
+            '2026-12-01T00:05:00.000000+00:00',
+            $this->reservation(),
+            $this->snapshot(),
+            $this->parts(),
+            factSnapshotId: self::WIN2_ID,
+        );
+        self::assertFalse($wrongSnap['ok']);
+        self::assertSame('conflict', $wrongSnap['reason']);
+        self::assertSame([], $wrongSnap['movements']);
+
+        $parts = $this->parts();
+        $parts[0]['grant_expires_at'] = 'not-a-valid-timestamp';
+        $badGrant = SettlePlanner::plan(
+            '450',
+            true,
+            'work-B',
+            'attempt-B',
+            self::METER_ID,
+            'token',
+            '2026-11-30T23:55:00.000000+00:00',
+            '2026-11-30T23:55:01.000000+00:00',
+            '2026-12-01T00:05:00.000000+00:00',
+            $this->reservation(),
+            $this->snapshot(),
+            $parts,
+        );
+        self::assertFalse($badGrant['ok']);
+        self::assertSame('invalid_grant_timestamp', $badGrant['reason']);
+        self::assertSame([], $badGrant['movements']);
+    }
+
     /**
      * @param  array<string, mixed>  $overrides
      * @return array{id: string, work_ref: ?string, state: string, state_version: int, fence: int, dispatch_attempt: ?string, snapshot_id: string}

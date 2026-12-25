@@ -536,6 +536,114 @@ final class SettleUsageQ06PostgresTest extends TestCase
         self::assertSame([], $verify->verify(Fixture::SPACE));
     }
 
+    /**
+     * Q06-B1: Production SettleUsage enforces SettlePlanner::plan() version-conflict guard on PG19:
+     * - reservation transitions dispatching (v2, fence 2) -> pending_reconciliation (v3, fence 3)
+     * - SettleUsage::settle with stale expectedSettlementVersion / expectedStateVersion / expectedFence
+     *   returns Rejected('version_conflict'), writes 0 revisions/movements/outbox/commands, and preserves VerifyProjections=[]
+     * - retry with current settlementVersion commits 200+250 in period-1 cleanly with VerifyProjections=[]
+     */
+    public function test_version_conflict_on_production_settle_usage_rolls_back_cleanly_and_retry_with_current_version_succeeds(): void
+    {
+        $this->seedTwoPeriodFunding('300', '1000');
+        $verify = $this->app->make(VerifyProjections::class);
+
+        $a = $this->reserveAndDispatch('A', 'work-A', '800', $this->factTimeInPeriod1);
+        $this->settle('A', $a, $this->fact('fact-A', '800', 'work-A', $a, $this->factTimeInPeriod1), 'settle-A');
+        $b = $this->reserveAndDispatch('B', 'work-B', '500', $this->factTimeInPeriod1, ['200', '300']);
+        $this->awaitNextPeriod();
+
+        $partsB = $this->db->table('trf_reservation_parts')->where('reservation_id', $b->reservationId)->orderBy('ordinal')->get()->all();
+        $staleRow = $this->db->table('trf_reservations')->where('id', $b->reservationId)->sole();
+        $staleVersion = SettlePlanner::settlementVersion(
+            $staleRow->id,
+            $staleRow->state,
+            (int) $staleRow->state_version,
+            (int) $staleRow->fence,
+            $staleRow->dispatch_attempt,
+            $staleRow->snapshot_id,
+            $partsB,
+        );
+        self::assertSame(2, (int) $staleRow->state_version);
+        self::assertSame(2, (int) $staleRow->fence);
+
+        // Escalate B to pending_reconciliation (v3, fence 3) so the previously read version becomes stale.
+        $this->db->table('trf_reservations')->where('id', $b->reservationId)->update([
+            'lease_until' => CatalogStore::timestamp(CommandJournal::now($this->db)->modify('-1 second')),
+        ]);
+        $escalated = $this->app->make(DispatchReservation::class)->escalateExpiredDispatch(
+            Fixture::SPACE,
+            $b->reservationId,
+            $b->stateVersion,
+            $b->fence,
+            ReservationState::Dispatching,
+        );
+        self::assertSame(ReservationState::PendingReconciliation, $escalated->state);
+        self::assertSame(3, $escalated->stateVersion);
+        self::assertSame(3, $escalated->fence);
+
+        $factB = $this->fact('fact-B-vc', '450', 'work-B', $b, $this->factTimeInPeriod1);
+        $movementsBefore = $this->db->table('trf_movements')->count();
+
+        // 1. Stale expectedSettlementVersion -> Rejected('version_conflict'), full rollback (0 partial writes, 0 command row).
+        $vcDigest = $this->settle('B', $b, $factB, 'settle-B-versioned', expectedSettlementVersion: $staleVersion);
+        self::assertSame(CommandResultCode::Rejected, $vcDigest->command->resultCode);
+        self::assertSame('version_conflict', $vcDigest->reason);
+        self::assertSame(1, $this->db->table('trf_usage_revisions')->count());
+        self::assertSame($movementsBefore, $this->db->table('trf_movements')->count());
+        self::assertSame(0, $this->db->table('trf_outbox')->count());
+        self::assertSame(0, $this->db->table('trf_commands')->where('operation_key', 'settle-B-versioned')->count());
+        self::assertSame('pending_reconciliation', $this->db->table('trf_reservations')->where('id', $b->reservationId)->value('state'));
+        self::assertSame(3, (int) $this->db->table('trf_reservations')->where('id', $b->reservationId)->value('state_version'));
+        self::assertSame('200', $this->db->table('trf_pool_balances')->sole()->held);
+        self::assertSame('300', $this->db->table('trf_consent_windows')->sole()->held);
+        self::assertSame([], $verify->verify(Fixture::SPACE));
+
+        // 2. Stale expectedStateVersion and stale expectedFence -> same fail-closed version_conflict without command lock-in.
+        $vcState = $this->settle('B', $b, $factB, 'settle-B-versioned', expectedStateVersion: 2);
+        self::assertSame(CommandResultCode::Rejected, $vcState->command->resultCode);
+        self::assertSame('version_conflict', $vcState->reason);
+
+        $vcFence = $this->settle('B', $b, $factB, 'settle-B-versioned', expectedFence: 2);
+        self::assertSame(CommandResultCode::Rejected, $vcFence->command->resultCode);
+        self::assertSame('version_conflict', $vcFence->reason);
+        self::assertSame(0, $this->db->table('trf_commands')->where('operation_key', 'settle-B-versioned')->count());
+
+        // 3. Refresh current version from pending_reconciliation (v3, fence 3) and retry with the exact same operation key.
+        $currentRow = $this->db->table('trf_reservations')->where('id', $b->reservationId)->sole();
+        $currentVersion = SettlePlanner::settlementVersion(
+            $currentRow->id,
+            $currentRow->state,
+            (int) $currentRow->state_version,
+            (int) $currentRow->fence,
+            $currentRow->dispatch_attempt,
+            $currentRow->snapshot_id,
+            $partsB,
+        );
+        self::assertNotSame($staleVersion, $currentVersion);
+
+        $committed = $this->settle(
+            'B',
+            $b,
+            $factB,
+            'settle-B-versioned',
+            expectedSettlementVersion: $currentVersion,
+            expectedStateVersion: 3,
+            expectedFence: 3,
+        );
+        self::assertSame(CommandResultCode::Succeeded, $committed->command->resultCode, $committed->reason ?? '');
+        self::assertFalse($committed->replayed);
+        self::assertSame(['200', '250', '0'], [$committed->included, $committed->billable, $committed->unresolved]);
+        self::assertSame('period-1', $committed->periodRef);
+        self::assertSame('settled', $this->db->table('trf_reservations')->where('id', $b->reservationId)->value('state'));
+        self::assertSame(4, (int) $this->db->table('trf_reservations')->where('id', $b->reservationId)->value('state_version'));
+        self::assertSame(1, $this->db->table('trf_outbox')->where('window_id', $this->window1Id)->count());
+        self::assertSame(0, $this->db->table('trf_outbox')->where('window_id', $this->window2Id)->count());
+        self::assertSame('250', $this->db->table('trf_consent_windows')->sole()->used);
+        self::assertSame('0', $this->db->table('trf_consent_windows')->sole()->held);
+        self::assertSame([], $verify->verify(Fixture::SPACE));
+    }
+
     private function seedTwoPeriodFunding(string $cap, string $grantAmount): void
     {
         $now = CommandJournal::now($this->db);
@@ -767,12 +875,27 @@ final class SettleUsageQ06PostgresTest extends TestCase
         );
     }
 
-    private function settle(string $school, ReservationReceipt $hold, UsageFact $fact, string $key): AllocationResult
-    {
+    private function settle(
+        string $school,
+        ReservationReceipt $hold,
+        UsageFact $fact,
+        string $key,
+        ?string $expectedSettlementVersion = null,
+        ?int $expectedStateVersion = null,
+        ?int $expectedFence = null,
+    ): AllocationResult {
         $query = Fixture::query($school);
         $identity = $this->fixture->identity($query, SettleUsage::SETTLE, $key, SettleUsage::settleInput($query, $hold->reservationId, $fact));
 
-        return $this->app->make(SettleUsage::class)->settle($identity, $query, $hold->reservationId, $fact);
+        return $this->app->make(SettleUsage::class)->settle(
+            $identity,
+            $query,
+            $hold->reservationId,
+            $fact,
+            $expectedSettlementVersion,
+            $expectedStateVersion,
+            $expectedFence,
+        );
     }
 
     /** @return array{Process, InputStream, int} */

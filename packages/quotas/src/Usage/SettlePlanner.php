@@ -9,6 +9,7 @@ use DateTimeImmutable;
 use InvalidArgumentException;
 use stdClass;
 use Tariffler\Core\Data\CanonicalJson;
+use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Quotas\Enums\AllocationKind;
 use Tariffler\Quotas\Enums\ReservationState;
@@ -136,23 +137,23 @@ final class SettlePlanner
         foreach ($parts as $part) {
             $p = self::normalizePart($part);
             $normalizedParts[] = [
-                'id' => strtolower($p['id']),
-                'pool_id' => $p['pool_id'] === null ? null : strtolower($p['pool_id']),
-                'grant_id' => $p['grant_id'] === null ? null : strtolower($p['grant_id']),
-                'binding_window_id' => $p['binding_window_id'] === null ? null : strtolower($p['binding_window_id']),
-                'consent_window_id' => $p['consent_window_id'] === null ? null : strtolower($p['consent_window_id']),
+                'id' => $p['id'],
+                'pool_id' => $p['pool_id'],
+                'grant_id' => $p['grant_id'],
+                'binding_window_id' => $p['binding_window_id'],
+                'consent_window_id' => $p['consent_window_id'],
                 'included_max' => $p['included_max'],
                 'billable_max' => $p['billable_max'],
             ];
         }
 
         return CanonicalJson::commandDigest([
-            'reservation_id' => strtolower($reservationId),
+            'reservation_id' => Ref::normalizeId($reservationId),
             'state' => $state,
             'state_version' => $stateVersion,
             'fence' => $fence,
             'dispatch_attempt' => $dispatchAttempt,
-            'snapshot_id' => strtolower($snapshotId),
+            'snapshot_id' => Ref::normalizeId($snapshotId),
             'parts' => $normalizedParts,
         ]);
     }
@@ -203,15 +204,23 @@ final class SettlePlanner
         ?int $expectedStateVersion = null,
         ?int $expectedFence = null,
         ?array $previousPlan = null,
+        ?string $factSnapshotId = null,
     ): array {
+        $reservationId = Ref::normalizeId($reservation['id']);
+        $snapshotId = Ref::normalizeId($snapshot['id']);
+        $reservationSnapshotId = Ref::normalizeId($reservation['snapshot_id']);
+        $normalizedMeterId = Ref::normalizeId($meterId);
+        $snapshotMeterId = Ref::normalizeId($snapshot['meter_id']);
+        $normalizedFactSnapshotId = Ref::normalizeId($factSnapshotId);
+
         $normalizedParts = array_map(static fn (array|stdClass $part): array => self::normalizePart($part), $parts);
         $actualVersion = self::settlementVersion(
-            $reservation['id'],
+            $reservationId,
             $reservation['state'],
             $reservation['state_version'],
             $reservation['fence'],
             $reservation['dispatch_attempt'],
-            $reservation['snapshot_id'],
+            $reservationSnapshotId,
             $normalizedParts,
         );
 
@@ -220,7 +229,7 @@ final class SettlePlanner
             'reason' => $reason,
             'settlement_version' => $actualVersion,
             'expected_settlement_version' => $expectedSettlementVersion,
-            'reservation_id' => $reservation['id'],
+            'reservation_id' => $reservationId,
             'state_version' => $reservation['state_version'],
             'fence' => $reservation['fence'],
             'period_ref' => $snapshot['period_ref'],
@@ -259,8 +268,9 @@ final class SettlePlanner
 
         if ($workRef === null || $workRef !== $reservation['work_ref']
             || $attempt === null || $attempt !== $reservation['dispatch_attempt']
-            || $meterId !== $snapshot['meter_id']
+            || $normalizedMeterId !== $snapshotMeterId
             || $unit !== $snapshot['unit']
+            || ($normalizedFactSnapshotId !== null && $normalizedFactSnapshotId !== $snapshotId)
             || $snapshot['windows'] === []) {
             return $reject('conflict');
         }
@@ -270,6 +280,12 @@ final class SettlePlanner
             if (! $winStart instanceof DateTimeImmutable || ! $winEnd instanceof DateTimeImmutable
                 || $from < $winStart || $until > $winEnd) {
                 return $reject('conflict');
+            }
+        }
+        foreach ($normalizedParts as $part) {
+            if (self::parseInstant($part['grant_expires_at']) === false
+                || self::parseInstant($part['grant_voided_at']) === false) {
+                return $reject('invalid_grant_timestamp');
             }
         }
 
@@ -461,7 +477,7 @@ final class SettlePlanner
         $releasedTotal = bcadd($releasedIncluded, $releasedBillable, 0);
 
         $outbox = $split['billable'] === '0' ? null : [
-            'window_id' => $snapshot['commercial_window_id'] ?? $snapshot['windows'][0]['id'],
+            'window_id' => Ref::normalizeId($snapshot['commercial_window_id'] ?? $snapshot['windows'][0]['id']),
             'period_ref' => $snapshot['period_ref'],
             'quantity' => $split['billable'],
             'export_revision' => '1',
@@ -469,7 +485,7 @@ final class SettlePlanner
 
         $effectivePlan = [
             'settlement_version' => $actualVersion,
-            'reservation_id' => $reservation['id'],
+            'reservation_id' => $reservationId,
             'period_ref' => $snapshot['period_ref'],
             'included' => $split['included'],
             'billable' => $split['billable'],
@@ -487,7 +503,7 @@ final class SettlePlanner
             'reason' => $split['reason'],
             'settlement_version' => $actualVersion,
             'expected_settlement_version' => $expectedSettlementVersion,
-            'reservation_id' => $reservation['id'],
+            'reservation_id' => $reservationId,
             'state_version' => $reservation['state_version'],
             'fence' => $reservation['fence'],
             'period_ref' => $snapshot['period_ref'],
@@ -591,10 +607,10 @@ final class SettlePlanner
     ): string {
         return CanonicalJson::encode([
             'kind' => $kind,
-            'pool_id' => $poolId === null ? null : strtolower($poolId),
-            'grant_id' => $grantId === null ? null : strtolower($grantId),
-            'binding_window_id' => $bindingWindowId === null ? null : strtolower($bindingWindowId),
-            'consent_window_id' => $consentWindowId === null ? null : strtolower($consentWindowId),
+            'pool_id' => Ref::normalizeId($poolId),
+            'grant_id' => Ref::normalizeId($grantId),
+            'binding_window_id' => Ref::normalizeId($bindingWindowId),
+            'consent_window_id' => Ref::normalizeId($consentWindowId),
             'delta_held' => $deltaHeld,
             'delta_used' => $deltaUsed,
             'delta_expired' => $deltaExpired,
@@ -624,11 +640,11 @@ final class SettlePlanner
         $row = is_array($part) ? $part : (array) $part;
 
         return [
-            'id' => self::str($row['id'] ?? ''),
-            'pool_id' => self::nullableStr($row['pool_id'] ?? null),
-            'grant_id' => self::nullableStr($row['grant_id'] ?? null),
-            'binding_window_id' => self::nullableStr($row['binding_window_id'] ?? null),
-            'consent_window_id' => self::nullableStr($row['consent_window_id'] ?? null),
+            'id' => Ref::normalizeId(self::str($row['id'] ?? '')),
+            'pool_id' => Ref::normalizeId(self::nullableStr($row['pool_id'] ?? null)),
+            'grant_id' => Ref::normalizeId(self::nullableStr($row['grant_id'] ?? null)),
+            'binding_window_id' => Ref::normalizeId(self::nullableStr($row['binding_window_id'] ?? null)),
+            'consent_window_id' => Ref::normalizeId(self::nullableStr($row['consent_window_id'] ?? null)),
             'included_max' => MinorUnits::validate(self::str($row['included_max'] ?? '0')),
             'billable_max' => MinorUnits::validate(self::str($row['billable_max'] ?? '0')),
             'grant_expires_at' => self::nullableStamp($row['grant_expires_at'] ?? null),

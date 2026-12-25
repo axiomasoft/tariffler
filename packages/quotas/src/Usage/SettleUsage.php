@@ -47,6 +47,9 @@ final readonly class SettleUsage
 
     private StreamStore $streams;
 
+    /** @var \WeakMap<object, array{settlementVersion: ?string, stateVersion: ?int, fence: ?int}> */
+    private \WeakMap $expectedVersions;
+
     public function __construct(
         private UsageStore $store,
         private UsageRevisions $revisions,
@@ -58,6 +61,7 @@ final readonly class SettleUsage
         ?StreamStore $streams = null,
     ) {
         $this->issued = new \WeakMap;
+        $this->expectedVersions = new \WeakMap;
 
         $this->streams = $streams ?? new StreamStore($store);
     }
@@ -68,17 +72,46 @@ final readonly class SettleUsage
         return UsageStore::context($query) + ['reservation_id' => UsageStore::uuid($reservation), 'fact' => $fact->input()];
     }
 
-    public function settle(CommandIdentity $identity, AccessQuery $query, string $reservation, UsageFact $fact): AllocationResult
-    {
-        $prepared = $this->prepareSettle($identity, $query, $reservation, $fact);
+    public function settle(
+        CommandIdentity $identity,
+        AccessQuery $query,
+        string $reservation,
+        UsageFact $fact,
+        ?string $expectedSettlementVersion = null,
+        ?int $expectedStateVersion = null,
+        ?int $expectedFence = null,
+    ): AllocationResult {
+        $prepared = $this->prepareSettle(
+            $identity,
+            $query,
+            $reservation,
+            $fact,
+            $expectedSettlementVersion,
+            $expectedStateVersion,
+            $expectedFence,
+        );
 
         return new AllocationResult($this->journal->standalone($identity,
             fn (PostgresConnection $db) => $this->executePreparedSettle($db, $prepared)->command));
     }
 
-    public function prepareSettle(CommandIdentity $identity, AccessQuery $query, string $reservation, UsageFact $fact): PreparedSettleCommand
-    {
-        return $this->issue($this->store->prepareCommit($this->verifier, $identity, $query, $reservation, $fact));
+    public function prepareSettle(
+        CommandIdentity $identity,
+        AccessQuery $query,
+        string $reservation,
+        UsageFact $fact,
+        ?string $expectedSettlementVersion = null,
+        ?int $expectedStateVersion = null,
+        ?int $expectedFence = null,
+    ): PreparedSettleCommand {
+        $prepared = $this->issue($this->store->prepareCommit($this->verifier, $identity, $query, $reservation, $fact));
+        $this->expectedVersions[$prepared] = [
+            'settlementVersion' => $expectedSettlementVersion,
+            'stateVersion' => $expectedStateVersion,
+            'fence' => $expectedFence,
+        ];
+
+        return $prepared;
     }
 
     public function executePreparedSettle(PostgresConnection $db, PreparedSettleCommand $prepared): AllocationResult
@@ -86,14 +119,34 @@ final readonly class SettleUsage
         return $this->executePreparedCommit($db, $prepared);
     }
 
-    public function prepareCommit(CommandIdentity $identity, AccessQuery $query, string $reservation, UsageFact $fact): PreparedCommit
-    {
-        return $this->prepareSettle($identity, $query, $reservation, $fact);
+    public function prepareCommit(
+        CommandIdentity $identity,
+        AccessQuery $query,
+        string $reservation,
+        UsageFact $fact,
+        ?string $expectedSettlementVersion = null,
+        ?int $expectedStateVersion = null,
+        ?int $expectedFence = null,
+    ): PreparedCommit {
+        return $this->prepareSettle(
+            $identity,
+            $query,
+            $reservation,
+            $fact,
+            $expectedSettlementVersion,
+            $expectedStateVersion,
+            $expectedFence,
+        );
     }
 
     public function executePreparedCommit(PostgresConnection $db, PreparedCommit $prepared): AllocationResult
     {
         $this->requireIssued($prepared);
+        $expected = $this->expectedVersions[$prepared] ?? [
+            'settlementVersion' => null,
+            'stateVersion' => null,
+            'fence' => null,
+        ];
 
         return $this->store->executePreparedCommit(
             $db,
@@ -104,12 +157,23 @@ final readonly class SettleUsage
                 $item->query,
                 $item->reservationId,
                 $item->fact,
+                $expected['settlementVersion'],
+                $expected['stateVersion'],
+                $expected['fence'],
             ),
         );
     }
 
-    private function settleLocked(PostgresConnection $db, string $space, AccessQuery $query, string $reservation, UsageFact $fact): CommandEffect
-    {
+    private function settleLocked(
+        PostgresConnection $db,
+        string $space,
+        AccessQuery $query,
+        string $reservation,
+        UsageFact $fact,
+        ?string $expectedSettlementVersion = null,
+        ?int $expectedStateVersion = null,
+        ?int $expectedFence = null,
+    ): CommandEffect {
         $windows = $this->store->lockReservationWindows($db, $space, $reservation, exclusive: true);
         $this->store->lockFact($db, $space, $fact->source, $fact->factId);
         $row = $this->store->reservation($db, $space, $reservation, lock: true);
@@ -147,7 +211,19 @@ final readonly class SettleUsage
         }
 
         $parts = $this->store->parts($db, $space, $reservation);
-        $result = $this->revisions->write($db, $space, $fact, $snapshot, $digest, $parts, $reservation);
+        $result = $this->revisions->write(
+            $db,
+            $space,
+            $fact,
+            $snapshot,
+            $digest,
+            $parts,
+            $reservation,
+            reservationRow: $row,
+            expectedSettlementVersion: $expectedSettlementVersion,
+            expectedStateVersion: $expectedStateVersion,
+            expectedFence: $expectedFence,
+        );
         $this->store->cas($db, $row, ReservationState::Settled);
         $this->streams->recordRevision($db, $space, $windows, $fact, $snapshot, $result);
 
