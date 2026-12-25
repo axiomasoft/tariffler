@@ -402,7 +402,8 @@ final readonly class DatabaseBillableFeed implements BillableFeed, BillableFeedV
                 }
                 $expectedDigest = DeliveryDigest::pairs($subset);
             }
-            if ($ack->digest === null || ! hash_equals($expectedDigest, $ack->digest)) {
+            if (($ack->count === $boundary->outThrough && $physicalGapAt === null && $ack->digest === null)
+                || ($ack->digest !== null && ! hash_equals($expectedDigest, $ack->digest))) {
                 return new FeedPosition(
                     $boundary,
                     '0',

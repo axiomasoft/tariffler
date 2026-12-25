@@ -339,6 +339,39 @@ final class DatabaseBillableFeedQ10bPostgresTest extends TestCase
         // Confirm normal receipt resolves cleanly.
         $receipts->ack($l1['out_seq'], $l1['digest']);
         self::assertSame(FeedPositionStatus::Continuous, $feed->position($this->scope, $boundary)->status);
+
+        // Partial prefix with null digest (as returned by FlexCrmDeliveryEvidence/DatabaseDeliveryEvidence)
+        // must report MissingReceipt instead of Conflict, while full count with null digest stays Conflict.
+        $partialNullDigest = new class implements DeliveryEvidence
+        {
+            public function acknowledged(BillableWindow $window, string $through): DeliveryAcknowledgement
+            {
+                return new DeliveryAcknowledgement('1', null, false);
+            }
+        };
+        $this->seedOutboxLine(self::WINDOW_ID, '2', '200', 'sec-2');
+        $this->setOutThrough(self::WINDOW_ID, '2');
+        $boundary2 = $feed->openWindow($this->scope, self::WINDOW_ID);
+        $partialPos = (new DatabaseBillableFeed($this->app->make(StreamStore::class), null, $partialNullDigest))
+            ->position($this->scope, $boundary2);
+        self::assertSame('1', $partialPos->confirmedThrough);
+        self::assertSame(FeedPositionStatus::MissingReceipt, $partialPos->status);
+        self::assertSame('2', $partialPos->firstGapSeq);
+        self::assertTrue($partialPos->blocksSeal);
+        self::assertSame('delivery_ack_missing', $partialPos->reason);
+
+        $fullNullDigest = new class implements DeliveryEvidence
+        {
+            public function acknowledged(BillableWindow $window, string $through): DeliveryAcknowledgement
+            {
+                return new DeliveryAcknowledgement('2', null, false);
+            }
+        };
+        $fullNullPos = (new DatabaseBillableFeed($this->app->make(StreamStore::class), null, $fullNullDigest))
+            ->position($this->scope, $boundary2);
+        self::assertSame('0', $fullNullPos->confirmedThrough);
+        self::assertSame(FeedPositionStatus::Conflict, $fullNullPos->status);
+        self::assertSame('delivery_ack_digest_mismatch', $fullNullPos->reason);
     }
 
     private function seedWindow(
