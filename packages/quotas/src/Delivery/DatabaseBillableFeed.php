@@ -7,7 +7,6 @@ namespace Tariffler\Quotas\Delivery;
 use Closure;
 use Illuminate\Database\PostgresConnection;
 use InvalidArgumentException;
-use LogicException;
 use stdClass;
 use Tariffler\Quotas\Contracts\BillableFeed;
 use Tariffler\Quotas\Contracts\BillableFeedV2;
@@ -23,6 +22,7 @@ use Tariffler\Quotas\Data\FeedPage;
 use Tariffler\Quotas\Data\FeedPosition;
 use Tariffler\Quotas\Data\FeedScope;
 use Tariffler\Quotas\Data\WindowManifest;
+use Tariffler\Quotas\Enums\FeedAckOutcome;
 use Tariffler\Quotas\Enums\FeedPositionStatus;
 use Tariffler\Quotas\Funding\MinorUnits;
 use Tariffler\Quotas\Storage\StreamStore;
@@ -138,114 +138,7 @@ final readonly class DatabaseBillableFeed implements BillableFeed, BillableFeedV
         return $this->readSnapshot(function (PostgresConnection $db) use ($scope, $boundary): FeedPosition {
             $this->loadAuthorizedWindow($db, $scope, $boundary->window->id);
 
-            if ($boundary->outThrough === '0') {
-                return new FeedPosition($boundary, '0', FeedPositionStatus::Continuous);
-            }
-
-            /** @var iterable<LineRow> $rows */
-            $rows = $this->store->table($db, 'trf_outbox', $scope->spaceId)
-                ->where('window_id', $boundary->window->id)
-                ->where('out_seq', '<=', $boundary->outThrough)
-                ->orderBy('out_seq')
-                ->cursor();
-
-            $expected = '1';
-            $physicalPrefix = '0';
-            /** @var numeric-string|null $physicalGapAt */
-            $physicalGapAt = null;
-            /** @var list<array{numeric-string, string}> $prefixPairs */
-            $prefixPairs = [];
-
-            foreach ($rows as $row) {
-                if ($row->out_seq !== $expected) {
-                    $physicalGapAt = $expected;
-                    break;
-                }
-                if (! hash_equals($row->digest, hash('sha256', StreamStore::line($row)->payload))) {
-                    return new FeedPosition(
-                        $boundary,
-                        $physicalPrefix,
-                        FeedPositionStatus::Conflict,
-                        $expected,
-                        true,
-                        'outbox_digest_mismatch',
-                    );
-                }
-                $prefixPairs[] = [$row->out_seq, $row->digest];
-                $physicalPrefix = $expected;
-                $expected = bcadd($expected, '1', 0);
-            }
-
-            if ($physicalGapAt === null && $physicalPrefix !== $boundary->outThrough) {
-                $physicalGapAt = $expected;
-            }
-
-            $ack = $this->evidence?->acknowledged($boundary->window, $boundary->outThrough);
-            if ($ack === null) {
-                if ($physicalGapAt === '1') {
-                    return new FeedPosition($boundary, '0', FeedPositionStatus::PhysicalGap, '1', true, 'outbox_gap');
-                }
-
-                return new FeedPosition($boundary, '0', FeedPositionStatus::MissingReceipt, '1', true, 'delivery_ack_missing');
-            }
-
-            if ($ack->hasConflicts || bccomp($ack->count, $boundary->outThrough, 0) > 0) {
-                $confirmed = MinorUnits::min($ack->count, $physicalPrefix);
-                if ($confirmed === $boundary->outThrough) {
-                    $confirmed = bcsub($boundary->outThrough, '1', 0);
-                }
-
-                return new FeedPosition(
-                    $boundary,
-                    $confirmed,
-                    FeedPositionStatus::Conflict,
-                    bcadd($confirmed, '1', 0),
-                    true,
-                    'delivery_conflict',
-                );
-            }
-
-            $confirmed = MinorUnits::min($ack->count, $physicalPrefix);
-            if ($ack->count === $confirmed && $confirmed !== '0') {
-                $expectedDigest = DeliveryDigest::pairs($prefixPairs);
-                if ($ack->count !== $physicalPrefix) {
-                    $subset = [];
-                    foreach ($prefixPairs as $pair) {
-                        $subset[] = $pair;
-                        if ($pair[0] === $confirmed) {
-                            break;
-                        }
-                    }
-                    $expectedDigest = DeliveryDigest::pairs($subset);
-                }
-                if ($ack->digest === null || ! hash_equals($expectedDigest, $ack->digest)) {
-                    return new FeedPosition(
-                        $boundary,
-                        '0',
-                        FeedPositionStatus::Conflict,
-                        '1',
-                        true,
-                        'delivery_ack_digest_mismatch',
-                    );
-                }
-            }
-
-            if ($physicalGapAt !== null && bccomp(bcadd($confirmed, '1', 0), $physicalGapAt, 0) === 0) {
-                return new FeedPosition($boundary, $confirmed, FeedPositionStatus::PhysicalGap, $physicalGapAt, true, 'outbox_gap');
-            }
-
-            if ($confirmed === $boundary->outThrough && $physicalGapAt === null) {
-                return new FeedPosition($boundary, $confirmed, FeedPositionStatus::Continuous);
-            }
-
-            return new FeedPosition(
-                $boundary,
-                $confirmed,
-                FeedPositionStatus::MissingReceipt,
-                bcadd($confirmed, '1', 0),
-                true,
-                'delivery_ack_missing',
-            );
+            return $this->computePosition($db, $scope, $boundary);
         });
     }
 
@@ -304,21 +197,390 @@ final readonly class DatabaseBillableFeed implements BillableFeed, BillableFeedV
     {
         $this->authorizer?->authorize($scope);
         $boundary->assertScope($scope);
+        if (bccomp($request->outSeq, $boundary->outThrough, 0) > 0) {
+            throw new InvalidArgumentException('Acknowledgement outSeq cannot exceed boundary outThrough.');
+        }
 
-        throw new LogicException('Durable owner-side delivery acknowledgements are implemented in Q12.');
+        return $this->store->transaction(function (PostgresConnection $db) use ($scope, $boundary, $request): FeedAcknowledgementResult {
+            $this->loadAuthorizedWindow($db, $scope, $boundary->window->id, lock: true);
+
+            /** @var LineRow|null $line */
+            $line = $this->store->table($db, 'trf_outbox', $scope->spaceId)
+                ->where('id', $request->outboxId)
+                ->first();
+            if ($line === null) {
+                return new FeedAcknowledgementResult(
+                    FeedAckOutcome::LineNotFound,
+                    $request->outboxId,
+                    $request->outSeq,
+                    null,
+                    null,
+                    $this->computePosition($db, $scope, $boundary),
+                    'outbox_line_missing',
+                );
+            }
+            if ($line->window_id !== $boundary->window->id || $line->out_seq !== $request->outSeq) {
+                return new FeedAcknowledgementResult(
+                    FeedAckOutcome::Conflict,
+                    $request->outboxId,
+                    $request->outSeq,
+                    $line->digest,
+                    null,
+                    $this->computePosition($db, $scope, $boundary),
+                    'outbox_line_mismatch',
+                );
+            }
+
+            $key = [
+                'space_id' => $scope->spaceId,
+                'scope_digest' => $scope->digest(),
+                'outbox_id' => $line->id,
+            ];
+            $existing = $this->lockReceipt($db, $key);
+            if ($existing !== null) {
+                return $this->resolveExistingReceipt($db, $scope, $boundary, $request, $existing);
+            }
+
+            if (! hash_equals($line->digest, $request->lineDigest)) {
+                $inserted = $db->table('trf_delivery_receipts')->insertOrIgnore($key + [
+                    'window_id' => $line->window_id,
+                    'recipient_ref' => $scope->recipientRef,
+                    'out_seq' => $line->out_seq,
+                    'line_key' => $line->line_key,
+                    'export_revision' => $line->export_revision,
+                    'committed_digest' => $line->digest,
+                    'receipt_ref' => null,
+                    'conflicted' => true,
+                    'conflict_reason' => 'outbox_digest_mismatch',
+                    'conflict_digest' => $request->lineDigest,
+                    'conflict_receipt_ref' => $request->receiptRef,
+                    'conflicted_at' => $db->raw('clock_timestamp()'),
+                ]);
+                if ($inserted === 0 && ($raced = $this->lockReceipt($db, $key)) !== null) {
+                    return $this->resolveExistingReceipt($db, $scope, $boundary, $request, $raced);
+                }
+
+                return new FeedAcknowledgementResult(
+                    FeedAckOutcome::Conflict,
+                    $line->id,
+                    $line->out_seq,
+                    $line->digest,
+                    null,
+                    $this->computePosition($db, $scope, $boundary),
+                    'outbox_digest_mismatch',
+                );
+            }
+
+            if (bccomp($line->export_revision, '1', 0) > 0) {
+                /** @var object{id: string}|null $predecessor */
+                $predecessor = $this->store->table($db, 'trf_outbox', $scope->spaceId)
+                    ->where('source_ref', $line->source_ref)
+                    ->where('fact_id', $line->fact_id)
+                    ->where('export_revision', bcsub($line->export_revision, '1', 0))
+                    ->first(['id']);
+                if ($predecessor !== null) {
+                    $predAcked = $this->store->table($db, 'trf_delivery_receipts', $scope->spaceId)
+                        ->where('scope_digest', $scope->digest())
+                        ->where('outbox_id', $predecessor->id)
+                        ->where('conflicted', false)
+                        ->whereNotNull('receipt_ref')
+                        ->exists();
+                    if (! $predAcked) {
+                        return new FeedAcknowledgementResult(
+                            FeedAckOutcome::Conflict,
+                            $line->id,
+                            $line->out_seq,
+                            null,
+                            null,
+                            $this->computePosition($db, $scope, $boundary),
+                            'predecessor_revision_unacknowledged',
+                        );
+                    }
+                }
+            }
+
+            $inserted = $db->table('trf_delivery_receipts')->insertOrIgnore($key + [
+                'window_id' => $line->window_id,
+                'recipient_ref' => $scope->recipientRef,
+                'out_seq' => $line->out_seq,
+                'line_key' => $line->line_key,
+                'export_revision' => $line->export_revision,
+                'committed_digest' => $line->digest,
+                'receipt_ref' => $request->receiptRef,
+                'conflicted' => false,
+            ]);
+            if ($inserted === 0 && ($raced = $this->lockReceipt($db, $key)) !== null) {
+                return $this->resolveExistingReceipt($db, $scope, $boundary, $request, $raced);
+            }
+
+            return new FeedAcknowledgementResult(
+                FeedAckOutcome::Recorded,
+                $line->id,
+                $line->out_seq,
+                $line->digest,
+                $request->receiptRef,
+                $this->computePosition($db, $scope, $boundary),
+            );
+        });
     }
 
-    private function loadAuthorizedWindow(PostgresConnection $db, FeedScope $scope, string $windowId): BillableWindow
+    private function computePosition(PostgresConnection $db, FeedScope $scope, FeedBoundary $boundary): FeedPosition
+    {
+        if ($boundary->outThrough === '0') {
+            return new FeedPosition($boundary, '0', FeedPositionStatus::Continuous);
+        }
+
+        /** @var iterable<LineRow> $rows */
+        $rows = $this->store->table($db, 'trf_outbox', $scope->spaceId)
+            ->where('window_id', $boundary->window->id)
+            ->where('out_seq', '<=', $boundary->outThrough)
+            ->orderBy('out_seq')
+            ->cursor();
+
+        if ($this->evidence === null) {
+            return $this->computePositionFromReceipts($db, $scope, $boundary, $rows);
+        }
+
+        $expected = '1';
+        $physicalPrefix = '0';
+        /** @var numeric-string|null $physicalGapAt */
+        $physicalGapAt = null;
+        /** @var list<array{numeric-string, string}> $prefixPairs */
+        $prefixPairs = [];
+
+        foreach ($rows as $row) {
+            if ($row->out_seq !== $expected) {
+                $physicalGapAt = $expected;
+                break;
+            }
+            if (! hash_equals($row->digest, hash('sha256', StreamStore::line($row)->payload))) {
+                return new FeedPosition(
+                    $boundary,
+                    $physicalPrefix,
+                    FeedPositionStatus::Conflict,
+                    $expected,
+                    true,
+                    'outbox_digest_mismatch',
+                );
+            }
+            $prefixPairs[] = [$row->out_seq, $row->digest];
+            $physicalPrefix = $expected;
+            $expected = bcadd($expected, '1', 0);
+        }
+
+        if ($physicalGapAt === null && $physicalPrefix !== $boundary->outThrough) {
+            $physicalGapAt = $expected;
+        }
+
+        $ack = $this->evidence->acknowledged($boundary->window, $boundary->outThrough);
+        if ($ack->hasConflicts || bccomp($ack->count, $boundary->outThrough, 0) > 0) {
+            $confirmed = MinorUnits::min($ack->count, $physicalPrefix);
+            if ($confirmed === $boundary->outThrough) {
+                $confirmed = bcsub($boundary->outThrough, '1', 0);
+            }
+
+            return new FeedPosition(
+                $boundary,
+                $confirmed,
+                FeedPositionStatus::Conflict,
+                bcadd($confirmed, '1', 0),
+                true,
+                'delivery_conflict',
+            );
+        }
+
+        $confirmed = MinorUnits::min($ack->count, $physicalPrefix);
+        if ($ack->count === $confirmed && $confirmed !== '0') {
+            $expectedDigest = DeliveryDigest::pairs($prefixPairs);
+            if ($ack->count !== $physicalPrefix) {
+                $subset = [];
+                foreach ($prefixPairs as $pair) {
+                    $subset[] = $pair;
+                    if ($pair[0] === $confirmed) {
+                        break;
+                    }
+                }
+                $expectedDigest = DeliveryDigest::pairs($subset);
+            }
+            if ($ack->digest === null || ! hash_equals($expectedDigest, $ack->digest)) {
+                return new FeedPosition(
+                    $boundary,
+                    '0',
+                    FeedPositionStatus::Conflict,
+                    '1',
+                    true,
+                    'delivery_ack_digest_mismatch',
+                );
+            }
+        }
+
+        if ($physicalGapAt !== null && bccomp(bcadd($confirmed, '1', 0), $physicalGapAt, 0) === 0) {
+            return new FeedPosition($boundary, $confirmed, FeedPositionStatus::PhysicalGap, $physicalGapAt, true, 'outbox_gap');
+        }
+
+        if ($confirmed === $boundary->outThrough && $physicalGapAt === null) {
+            return new FeedPosition($boundary, $confirmed, FeedPositionStatus::Continuous);
+        }
+
+        return new FeedPosition(
+            $boundary,
+            $confirmed,
+            FeedPositionStatus::MissingReceipt,
+            bcadd($confirmed, '1', 0),
+            true,
+            'delivery_ack_missing',
+        );
+    }
+
+    /** @param iterable<LineRow> $rows */
+    private function computePositionFromReceipts(
+        PostgresConnection $db,
+        FeedScope $scope,
+        FeedBoundary $boundary,
+        iterable $rows,
+    ): FeedPosition {
+        /** @var iterable<object{out_seq: numeric-string, committed_digest: string, receipt_ref: ?string, conflicted: bool, conflict_reason: ?string}> $receiptRows */
+        $receiptRows = $this->store->table($db, 'trf_delivery_receipts', $scope->spaceId)
+            ->where('window_id', $boundary->window->id)
+            ->where('scope_digest', $scope->digest())
+            ->where('out_seq', '<=', $boundary->outThrough)
+            ->orderBy('out_seq')
+            ->get(['out_seq', 'committed_digest', 'receipt_ref', 'conflicted', 'conflict_reason'])
+            ->all();
+        /** @var array<string, object{out_seq: numeric-string, committed_digest: string, receipt_ref: ?string, conflicted: bool, conflict_reason: ?string}> $receipts */
+        $receipts = [];
+        foreach ($receiptRows as $receiptRow) {
+            $receipts['seq:'.$receiptRow->out_seq] = $receiptRow;
+        }
+
+        $expected = '1';
+        $confirmed = '0';
+
+        foreach ($rows as $row) {
+            if ($row->out_seq !== $expected) {
+                return new FeedPosition($boundary, $confirmed, FeedPositionStatus::PhysicalGap, $expected, true, 'outbox_gap');
+            }
+            if (! hash_equals($row->digest, hash('sha256', StreamStore::line($row)->payload))) {
+                return new FeedPosition($boundary, $confirmed, FeedPositionStatus::Conflict, $expected, true, 'outbox_digest_mismatch');
+            }
+            $seq = $row->out_seq;
+            $receipt = $receipts['seq:'.$seq] ?? null;
+            if ($receipt === null) {
+                return new FeedPosition($boundary, $confirmed, FeedPositionStatus::MissingReceipt, $seq, true, 'delivery_ack_missing');
+            }
+            if ($receipt->conflicted) {
+                return new FeedPosition(
+                    $boundary,
+                    $confirmed,
+                    FeedPositionStatus::Conflict,
+                    $seq,
+                    true,
+                    $receipt->conflict_reason ?? 'delivery_conflict',
+                );
+            }
+            if ($receipt->receipt_ref === null || ! hash_equals($receipt->committed_digest, $row->digest)) {
+                return new FeedPosition($boundary, $confirmed, FeedPositionStatus::Conflict, $seq, true, 'delivery_digest_conflict');
+            }
+            $confirmed = $seq;
+            $expected = bcadd($seq, '1', 0);
+        }
+
+        if ($confirmed !== $boundary->outThrough) {
+            return new FeedPosition($boundary, $confirmed, FeedPositionStatus::PhysicalGap, $expected, true, 'outbox_gap');
+        }
+
+        return new FeedPosition($boundary, $confirmed, FeedPositionStatus::Continuous);
+    }
+
+    /**
+     * @param  array{space_id: string, scope_digest: string, outbox_id: string}  $key
+     * @return (stdClass&object{out_seq: numeric-string, committed_digest: string, receipt_ref: ?string, conflicted: bool, conflict_reason: ?string})|null
+     */
+    private function lockReceipt(PostgresConnection $db, array $key): ?stdClass
+    {
+        /** @var (stdClass&object{out_seq: numeric-string, committed_digest: string, receipt_ref: ?string, conflicted: bool, conflict_reason: ?string})|null */
+        return $this->store->table($db, 'trf_delivery_receipts', $key['space_id'])
+            ->where('scope_digest', $key['scope_digest'])
+            ->where('outbox_id', $key['outbox_id'])
+            ->lock('for update')
+            ->first(['out_seq', 'committed_digest', 'receipt_ref', 'conflicted', 'conflict_reason']);
+    }
+
+    /**
+     * @param  stdClass&object{out_seq: numeric-string, committed_digest: string, receipt_ref: ?string, conflicted: bool, conflict_reason: ?string}  $existing
+     */
+    private function resolveExistingReceipt(
+        PostgresConnection $db,
+        FeedScope $scope,
+        FeedBoundary $boundary,
+        FeedAcknowledgementRequest $request,
+        stdClass $existing,
+    ): FeedAcknowledgementResult {
+        if ($existing->conflicted) {
+            return new FeedAcknowledgementResult(
+                FeedAckOutcome::Conflict,
+                $request->outboxId,
+                $existing->out_seq,
+                $existing->committed_digest,
+                $existing->receipt_ref,
+                $this->computePosition($db, $scope, $boundary),
+                $existing->conflict_reason ?? 'delivery_conflict',
+            );
+        }
+
+        if (hash_equals($existing->committed_digest, $request->lineDigest)
+            && $existing->receipt_ref !== null
+            && hash_equals($existing->receipt_ref, $request->receiptRef)) {
+            return new FeedAcknowledgementResult(
+                FeedAckOutcome::Replayed,
+                $request->outboxId,
+                $existing->out_seq,
+                $existing->committed_digest,
+                $existing->receipt_ref,
+                $this->computePosition($db, $scope, $boundary),
+            );
+        }
+
+        $reason = ! hash_equals($existing->committed_digest, $request->lineDigest)
+            ? 'delivery_digest_conflict'
+            : 'delivery_receipt_conflict';
+        $this->store->table($db, 'trf_delivery_receipts', $scope->spaceId)
+            ->where('scope_digest', $scope->digest())
+            ->where('outbox_id', $request->outboxId)
+            ->where('conflicted', false)
+            ->update([
+                'conflicted' => true,
+                'conflict_reason' => $reason,
+                'conflict_digest' => $request->lineDigest,
+                'conflict_receipt_ref' => $request->receiptRef,
+                'conflicted_at' => $db->raw('clock_timestamp()'),
+            ]);
+
+        return new FeedAcknowledgementResult(
+            FeedAckOutcome::Conflict,
+            $request->outboxId,
+            $existing->out_seq,
+            $existing->committed_digest,
+            $existing->receipt_ref,
+            $this->computePosition($db, $scope, $boundary),
+            $reason,
+        );
+    }
+
+    private function loadAuthorizedWindow(PostgresConnection $db, FeedScope $scope, string $windowId, bool $lock = false): BillableWindow
     {
         $through = $this->store->table($db, 'trf_outbox_sequences', $scope->spaceId)
             ->select('out_through')
             ->whereColumn('window_id', 'trf_stream_windows.id');
-        /** @var Window|null $row */
-        $row = $this->store->table($db, 'trf_stream_windows', $scope->spaceId)
+        $query = $this->store->table($db, 'trf_stream_windows', $scope->spaceId)
             ->where('id', $windowId)
             ->select('trf_stream_windows.*')
-            ->addSelect(['out_through' => $through])
-            ->first();
+            ->addSelect(['out_through' => $through]);
+        if ($lock) {
+            $query->lock('for no key update');
+        }
+        /** @var Window|null $row */
+        $row = $query->first();
         if ($row === null) {
             throw new FeedAccessDenied('window_out_of_scope');
         }
