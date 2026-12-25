@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tariffler\Core\Catalog;
 
 use Illuminate\Database\PostgresConnection;
+use InvalidArgumentException;
 use Tariffler\Core\Data\AdminProof;
 use Tariffler\Core\Data\CatalogResult;
 use Tariffler\Core\Enums\PlanVersionState;
@@ -27,17 +28,68 @@ final readonly class RetirePlanVersion
             $spaceId, $adminProof, self::ACTION, $versionId, $operationKey, $expectedRevision, [],
             function (PostgresConnection $database, int $epoch, string $recordedAt) use ($spaceId, $versionId, $expectedRevision): string {
                 $version = $this->store->version($database, $spaceId, $versionId, lock: true);
-                if ($version === null || $version->state !== PlanVersionState::Published->value || $version->draft_revision !== $expectedRevision) {
-                    throw new CatalogRejection('stale_revision');
-                }
+                $plan = self::planPure(
+                    $spaceId,
+                    $version->id ?? $versionId,
+                    $version?->state,
+                    $version?->draft_revision,
+                    $expectedRevision,
+                    $recordedAt,
+                );
 
-                $database->table('trf_plan_versions')->where('space_id', $spaceId)->where('id', $versionId)->update([
-                    'state' => PlanVersionState::Retired->value,
-                    'retired_at' => $recordedAt,
-                ]);
+                $database->table('trf_plan_versions')
+                    ->where('space_id', $spaceId)
+                    ->where('id', $plan['version_id'])
+                    ->update($plan['version_update']);
 
-                return $versionId;
+                return $plan['version_id'];
             },
         );
+    }
+
+    /**
+     * Pure calculation of the retirement write plan from a locked version snapshot.
+     * Accesses no database connection, system clock, container, or mutable global state.
+     *
+     * @return array{
+     *     version_id: string,
+     *     version_update: array{
+     *         state: string,
+     *         retired_at: string,
+     *     },
+     *     command_result: array{
+     *         result_ref: string,
+     *         state: string,
+     *         retired_at: string,
+     *     },
+     * }
+     */
+    public static function planPure(
+        string $spaceId,
+        string $versionId,
+        ?string $versionState,
+        ?int $draftRevision,
+        int $expectedRevision,
+        string $retiredAt,
+    ): array {
+        if ($versionState !== PlanVersionState::Published->value || $draftRevision !== $expectedRevision) {
+            throw new CatalogRejection('stale_revision');
+        }
+        if (trim($spaceId) === '' || trim($versionId) === '' || $expectedRevision < 0 || trim($retiredAt) === '') {
+            throw new InvalidArgumentException('Retirement plan requires space, version, nonnegative expected revision and recorded timestamp.');
+        }
+
+        return [
+            'version_id' => $versionId,
+            'version_update' => [
+                'state' => PlanVersionState::Retired->value,
+                'retired_at' => $retiredAt,
+            ],
+            'command_result' => [
+                'result_ref' => $versionId,
+                'state' => PlanVersionState::Retired->value,
+                'retired_at' => $retiredAt,
+            ],
+        ];
     }
 }
