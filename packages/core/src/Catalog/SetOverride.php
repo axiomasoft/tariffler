@@ -61,29 +61,127 @@ final readonly class SetOverride
                 /** @var string|null $kind */
                 $kind = $database->table('trf_features')->where('space_id', $spaceId)->where('id', $featureId)
                     ->sharedLock()->value('kind');
-                if ($kind === null) {
-                    throw new CatalogRejection('feature_unavailable');
-                }
-                if ($assignmentId !== null && ! $database->table('trf_assignments')
-                    ->where('space_id', $spaceId)->where('id', $assignmentId)->exists()) {
-                    throw new CatalogRejection('assignment_unavailable');
-                }
-
-                $rule = $input['value'];
-                if ($rule !== null) {
-                    PlanTermView::validateKind(FeatureKind::from($kind), RuleState::from($rule['rule_state']));
-                }
-
-                $valid = $input['valid'];
-                unset($input['valid']);
-                $input['value'] = $rule === null ? null : CanonicalJson::encode($rule);
+                $assignmentExists = $kind !== null && $assignmentId !== null && $database->table('trf_assignments')
+                    ->where('space_id', $spaceId)->where('id', $assignmentId)->exists();
+                $plan = self::planPure(
+                    $spaceId,
+                    $overrideKey,
+                    $kind,
+                    $assignmentExists,
+                    $expectedRevision,
+                    $input,
+                );
 
                 return $this->store->replaceSegments(
-                    $database, 'trf_overrides', $spaceId, Ref::normalizeId($overrideKey), $expectedRevision,
-                    array_map(static fn ($value) => $value instanceof Ref ? $value->key() : $value, $input), $valid, $epoch, $recordedAt,
+                    $database,
+                    'trf_overrides',
+                    $spaceId,
+                    $plan['override_key'],
+                    $plan['expected_revision'],
+                    $plan['fields'],
+                    $plan['valid'],
+                    $epoch,
+                    $recordedAt,
                 );
             },
         );
+    }
+
+    /**
+     * Pure calculation of the override write plan from validated input.
+     * Accesses no database connection, system clock, container, or mutable global state.
+     *
+     * @param  array{valid: string, value: ?array{rule_state: string, limit_minor: ?string}, target_ref: Ref,
+     *     service_context: ?string, feature_id: string, priority: int, assignment_id: ?string,
+     *     action: string, authority_ref: Ref, evidence_ref: Ref}  $input
+     * @return array{
+     *     override_key: string,
+     *     valid: string,
+     *     priority: int,
+     *     slot: string,
+     *     fields: array<string, int|string|null>,
+     *     expected_revision: int,
+     *     command_result: array{
+     *         override_key: string,
+     *         valid: string,
+     *         priority: int,
+     *         target_ref: string,
+     *         feature_id: string,
+     *         assignment_id: ?string,
+     *         action: string,
+     *     },
+     * }
+     */
+    public static function planPure(
+        string $spaceId,
+        string $overrideKey,
+        ?string $featureKind,
+        bool $assignmentExists,
+        int $expectedRevision,
+        array $input,
+    ): array {
+        $normalizedKey = Ref::normalizeId($overrideKey);
+        if (trim($spaceId) === '' || $normalizedKey === '' || $expectedRevision < 0) {
+            throw new InvalidArgumentException('Override plan requires space, key and nonnegative expected revision.');
+        }
+        $action = OverrideAction::from($input['action']);
+        if ($input['service_context'] === ''
+            || ($action === OverrideAction::LocalBlock ? $input['value'] !== null : $input['assignment_id'] === null)) {
+            throw new InvalidArgumentException('Invalid override context, assignment or value.');
+        }
+        if (preg_match('/\A\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z),(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)?\)\z/', $input['valid'], $bounds) !== 1
+            || (isset($bounds[2]) && $bounds[1] >= $bounds[2])) {
+            throw new InvalidArgumentException('The valid range must be nonempty.');
+        }
+        $kind = $featureKind === null ? null : FeatureKind::tryFrom($featureKind);
+        if ($kind === null) {
+            throw new CatalogRejection('feature_unavailable');
+        }
+        if ($input['assignment_id'] !== null && ! $assignmentExists) {
+            throw new CatalogRejection('assignment_unavailable');
+        }
+
+        $rule = $input['value'];
+        if ($action !== OverrideAction::LocalBlock) {
+            $forcedState = $action === OverrideAction::NarrowLimit ? RuleState::Limited : null;
+            $evaluated = BuiltinFeatureEvaluator::overrideRule($rule, $forcedState);
+            PlanTermView::validateKind($kind, $evaluated->ruleState);
+            $rule = ['rule_state' => $evaluated->ruleState->value, 'limit_minor' => $evaluated->limitMinor];
+        }
+
+        $fields = [];
+        foreach ($input as $field => $value) {
+            if ($field === 'valid') {
+                continue;
+            }
+            if ($field === 'value') {
+                $fields[$field] = $rule === null ? null : CanonicalJson::encode($rule);
+
+                continue;
+            }
+            $fields[$field] = $value instanceof Ref ? $value->key() : $value;
+        }
+        $slot = $action === OverrideAction::LocalBlock
+            ? OverrideAction::LocalBlock->value
+            : $action->value.':'.$input['assignment_id'];
+
+        return [
+            'override_key' => $normalizedKey,
+            'valid' => $input['valid'],
+            'priority' => $input['priority'],
+            'slot' => $slot,
+            'fields' => $fields,
+            'expected_revision' => $expectedRevision,
+            'command_result' => [
+                'override_key' => $normalizedKey,
+                'valid' => $input['valid'],
+                'priority' => $input['priority'],
+                'target_ref' => $input['target_ref']->key(),
+                'feature_id' => $input['feature_id'],
+                'assignment_id' => $input['assignment_id'],
+                'action' => $action->value,
+            ],
+        ];
     }
 
     public function revoke(
