@@ -383,38 +383,206 @@ final readonly class StorageGauge
     }
 
     /**
+     * Pure interval volume calculation over storage gauge samples for window [$from, $until).
+     *
+     * Sorts samples deterministically by (event_at, observation_seq, input_partition, sample_key) so
+     * delivery order never alters the result, keeps the latest revision per sample_key, ignores
+     * retracted rows and samples at or after $until, and reports completeness separately without
+     * assuming zero when the opening level is missing.
+     *
+     * @param  list<Sample|array{
+     *     event_at: DateTimeImmutable|string,
+     *     state?: string,
+     *     byte_level: ?string,
+     *     sample_key?: string,
+     *     revision?: int,
+     *     observation_seq?: string|int,
+     *     input_partition?: string
+     * }>  $samples
+     * @return array{
+     *     complete: bool,
+     *     reason: ?string,
+     *     byte_seconds: ?numeric-string,
+     *     time_weighted_avg: ?numeric-string,
+     *     peak: ?numeric-string,
+     *     latest: ?numeric-string,
+     *     segments: list<array{from_micros: numeric-string, until_micros: numeric-string, byte_level: numeric-string}>
+     * }
+     */
+    public static function measurePure(array $samples, DateTimeImmutable $from, DateTimeImmutable $until): array
+    {
+        $fromMicros = self::micros($from);
+        $endMicros = self::micros($until);
+        if (bccomp($endMicros, $fromMicros, 0) <= 0) {
+            throw new InvalidArgumentException('Gauge measurement window requires until > from.');
+        }
+
+        // Collapse multiple revisions of the same sample_key to the highest revision (keeping input immutable).
+        /** @var array<string, array{event_micros: numeric-string, obs_seq: numeric-string, partition: string, sample_key: string, revision: int, state: string, byte_level: ?numeric-string}> $latestByKey */
+        $latestByKey = [];
+        $unkeyed = [];
+        foreach ($samples as $index => $raw) {
+            $eventAtRaw = is_array($raw) ? $raw['event_at'] : $raw->event_at;
+            $eventAt = $eventAtRaw instanceof DateTimeImmutable ? $eventAtRaw : new DateTimeImmutable($eventAtRaw);
+            $eventMicros = self::micros($eventAt);
+            if (bccomp($eventMicros, $endMicros, 0) >= 0) {
+                continue;
+            }
+
+            $state = is_array($raw) ? ($raw['state'] ?? GaugeSampleState::Active->value) : $raw->state;
+            $rawLevel = is_array($raw) ? ($raw['byte_level'] ?? null) : $raw->byte_level;
+            $level = null;
+            if ($state === GaugeSampleState::Active->value) {
+                if (! is_string($rawLevel) || preg_match('/\A(?:0|[1-9][0-9]*)\z/', $rawLevel) !== 1) {
+                    throw new InvalidArgumentException('Active gauge sample requires a canonical non-negative integer string [byte_level].');
+                }
+                $level = $rawLevel;
+            } elseif ($state !== GaugeSampleState::Retracted->value) {
+                throw new InvalidArgumentException("Unsupported gauge sample state [$state].");
+            }
+
+            $obsRaw = is_array($raw) ? ($raw['observation_seq'] ?? '0') : $raw->observation_seq;
+            $obsSeq = (string) $obsRaw;
+            if (! is_numeric($obsSeq) || preg_match('/\A(?:0|[1-9][0-9]*)\z/', $obsSeq) !== 1) {
+                throw new InvalidArgumentException('Gauge sample [observation_seq] must be a non-negative integer string.');
+            }
+            /** @var numeric-string $obsSeq */
+            $partition = is_array($raw) ? ($raw['input_partition'] ?? '') : $raw->input_partition;
+            $sampleKey = is_array($raw) ? ($raw['sample_key'] ?? null) : $raw->sample_key;
+            $revision = is_array($raw) ? ($raw['revision'] ?? 1) : $raw->revision;
+
+            $entry = [
+                'event_micros' => $eventMicros,
+                'obs_seq' => $obsSeq,
+                'partition' => $partition,
+                'sample_key' => $sampleKey ?? '__idx_'.$index,
+                'revision' => $revision,
+                'state' => $state,
+                'byte_level' => $level,
+            ];
+
+            if ($sampleKey !== null && $sampleKey !== '') {
+                if (! array_key_exists($sampleKey, $latestByKey) || $entry['revision'] > $latestByKey[$sampleKey]['revision']) {
+                    $latestByKey[$sampleKey] = $entry;
+                }
+            } else {
+                $unkeyed[] = $entry;
+            }
+        }
+
+        $active = [];
+        foreach ([...array_values($latestByKey), ...$unkeyed] as $entry) {
+            if ($entry['state'] === GaugeSampleState::Active->value && $entry['byte_level'] !== null) {
+                $active[] = $entry;
+            }
+        }
+
+        usort($active, static function (array $a, array $b): int {
+            $cmp = bccomp($a['event_micros'], $b['event_micros'], 0);
+            if ($cmp !== 0) {
+                return $cmp;
+            }
+            $cmp = bccomp($a['obs_seq'], $b['obs_seq'], 0);
+            if ($cmp !== 0) {
+                return $cmp;
+            }
+            $cmp = strcmp($a['partition'], $b['partition']);
+            if ($cmp !== 0) {
+                return $cmp;
+            }
+
+            return strcmp($a['sample_key'], $b['sample_key']);
+        });
+
+        $opening = null;
+        $transitions = [];
+        /** @var numeric-string|null $observedPeak */
+        $observedPeak = null;
+        /** @var numeric-string|null $observedLatest */
+        $observedLatest = null;
+        foreach ($active as $entry) {
+            /** @var numeric-string $entryLevel */
+            $entryLevel = $entry['byte_level'];
+            $observedPeak = $observedPeak === null || bccomp($entryLevel, $observedPeak, 0) > 0 ? $entryLevel : $observedPeak;
+            $observedLatest = $entryLevel;
+            if (bccomp($entry['event_micros'], $fromMicros, 0) <= 0) {
+                $opening = $entry;
+            } else {
+                $transitions[] = $entry;
+            }
+        }
+
+        if ($opening === null) {
+            return [
+                'complete' => false,
+                'reason' => 'gauge_opening_level_missing',
+                'byte_seconds' => null,
+                'time_weighted_avg' => null,
+                'peak' => $observedPeak,
+                'latest' => $observedLatest,
+                'segments' => [],
+            ];
+        }
+
+        /** @var numeric-string $level */
+        $level = $opening['byte_level'];
+        $peak = '0';
+        $integral = '0';
+        $cursor = $fromMicros;
+        $segments = [];
+
+        foreach ($transitions as $sample) {
+            $instant = $sample['event_micros'];
+            if (bccomp($instant, $cursor, 0) > 0) {
+                $integral = bcadd($integral, bcmul($level, bcsub($instant, $cursor, 0), 0), 0);
+                $peak = bccomp($level, $peak, 0) > 0 ? $level : $peak;
+                $segments[] = [
+                    'from_micros' => $cursor,
+                    'until_micros' => $instant,
+                    'byte_level' => $level,
+                ];
+            }
+            /** @var numeric-string $level */
+            $level = $sample['byte_level'];
+            $cursor = $instant;
+        }
+
+        $integral = bcadd($integral, bcmul($level, bcsub($endMicros, $cursor, 0), 0), 0);
+        $peak = bccomp($level, $peak, 0) > 0 ? $level : $peak;
+        $segments[] = [
+            'from_micros' => $cursor,
+            'until_micros' => $endMicros,
+            'byte_level' => $level,
+        ];
+
+        return [
+            'complete' => true,
+            'reason' => null,
+            'byte_seconds' => bcdiv($integral, '1000000', 6),
+            // Division at scale zero rounds the nonnegative average down to whole bytes.
+            'time_weighted_avg' => bcdiv($integral, bcsub($endMicros, $fromMicros, 0), 0),
+            'peak' => $peak,
+            'latest' => $level,
+            'segments' => $segments,
+        ];
+    }
+
+    /**
      * @param  list<Sample>  $timeline
      * @return Measurement
      */
     private static function measure(array $timeline, DateTimeImmutable $from, DateTimeImmutable $until): array
     {
-        $timeline = array_filter($timeline, static fn (object $sample): bool => $sample->state === GaugeSampleState::Active->value);
-        $opening = array_shift($timeline);
-        if ($opening === null || new DateTimeImmutable($opening->event_at) > $from) {
-            throw new CatalogRejection('gauge_opening_level_missing');
+        $result = self::measurePure($timeline, $from, $until);
+        if (! $result['complete'] || $result['byte_seconds'] === null || $result['time_weighted_avg'] === null || $result['peak'] === null || $result['latest'] === null) {
+            throw new CatalogRejection($result['reason'] ?? 'gauge_opening_level_missing');
         }
-        $level = $opening->byte_level ?? throw new LogicException('An effective gauge sample has no byte level.');
-        $peak = '0';
-        $integral = '0';
-        $cursor = self::micros($from);
-        $end = self::micros($until);
-        foreach ($timeline as $sample) {
-            $instant = self::micros(new DateTimeImmutable($sample->event_at));
-            if (bccomp($instant, $cursor, 0) > 0) {
-                $integral = bcadd($integral, bcmul($level, bcsub($instant, $cursor, 0), 0), 0);
-                $peak = bccomp($level, $peak, 0) > 0 ? $level : $peak;
-            }
-            $level = $sample->byte_level ?? throw new LogicException('An effective gauge sample has no byte level.');
-            $cursor = $instant;
-        }
-        $integral = bcadd($integral, bcmul($level, bcsub($end, $cursor, 0), 0), 0);
 
         return [
-            'byte_seconds' => bcdiv($integral, '1000000', 6),
-            // Division at scale zero rounds the nonnegative average down to whole bytes.
-            'time_weighted_avg' => bcdiv($integral, bcsub($end, self::micros($from), 0), 0),
-            'peak' => bccomp($level, $peak, 0) > 0 ? $level : $peak,
-            'latest' => $level,
+            'byte_seconds' => $result['byte_seconds'],
+            'time_weighted_avg' => $result['time_weighted_avg'],
+            'peak' => $result['peak'],
+            'latest' => $result['latest'],
         ];
     }
 
