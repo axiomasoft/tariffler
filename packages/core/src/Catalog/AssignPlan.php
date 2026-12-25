@@ -63,23 +63,98 @@ final readonly class AssignPlan
                     throw new CatalogRejection('version_unavailable');
                 }
 
-                $assignmentKey = Ref::normalizeId($assignmentKey);
-                $id = $this->assignmentId($database, $spaceId, $assignmentKey);
-                if ($id === null) {
-                    $id = (string) Str::uuid();
-                    $database->table('trf_assignments')->insert(['space_id' => $spaceId, 'id' => $id, 'assignment_key' => $assignmentKey]);
+                $existingId = $this->assignmentId($database, $spaceId, Ref::normalizeId($assignmentKey));
+                $plan = self::planPure(
+                    $spaceId,
+                    $assignmentKey,
+                    $existingId,
+                    $version->state,
+                    $expectedRevision,
+                    $input,
+                    static fn (): string => (string) Str::uuid(),
+                );
+                if ($plan['insert_assignment'] !== null) {
+                    $database->table('trf_assignments')->insert($plan['insert_assignment']);
                 }
 
-                $valid = $input['valid'];
-                unset($input['valid']);
                 $this->store->replaceSegments(
-                    $database, 'trf_assignment_revisions', $spaceId, $id, $expectedRevision,
-                    array_map(static fn ($value) => $value instanceof Ref ? $value->key() : $value, $input), $valid, $epoch, $recordedAt,
+                    $database,
+                    'trf_assignment_revisions',
+                    $spaceId,
+                    $plan['assignment_id'],
+                    $plan['expected_revision'],
+                    $plan['fields'],
+                    $plan['valid'],
+                    $epoch,
+                    $recordedAt,
                 );
 
-                return $id;
+                return $plan['assignment_id'];
             },
         );
+    }
+
+    /**
+     * Pure calculation of the assignment write plan from validated input.
+     * Accesses no database connection, system clock, container, or mutable global state.
+     *
+     * @param  array{valid: string, subject_ref: Ref, service_context: ?string, slot: string, plan_version_id: string,
+     *     priority: int, funding_mode: string, agreement_ref: ?Ref, agreement_revision: ?string, component_ref: ?Ref,
+     *     included_basis_ref: ?Ref, overage_basis_ref: ?Ref, payer_ref: ?Ref, evidence_ref: Ref}  $input
+     * @param  callable(): string  $nextId
+     * @return array{
+     *     assignment_id: string,
+     *     assignment_key: string,
+     *     insert_assignment: ?array{space_id: string, id: string, assignment_key: string},
+     *     valid: string,
+     *     fields: array<string, int|string|null>,
+     *     expected_revision: int,
+     *     command_result: array{result_ref: string, valid: string, plan_version_id: string},
+     * }
+     */
+    public static function planPure(
+        string $spaceId,
+        string $assignmentKey,
+        ?string $existingAssignmentId,
+        string $versionState,
+        int $expectedRevision,
+        array $input,
+        callable $nextId,
+    ): array {
+        if ($versionState !== PlanVersionState::Published->value) {
+            throw new CatalogRejection('version_unavailable');
+        }
+        $normalizedKey = Ref::normalizeId($assignmentKey);
+        if (trim($spaceId) === '' || $normalizedKey === '' || $expectedRevision < 0) {
+            throw new InvalidArgumentException('Assignment plan requires space, key and nonnegative expected revision.');
+        }
+
+        $id = $existingAssignmentId ?? $nextId();
+        $insertAssignment = $existingAssignmentId === null
+            ? ['space_id' => $spaceId, 'id' => $id, 'assignment_key' => $normalizedKey]
+            : null;
+        $valid = $input['valid'];
+        $fields = [];
+        foreach ($input as $field => $value) {
+            if ($field === 'valid') {
+                continue;
+            }
+            $fields[$field] = $value instanceof Ref ? $value->key() : $value;
+        }
+
+        return [
+            'assignment_id' => $id,
+            'assignment_key' => $normalizedKey,
+            'insert_assignment' => $insertAssignment,
+            'valid' => $valid,
+            'fields' => $fields,
+            'expected_revision' => $expectedRevision,
+            'command_result' => [
+                'result_ref' => $id,
+                'valid' => $valid,
+                'plan_version_id' => $input['plan_version_id'],
+            ],
+        ];
     }
 
     public function revoke(
