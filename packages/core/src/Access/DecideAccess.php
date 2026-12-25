@@ -19,6 +19,7 @@ use Tariffler\Core\Data\AuthorityProof;
 use Tariffler\Core\Data\CoverageCandidate;
 use Tariffler\Core\Data\CoverageDecision;
 use Tariffler\Core\Data\DecisionBatch;
+use Tariffler\Core\Data\PlanTermView;
 use Tariffler\Core\Data\SubjectRef;
 use Tariffler\Core\Database\CentralConnection;
 use Tariffler\Core\Enums\DecisionOutcome;
@@ -260,11 +261,25 @@ final readonly class DecideAccess
         return $this->evaluate($query, $policy, $candidate, $evidences, $historical);
     }
 
-    /** @param list<AuthorityEvidence> $evidences */
-    private function evaluate(AccessQuery $query, PolicyView $policy, CoverageCandidate $candidate, array $evidences, bool $historical): CoverageDecision
-    {
-        $term = $policy->term($candidate->planVersionId, $query->featureKey);
-        $versionDigest = $policy->versionDigest($candidate->planVersionId);
+    /**
+     * Pure, side-effect-free decision assembly from pre-resolved inputs.
+     * Accesses no database connection, system clock, container, or handler registry.
+     *
+     * @param  list<array<string, mixed>>  $overrides
+     * @param  list<AuthorityEvidence>  $evidences
+     */
+    public static function evaluatePure(
+        CoverageCandidate $candidate,
+        ?PlanTermView $term,
+        ?FeatureEvaluator $evaluator,
+        array $overrides,
+        ?string $serviceContext,
+        ?string $versionDigest,
+        int $knownEpoch,
+        array $evidences,
+        bool $historical,
+        bool $termRequiresContext = false,
+    ): CoverageDecision {
         if ($historical && $versionDigest === null) {
             return self::failure(DecisionReason::HistoryUnavailable);
         }
@@ -273,20 +288,14 @@ final readonly class DecideAccess
         $outcome = DecisionOutcome::Deny;
 
         if ($term !== null) {
-            if ($query->serviceContext === null && $policy->termRequiresContext($term)) {
-                return self::failure(DecisionReason::ContextRequired, $policy->knownEpoch);
+            if ($serviceContext === null && $termRequiresContext) {
+                return self::failure(DecisionReason::ContextRequired, $knownEpoch);
             }
-            try {
-                $evaluator = $this->handlers->resolve(FeatureEvaluator::class, $term->handlerId, $term->handlerVersion);
-            } catch (MissingExtensionException $exception) {
-                if (! $historical) {
-                    throw $exception;
-                }
-
+            if ($evaluator === null) {
                 return self::failure(DecisionReason::HistoryUnavailable);
             }
-            $evaluation = $evaluator->evaluate($term, $policy->overrides($query, $candidate, $term), [
-                'service_context' => $query->serviceContext,
+            $evaluation = $evaluator->evaluate($term, $overrides, [
+                'service_context' => $serviceContext,
             ]);
             if ($evaluation->ruleState === RuleState::Denied) {
                 $reason = DecisionReason::RuleDenied;
@@ -308,13 +317,56 @@ final readonly class DecideAccess
 
         return new CoverageDecision(
             $outcome, $reason, $candidate->planVersionId, $candidate->assignmentId, $candidate->assignmentRevisionId,
-            $term?->id, $evaluation?->ruleState, $evaluation?->limitMinor, $policy->knownEpoch, $term?->originVersionId,
+            $term?->id, $evaluation?->ruleState, $evaluation?->limitMinor, $knownEpoch, $term?->originVersionId,
             $candidate->fundingMode, $candidate->coverageSelector, $candidate->scopeRef,
             $candidate->includedFunding, $candidate->overageFunding, $candidate->payerRef, $evidences,
             metadata: $metadata,
             attributes: $attributes,
             meterPolicyRef: $term?->meterPolicyRef?->key(),
             coveragePath: $candidate->coveragePath,
+        );
+    }
+
+    /** @param list<AuthorityEvidence> $evidences */
+    private function evaluate(AccessQuery $query, PolicyView $policy, CoverageCandidate $candidate, array $evidences, bool $historical): CoverageDecision
+    {
+        $term = $policy->term($candidate->planVersionId, $query->featureKey);
+        $versionDigest = $policy->versionDigest($candidate->planVersionId);
+        if ($historical && $versionDigest === null) {
+            return self::failure(DecisionReason::HistoryUnavailable);
+        }
+
+        $termRequiresContext = false;
+        $overrides = [];
+        $evaluator = null;
+        if ($term !== null) {
+            $termRequiresContext = $policy->termRequiresContext($term);
+            if ($query->serviceContext === null && $termRequiresContext) {
+                return self::failure(DecisionReason::ContextRequired, $policy->knownEpoch);
+            }
+            $overrides = $policy->overrides($query, $candidate, $term);
+            try {
+                $evaluator = $this->handlers->resolve(FeatureEvaluator::class, $term->handlerId, $term->handlerVersion);
+            } catch (MissingExtensionException $exception) {
+                if (! $historical) {
+                    throw $exception;
+                }
+
+                return self::failure(DecisionReason::HistoryUnavailable);
+            }
+        }
+
+        return self::evaluatePure(
+            $candidate,
+            $term,
+            $evaluator,
+            $overrides,
+            $query->serviceContext,
+            $versionDigest,
+            $policy->knownEpoch,
+            $evidences,
+            $historical,
+            $termRequiresContext,
         );
     }
 
