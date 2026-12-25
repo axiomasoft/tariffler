@@ -9,6 +9,7 @@ use Packman\Plugins\Laravel\ExtensionRegistrar;
 use Packman\Schema\Contracts\Migration\SchemaSetProvider;
 use Tariffler\Quotas\Console\SweepReservationsCommand;
 use Tariffler\Quotas\Contracts\BillableFeed;
+use Tariffler\Quotas\Contracts\BillableFeedV2;
 use Tariffler\Quotas\Delivery\DatabaseBillableFeed;
 use Tariffler\Quotas\Storage\QuotaStore;
 use Tariffler\Quotas\Storage\StreamStore;
@@ -33,6 +34,7 @@ final class QuotasServiceProvider extends ServiceProvider
             $this->app->scoped($service);
         }
         $this->app->singleton(BillableFeed::class, DatabaseBillableFeed::class);
+        $this->app->singleton(BillableFeedV2::class, DatabaseBillableFeed::class);
     }
 
     public function boot(): void
