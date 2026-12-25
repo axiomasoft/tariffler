@@ -8,6 +8,7 @@ use DateTimeImmutable;
 use Illuminate\Database\PostgresConnection;
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Collection;
+use InvalidArgumentException;
 use LogicException;
 use stdClass;
 use Tariffler\Core\Data\AccessQuery;
@@ -15,6 +16,7 @@ use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\CoverageCandidate;
 use Tariffler\Core\Data\PlanTermView;
 use Tariffler\Core\Data\Ref;
+use Tariffler\Core\Enums\FundingMode;
 use Tariffler\Core\Enums\PlanVersionState;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Core\Storage\CommandJournal;
@@ -100,7 +102,7 @@ final class PolicyView
         $id = $query->space->externalId;
         $epoch = $query->knownEpoch
             ?? ($query->knownAt === null ? $currentEpoch : $catalog->epochAt($id, $query->knownAt, $database));
-        if ($epoch > $currentEpoch) {
+        if ($epoch > $currentEpoch || ($query->knownAt !== null && $query->knownAt > $now)) {
             return null;
         }
         $knownAt = $query->knownAt ?? $now;
@@ -257,5 +259,136 @@ final class PolicyView
             'value' => $row->value === null ? null : json_decode($row->value, true, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING),
             'id' => $row->id,
         ])->all());
+    }
+
+    /**
+     * Capture an autonomous, JSON-safe snapshot of all inputs needed to evaluate $query
+     * without retaining DB connections, builders, mutable rows, or clock references.
+     *
+     * @return array{
+     *     space_id: string,
+     *     beneficiary: string,
+     *     feature_key: string,
+     *     service_context: ?string,
+     *     effective_at: string,
+     *     known_at: string,
+     *     known_epoch: int,
+     *     captured_at: string,
+     *     requires_context: bool,
+     *     locally_blocked: bool,
+     *     assignments: list<array{
+     *         assignment_id: string,
+     *         assignment_revision_id: string,
+     *         plan_version_id: string,
+     *         terms_digest: ?string,
+     *         service_context: ?string,
+     *         priority: int,
+     *         funding_mode: string,
+     *         included_basis_ref: ?string,
+     *         overage_basis_ref: ?string,
+     *         payer_ref: ?string,
+     *         agreement_ref: ?string,
+     *         agreement_revision: ?string,
+     *         component_ref: ?string,
+     *         term: ?array{
+     *             id: string,
+     *             feature_key: string,
+     *             feature_id: string,
+     *             definition_version: int,
+     *             kind: string,
+     *             rule_state: string,
+     *             limit_minor: ?string,
+     *             override_policy: string,
+     *             origin_version_id: string,
+     *             handler_id: string,
+     *             handler_version: string,
+     *             schema_version: string,
+     *             params: array<string, mixed>,
+     *             meter_policy_ref: ?string,
+     *             requires_context: bool
+     *         },
+     *         overrides: list<array<string, mixed>>
+     *     }>
+     * }
+     */
+    public function capture(AccessQuery $query): array
+    {
+        if (Ref::normalizeId($query->space->externalId) !== Ref::normalizeId($this->spaceId)) {
+            throw new InvalidArgumentException('Access query space does not match policy snapshot space.');
+        }
+
+        $assignments = [];
+        foreach ($this->assignments($query) as $row) {
+            $term = $this->term($row->plan_version_id, $query->featureKey);
+            $termData = null;
+            $overrides = [];
+            if ($term !== null) {
+                $candidate = new CoverageCandidate(
+                    $term->id,
+                    $row->assignment_id,
+                    $row->id,
+                    $row->plan_version_id,
+                    'direct',
+                    $query->beneficiary,
+                    (int) $row->priority,
+                    0,
+                    (Ref::normalizeId($row->service_context) === $query->serviceContext ? 2 : 0) + 1,
+                    FundingMode::from($row->funding_mode),
+                    Ref::fromKey($row->included_basis_ref),
+                    Ref::fromKey($row->overage_basis_ref),
+                    Ref::fromKey($row->payer_ref),
+                );
+                $overrides = $this->overrides($query, $candidate, $term);
+                $termData = [
+                    'id' => $term->id,
+                    'feature_key' => $term->featureKey,
+                    'feature_id' => $term->featureId,
+                    'definition_version' => $term->definitionVersion,
+                    'kind' => $term->kind->value,
+                    'rule_state' => $term->ruleState->value,
+                    'limit_minor' => $term->limitMinor,
+                    'override_policy' => $term->overridePolicy->value,
+                    'origin_version_id' => $term->originVersionId,
+                    'handler_id' => $term->handlerId,
+                    'handler_version' => $term->handlerVersion,
+                    'schema_version' => $term->schemaVersion,
+                    'params' => $term->params,
+                    'meter_policy_ref' => $term->meterPolicyRef?->key(),
+                    'requires_context' => $this->termRequiresContext($term),
+                ];
+            }
+
+            $assignments[] = [
+                'assignment_id' => Ref::normalizeId($row->assignment_id),
+                'assignment_revision_id' => Ref::normalizeId($row->id),
+                'plan_version_id' => Ref::normalizeId($row->plan_version_id),
+                'terms_digest' => $this->versionDigest($row->plan_version_id),
+                'service_context' => Ref::normalizeId($row->service_context),
+                'priority' => (int) $row->priority,
+                'funding_mode' => $row->funding_mode,
+                'included_basis_ref' => $row->included_basis_ref,
+                'overage_basis_ref' => $row->overage_basis_ref,
+                'payer_ref' => $row->payer_ref,
+                'agreement_ref' => $row->agreement_ref,
+                'agreement_revision' => $row->agreement_revision,
+                'component_ref' => $row->component_ref,
+                'term' => $termData,
+                'overrides' => $overrides,
+            ];
+        }
+
+        return [
+            'space_id' => $this->spaceId,
+            'beneficiary' => $query->beneficiary->key(),
+            'feature_key' => $query->featureKey,
+            'service_context' => $query->serviceContext,
+            'effective_at' => CatalogStore::timestamp($this->effectiveAt),
+            'known_at' => CatalogStore::timestamp($this->knownAt),
+            'known_epoch' => $this->knownEpoch,
+            'captured_at' => CatalogStore::timestamp($this->now),
+            'requires_context' => $this->requiresContext($query),
+            'locally_blocked' => $this->locallyBlocked($query),
+            'assignments' => $assignments,
+        ];
     }
 }
