@@ -26,6 +26,7 @@ use Tariffler\Core\Enums\DecisionOutcome;
 use Tariffler\Core\Enums\FundingMode;
 use Tariffler\Core\Enums\RuleState;
 use Tariffler\Core\Enums\SnapshotProfile;
+use Tariffler\Core\Paritone\LegacyUuidBridge;
 use Tariffler\Core\Storage\CatalogStore;
 use Throwable;
 
@@ -512,6 +513,12 @@ final readonly class SignedSnapshotExporter
             verifyRevisionFundingMode: $verifyRevisionFundingMode,
         );
 
+        // Emit deterministic trf_rev_<ULID> on the wire for PostgreSQL UUID revision IDs
+        // (matching AxlicIssuer / LegacyUuidBridge bijection) without weakening the strict schema.
+        $wireRevisionId = Ref::isUuid($assignmentRevisionId)
+            ? LegacyUuidBridge::toPrefixedUlid('assignment_revision', $assignmentRevisionId)
+            : $assignmentRevisionId;
+
         $normalizedFeatures = self::normalizeFeatures($features);
         $normalizedQuotas = self::normalizeCommercialQuotas(
             $quotas,
@@ -537,7 +544,7 @@ final readonly class SignedSnapshotExporter
         ];
 
         $commercialExtras = [
-            'assignment_revision_id' => $assignmentRevisionId,
+            'assignment_revision_id' => $wireRevisionId,
             'funding_mode' => $fundingMode,
             'active_slots' => $activeSlots,
         ];
@@ -565,7 +572,7 @@ final readonly class SignedSnapshotExporter
             'schema' => self::ENVELOPE_SCHEMA,
             'space_id' => $spaceId,
             'subject' => $subjectPayload,
-            'assignment_revision_id' => $assignmentRevisionId,
+            'assignment_revision_id' => $wireRevisionId,
             'policy_epoch' => $policyEpoch,
             'funding_mode' => $fundingMode,
             'active_slots' => $activeSlots,
@@ -1849,6 +1856,9 @@ final readonly class SignedSnapshotExporter
     ): void {
         if (property_exists($revision, 'valid') && is_string($revision->valid) && trim($revision->valid) !== '') {
             $range = trim($revision->valid);
+            if (strtolower($range) === 'empty') {
+                throw new InvalidArgumentException("Assignment revision [$revisionId] has an empty validity range.");
+            }
             if (preg_match('/\A([\[(])([^,]*),([^\]\)]*)([\])])\z/', $range, $m) === 1) {
                 $lowerInc = $m[1] === '[';
                 $lowerRaw = trim($m[2], " \t\"");
@@ -1866,6 +1876,8 @@ final readonly class SignedSnapshotExporter
                         throw new InvalidArgumentException("Assignment revision [$revisionId] term expired before issuance boundary.");
                     }
                 }
+            } else {
+                throw new InvalidArgumentException("Assignment revision [$revisionId] has an unrecognized validity range [$range].");
             }
         }
 

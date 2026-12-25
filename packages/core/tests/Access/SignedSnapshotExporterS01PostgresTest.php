@@ -30,6 +30,7 @@ use Tariffler\Core\Enums\AuthorityHeadKind;
 use Tariffler\Core\Enums\CommandResultCode;
 use Tariffler\Core\Enums\FundingMode;
 use Tariffler\Core\Enums\RuleState;
+use Tariffler\Core\Paritone\LegacyUuidBridge;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Core\TarifflerServiceProvider;
 use Tariffler\Tests\Access\TestAuthorityVerifier;
@@ -192,7 +193,7 @@ final class SignedSnapshotExporterS01PostgresTest extends TestCase
         self::assertGreaterThan($epochA, $transitionedEpoch);
         self::assertTrue(SignedSnapshotExporter::verify($snapshot, $this->publicKey));
         self::assertSame($transitionedEpoch, $snapshot->payload['policy_epoch']);
-        self::assertSame($revB, $snapshot->payload['assignment_revision_id']);
+        self::assertSame(LegacyUuidBridge::toPrefixedUlid('assignment_revision', $revB), $snapshot->payload['assignment_revision_id']);
         self::assertSame('1', $snapshot->payload['features']['app:accounting']['limit_minor']);
         self::assertSame(1, $snapshot->payload['quotas']['max_concurrent_seats']);
         self::assertSame(1, $snapshot->payload['quotas']['seat_occupancy']['limit']);
@@ -229,7 +230,7 @@ final class SignedSnapshotExporterS01PostgresTest extends TestCase
         );
         self::assertTrue(SignedSnapshotExporter::verify($historicalA, $this->publicKey));
         self::assertSame($epochA, $historicalA->payload['policy_epoch']);
-        self::assertSame($revA, $historicalA->payload['assignment_revision_id']);
+        self::assertSame(LegacyUuidBridge::toPrefixedUlid('assignment_revision', $revA), $historicalA->payload['assignment_revision_id']);
         self::assertSame('2', $historicalA->payload['features']['app:accounting']['limit_minor']);
         self::assertSame(2, $historicalA->payload['quotas']['max_concurrent_seats']);
     }
@@ -308,7 +309,7 @@ final class SignedSnapshotExporterS01PostgresTest extends TestCase
         );
         self::assertTrue(SignedSnapshotExporter::verify($snapshotB, $this->publicKey));
         self::assertSame($epochB, $snapshotB->payload['policy_epoch']);
-        self::assertSame($revB, $snapshotB->payload['assignment_revision_id']);
+        self::assertSame(LegacyUuidBridge::toPrefixedUlid('assignment_revision', $revB), $snapshotB->payload['assignment_revision_id']);
         self::assertSame(1, $snapshotB->payload['quotas']['max_concurrent_seats']);
         self::assertSame('1', $snapshotB->payload['features']['app:accounting']['limit_minor']);
     }

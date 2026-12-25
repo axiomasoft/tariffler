@@ -34,6 +34,7 @@ use Tariffler\Core\Enums\CommandResultCode;
 use Tariffler\Core\Enums\FundingMode;
 use Tariffler\Core\Enums\RuleState;
 use Tariffler\Core\Enums\SnapshotProfile;
+use Tariffler\Core\Paritone\LegacyUuidBridge;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Core\TarifflerServiceProvider;
 use Tariffler\Quotas\Funding\GrantLedger;
@@ -275,6 +276,53 @@ final class SignedSnapshotExporterS04PostgresTest extends TestCase
             'Expired revision valid_to must be rejected.',
         );
 
+        $this->assertThrowsInvalid(
+            fn () => $exporter->exportCommercialSnapshot(
+                self::SPACE,
+                $this->subject,
+                $baseRevId,
+                1,
+                'direct',
+                ['app:accounting'],
+                $issuedAt,
+                $expiresAt,
+                $baseQuotas,
+                'svc-s04',
+                $this->secretKey,
+                activeRevisions: [
+                    (object) [
+                        'id' => $baseRevId,
+                        'funding_mode' => 'direct',
+                        'valid' => 'empty',
+                    ],
+                ],
+            ),
+            'Empty revision tstzrange must be rejected.',
+        );
+        $this->assertThrowsInvalid(
+            fn () => $exporter->exportCommercialSnapshot(
+                self::SPACE,
+                $this->subject,
+                $baseRevId,
+                1,
+                'direct',
+                ['app:accounting'],
+                $issuedAt,
+                $expiresAt,
+                $baseQuotas,
+                'svc-s04',
+                $this->secretKey,
+                activeRevisions: [
+                    (object) [
+                        'id' => $baseRevId,
+                        'funding_mode' => 'direct',
+                        'valid' => 'not-a-range',
+                    ],
+                ],
+            ),
+            'Unrecognized revision tstzrange must be rejected.',
+        );
+
         // Current boundary period (2026-12) succeeds and round-trips through CompatibleSnapshotReader.
         $valid = $exporter->exportCommercialSnapshot(
             self::SPACE,
@@ -477,8 +525,11 @@ final class SignedSnapshotExporterS04PostgresTest extends TestCase
         self::assertSame(2, $calls);
         self::assertNotNull($epochB);
         self::assertNotNull($revB);
+        $expectedRevB = LegacyUuidBridge::toPrefixedUlid('assignment_revision', $revB);
+        $expectedRevA = LegacyUuidBridge::toPrefixedUlid('assignment_revision', $revA);
         self::assertSame($epochB, $snapshotB->payload['policy_epoch']);
-        self::assertSame($revB, $snapshotB->payload['assignment_revision_id']);
+        self::assertSame($expectedRevB, $snapshotB->payload['assignment_revision_id']);
+        self::assertSame($revB, LegacyUuidBridge::toLegacyUuid('assignment_revision', $snapshotB->payload['assignment_revision_id']));
         self::assertSame(1, $snapshotB->payload['quotas']['max_concurrent_seats']);
         self::assertSame('1', $snapshotB->payload['features']['app:accounting']['limit_minor']);
         self::assertSame('5', $snapshotB->payload['quotas']['monthly_ai_credits_minor']);
@@ -508,7 +559,8 @@ final class SignedSnapshotExporterS04PostgresTest extends TestCase
             metadata: $meta,
         );
         self::assertSame($epochA, $snapshotA->payload['policy_epoch']);
-        self::assertSame($revA, $snapshotA->payload['assignment_revision_id']);
+        self::assertSame($expectedRevA, $snapshotA->payload['assignment_revision_id']);
+        self::assertSame($revA, LegacyUuidBridge::toLegacyUuid('assignment_revision', $snapshotA->payload['assignment_revision_id']));
         self::assertSame(2, $snapshotA->payload['quotas']['max_concurrent_seats']);
 
         // Verify both B (current) and A (historical) via CompatibleSnapshotReader AND legacy verify().
@@ -519,6 +571,8 @@ final class SignedSnapshotExporterS04PostgresTest extends TestCase
         $parsedA = CompatibleSnapshotReader::read($rawA, SnapshotProfile::TarifflerPhpExtendedV1, $keys);
         self::assertSame($rawB, $parsedB->rawBytes);
         self::assertSame($rawA, $parsedA->rawBytes);
+        self::assertSame($expectedRevB, $parsedB->assignmentRevisionId);
+        self::assertSame($expectedRevA, $parsedA->assignmentRevisionId);
         self::assertSame(1, $parsedB->quotas['max_concurrent_seats']);
         self::assertSame(2, $parsedA->quotas['max_concurrent_seats']);
         self::assertTrue(SignedSnapshotExporter::verify($snapshotB, $this->publicKey));
@@ -534,7 +588,8 @@ final class SignedSnapshotExporterS04PostgresTest extends TestCase
                 'snapshot_b_raw_sha256' => hash('sha256', $rawB),
                 'snapshot_b_expected' => [
                     'policy_epoch' => $epochB,
-                    'assignment_revision_id' => $revB,
+                    'assignment_revision_id' => $expectedRevB,
+                    'assignment_revision_uuid' => $revB,
                     'max_concurrent_seats' => 1,
                     'active_slots' => ['app:accounting'],
                     'product_code' => 'aifina',
@@ -545,7 +600,8 @@ final class SignedSnapshotExporterS04PostgresTest extends TestCase
                 'snapshot_a_historical_raw_sha256' => hash('sha256', $rawA),
                 'snapshot_a_expected' => [
                     'policy_epoch' => $epochA,
-                    'assignment_revision_id' => $revA,
+                    'assignment_revision_id' => $expectedRevA,
+                    'assignment_revision_uuid' => $revA,
                     'max_concurrent_seats' => 2,
                     'active_slots' => ['app:accounting'],
                 ],
