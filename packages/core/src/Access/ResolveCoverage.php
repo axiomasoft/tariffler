@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace Tariffler\Core\Access;
 
+use DateTimeZone;
 use Packman\Plugins\Contracts\Contributions\Extensions;
 use stdClass;
 use Tariffler\Core\Contracts\CoverageContributor;
 use Tariffler\Core\Data\AccessQuery;
+use Tariffler\Core\Data\AuthorityEvidence;
 use Tariffler\Core\Data\AuthorityProof;
 use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\CoverageCandidate;
@@ -64,72 +66,154 @@ final readonly class ResolveCoverage
         );
     }
 
-    /** @param list<CoverageCandidate> $candidates */
-    private function select(array $candidates, PolicyView $policy, string $featureKey, ?CoverageTrace $trace): CoverageCandidate|DecisionReason|null
-    {
-        $unresolvedChain = $policy->hasUnresolvedCoverageChain();
-        if ($candidates === []) {
-            return $unresolvedChain ? DecisionReason::UnresolvedChain : null;
+    /**
+     * Pure deterministic selection from an already-materialized candidate list.
+     * Does not mutate the input array, access storage, the container, or the system clock.
+     *
+     * @param  list<CoverageCandidate>  $candidates
+     * @param  array<string, ?string>  $termIdsByVersion  Normalized planVersionId => pinned term ID.
+     * @return array{
+     *     winner: ?CoverageCandidate,
+     *     reason: ?DecisionReason,
+     *     dispositions: list<array{candidate: CoverageCandidate, disposition: string}>,
+     *     eligible_count: int
+     * }
+     */
+    public static function selectPure(
+        array $candidates,
+        bool $unresolvedChain = false,
+        array $termIdsByVersion = [],
+    ): array {
+        $ordered = $candidates;
+        if ($ordered === []) {
+            return [
+                'winner' => null,
+                'reason' => $unresolvedChain ? DecisionReason::UnresolvedChain : null,
+                'dispositions' => [],
+                'eligible_count' => 0,
+            ];
         }
 
-        usort($candidates, fn (CoverageCandidate $a, CoverageCandidate $b): int => $this->rank($a) <=> $this->rank($b));
-        $winner = $candidates[0];
-        $rank = $this->rank($winner);
-        $evidences = $winner->evidences;
-        $agreement = null;
-        $failure = $unresolvedChain && $winner->fundingMode === FundingMode::Delegated ? DecisionReason::UnresolvedChain : null;
+        usort($ordered, static fn (CoverageCandidate $a, CoverageCandidate $b): int => [
+            self::rankOf($a),
+            self::agreementKey($a, $termIdsByVersion),
+            $a->assignmentId,
+            $a->assignmentRevisionId,
+            $a->coverageSelector,
+        ] <=> [
+            self::rankOf($b),
+            self::agreementKey($b, $termIdsByVersion),
+            $b->assignmentId,
+            $b->assignmentRevisionId,
+            $b->coverageSelector,
+        ]);
+
+        $winner = $ordered[0];
+        $rank = self::rankOf($winner);
+        $agreement = self::agreementKey($winner, $termIdsByVersion);
+        $mergedEvidences = $winner->evidences;
+        $failure = $unresolvedChain && $winner->fundingMode === FundingMode::Delegated
+            ? DecisionReason::UnresolvedChain
+            : null;
+
         if ($failure === null) {
-            foreach (array_slice($candidates, 1) as $candidate) {
-                if ($this->rank($candidate) !== $rank) {
+            foreach (array_slice($ordered, 1) as $candidate) {
+                if (self::rankOf($candidate) !== $rank) {
                     break;
                 }
-                $agreement ??= $this->agreement($winner, $policy, $featureKey);
-                if ($this->agreement($candidate, $policy, $featureKey) !== $agreement) {
+                if (self::agreementKey($candidate, $termIdsByVersion) !== $agreement) {
                     $failure = DecisionReason::AmbiguousCoverage;
                     break;
                 }
-                array_push($evidences, ...$candidate->evidences);
+                array_push($mergedEvidences, ...$candidate->evidences);
             }
         }
 
-        if ($trace !== null) {
-            foreach ($candidates as $index => $candidate) {
-                $trace->record($candidate, match (true) {
-                    $this->rank($candidate) !== $rank => 'lower_rank',
+        $dispositions = [];
+        foreach ($ordered as $index => $candidate) {
+            $dispositions[] = [
+                'candidate' => $candidate,
+                'disposition' => match (true) {
+                    self::rankOf($candidate) !== $rank => 'lower_rank',
                     $failure !== null => $failure->value,
                     $index === 0 => 'selected',
                     default => 'equivalent',
-                });
+                },
+            ];
+        }
+
+        if ($failure !== null) {
+            return [
+                'winner' => null,
+                'reason' => $failure,
+                'dispositions' => $dispositions,
+                'eligible_count' => count($ordered),
+            ];
+        }
+
+        $uniqueEvidences = self::deduplicateEvidences($mergedEvidences);
+        if ($uniqueEvidences !== $winner->evidences) {
+            $winner = new CoverageCandidate(
+                $winner->ruleRef, $winner->assignmentId, $winner->assignmentRevisionId, $winner->planVersionId,
+                $winner->coverageSelector, $winner->scopeRef, $winner->priority, $winner->pathLength, $winner->specificity,
+                $winner->fundingMode, $winner->includedFunding, $winner->overageFunding, $winner->payerRef,
+                $winner->conditions, $uniqueEvidences, $winner->coveragePath,
+            );
+        }
+
+        return [
+            'winner' => $winner,
+            'reason' => null,
+            'dispositions' => $dispositions,
+            'eligible_count' => count($ordered),
+        ];
+    }
+
+    /** @param list<CoverageCandidate> $candidates */
+    private function select(array $candidates, PolicyView $policy, string $featureKey, ?CoverageTrace $trace): CoverageCandidate|DecisionReason|null
+    {
+        $termIdsByVersion = [];
+        if (count($candidates) > 1) {
+            $bestRank = null;
+            foreach ($candidates as $candidate) {
+                $rank = self::rankOf($candidate);
+                if ($bestRank === null || $rank < $bestRank) {
+                    $bestRank = $rank;
+                }
+            }
+            foreach ($candidates as $candidate) {
+                if (self::rankOf($candidate) === $bestRank && $candidate->fundingMode === FundingMode::Delegated) {
+                    $versionId = $candidate->planVersionId;
+                    if (! array_key_exists($versionId, $termIdsByVersion)) {
+                        $termIdsByVersion[$versionId] = $policy->term($versionId, $featureKey)?->id;
+                    }
+                }
             }
         }
-        if ($failure !== null) {
-            return $failure;
+
+        $result = self::selectPure($candidates, $policy->hasUnresolvedCoverageChain(), $termIdsByVersion);
+        if ($trace !== null) {
+            foreach ($result['dispositions'] as $entry) {
+                $trace->record($entry['candidate'], $entry['disposition']);
+            }
         }
 
-        if ($evidences === $winner->evidences) {
-            return $winner;
-        }
-
-        return new CoverageCandidate(
-            $winner->ruleRef, $winner->assignmentId, $winner->assignmentRevisionId, $winner->planVersionId,
-            $winner->coverageSelector, $winner->scopeRef, $winner->priority, $winner->pathLength, $winner->specificity,
-            $winner->fundingMode, $winner->includedFunding, $winner->overageFunding, $winner->payerRef,
-            $winner->conditions, $evidences, $winner->coveragePath,
-        );
+        return $result['reason'] ?? $result['winner'];
     }
 
     /** @return array{int, int, int, int} */
-    private function rank(CoverageCandidate $candidate): array
+    private static function rankOf(CoverageCandidate $candidate): array
     {
         return [$candidate->fundingMode === FundingMode::Delegated ? 1 : 0, $candidate->pathLength, -$candidate->specificity, $candidate->priority];
     }
 
-    private function agreement(CoverageCandidate $candidate, PolicyView $policy, string $featureKey): string
+    /** @param array<string, ?string> $termIdsByVersion */
+    private static function agreementKey(CoverageCandidate $candidate, array $termIdsByVersion): string
     {
         if ($candidate->fundingMode === FundingMode::Delegated) {
             return CanonicalJson::encode([
                 $candidate->assignmentId, $candidate->includedFunding, $candidate->overageFunding, $candidate->payerRef,
-                $policy->term($candidate->planVersionId, $featureKey)?->id,
+                $termIdsByVersion[$candidate->planVersionId] ?? null,
             ]);
         }
 
@@ -138,5 +222,33 @@ final readonly class ResolveCoverage
             $candidate->coverageSelector, $candidate->scopeRef, $candidate->fundingMode->value, $candidate->includedFunding,
             $candidate->overageFunding, $candidate->payerRef, (object) $candidate->conditions,
         ]);
+    }
+
+    /**
+     * @param  list<AuthorityEvidence>  $evidences
+     * @return list<AuthorityEvidence>
+     */
+    private static function deduplicateEvidences(array $evidences): array
+    {
+        $utc = new DateTimeZone('UTC');
+        $byKey = [];
+        foreach ($evidences as $evidence) {
+            $key = CanonicalJson::encode([
+                $evidence->authorityRef->key(),
+                $evidence->streamScopeRef->key(),
+                $evidence->subjectScopeRef->key(),
+                $evidence->expectedEpoch,
+                $evidence->minimumSourceSeq,
+                $evidence->checkedAt->setTimezone($utc)->format('Y-m-d\TH:i:s.u\Z'),
+                $evidence->validUntil->setTimezone($utc)->format('Y-m-d\TH:i:s.u\Z'),
+                $evidence->scope,
+                $evidence->outcome->value,
+                $evidence->digest,
+            ]);
+            $byKey[$key] ??= $evidence;
+        }
+        ksort($byKey);
+
+        return array_values($byKey);
     }
 }
