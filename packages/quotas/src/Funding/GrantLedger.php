@@ -81,33 +81,45 @@ final readonly class GrantLedger
         $space = $proof->spaceId;
         $pool = $balance->pool_id;
         $grants = $this->store->query($db, 'trf_grants', $space);
-        if ($input['replaced_grant_id'] !== null) {
-            if ($this->store->lockGrant($db, $space, $pool, $input['replaced_grant_id']) === null) {
-                return self::reject('replacement_grant_pool_mismatch');
-            }
-            /** @var string|null $replacement */
-            $replacement = (clone $grants)->where('replaced_grant_id', $input['replaced_grant_id'])
-                ->where('amendment_ref', $input['amendment_ref'])->value('id');
-            if ($replacement !== null) {
-                return new CommandEffect(ref: $replacement);
-            }
-        }
-
         $occurrenceKey = CanonicalJson::commandDigest([
             'pool_id' => $pool, 'beneficiary_ref' => $input['beneficiary_ref'], 'occurrence' => $input['occurrence'],
             'replaced_grant_id' => $input['replaced_grant_id'], 'amendment_ref' => $input['amendment_ref'],
         ]);
+        $existingGrants = [];
+        if ($input['replaced_grant_id'] !== null) {
+            $original = $this->store->lockGrant($db, $space, $pool, $input['replaced_grant_id']);
+            if ($original !== null) {
+                $existingGrants[] = ['id' => $original->id, 'pool_id' => $original->pool_id];
+                /** @var string|null $replacement */
+                $replacement = (clone $grants)->where('replaced_grant_id', $input['replaced_grant_id'])
+                    ->where('amendment_ref', $input['amendment_ref'])->value('id');
+                if ($replacement !== null) {
+                    $existingGrants[] = [
+                        'id' => $replacement, 'pool_id' => $pool,
+                        'replaced_grant_id' => $input['replaced_grant_id'], 'amendment_ref' => $input['amendment_ref'],
+                    ];
+                }
+            }
+        }
         /** @var string|null $existing */
         $existing = $grants->where('occurrence_key', $occurrenceKey)->value('id');
         if ($existing !== null) {
-            return new CommandEffect(ref: $existing);
+            $existingGrants[] = ['id' => $existing, 'pool_id' => $pool, 'occurrence_key' => $occurrenceKey];
         }
 
         $quantity = $input['initial_minor'];
-        $total = bcadd($balance->granted ?? throw new LogicException('A finite balance needs a granted quantity.'), $quantity, 0);
-        if (strlen($total) > 38) {
-            return self::reject('quantity_overflow');
+        $poolGranted = $balance->granted ?? throw new LogicException('A finite balance needs a granted quantity.');
+        $replacementPlan = GrantTransferPlanner::planReplacement(
+            $pool, $poolGranted, $input['beneficiary_ref'], $input['occurrence'], $quantity,
+            $input['replaced_grant_id'], $input['amendment_ref'], $existingGrants,
+        );
+        if (! $replacementPlan['ok']) {
+            return self::reject($replacementPlan['reason'] ?? 'quantity_overflow');
         }
+        if ($replacementPlan['replayed'] && $replacementPlan['grant_id'] !== null) {
+            return new CommandEffect(ref: $replacementPlan['grant_id']);
+        }
+        $total = $replacementPlan['pool_granted_after'] ?? throw new LogicException('Missing updated pool balance.');
         $id = (string) Str::uuid();
         $row = $input;
         unset($row['occurrence']);
@@ -559,65 +571,75 @@ final readonly class GrantLedger
         $space = $proof->spaceId;
         $donor = $from->pool_id;
         $recipient = $to->pool_id;
+        $donorGranted = $from->granted ?? throw new LogicException('Missing donor grant balance.');
+        $recipientGranted = $to->granted ?? throw new LogicException('Missing recipient grant balance.');
         $available = $this->store->activeGrants($db, $space, $donor, $at, lock: true, onlyIds: $sourceGrantIds);
-        if ($sourceGrantIds !== [] && count($sourceGrantIds) !== count($available)) {
-            return self::reject('source_grant_unavailable');
+        $grantInputs = [];
+        foreach ($available as $index => $grant) {
+            $grantInputs[] = [
+                'id' => $grant->id,
+                'pool_id' => $grant->pool_id,
+                'granted' => $grant->granted,
+                'held' => $grant->held,
+                'used' => $grant->used,
+                'expired' => $grant->expired,
+                'frozen' => $grant->frozen ?? '0',
+                'priority' => $grant->priority,
+                'starts_at' => $grant->starts_at,
+                'expires_at' => $grant->expires_at,
+                'voided_at' => $grant->voided_at,
+                // Preserve exact DB ordering tie-break when created_at is absent on legacy rows.
+                'created_at' => property_exists($grant, 'created_at') && is_string($grant->created_at)
+                    ? $grant->created_at
+                    : sprintf('1970-01-01T%02d:%02d:%02dZ', intdiv($index, 3600) % 24, intdiv($index, 60) % 60, $index % 60),
+                'beneficiary_ref' => $grant->beneficiary_ref,
+                'agreement_revision' => $grant->agreement_revision,
+                'schedule_ref' => $grant->schedule_ref,
+                'funding_evidence' => $grant->funding_evidence,
+            ];
         }
-        $left = $quantity;
-        $parts = [];
-        foreach ($available as $grant) {
-            $take = MinorUnits::min($left, QuotaStore::free($grant));
-            if ($take !== '0') {
-                $parts[] = [$grant, $take];
-                $left = bcsub($left, $take, 0);
-            }
-            if ($left === '0') {
-                break;
-            }
-        }
-        if ($left !== '0') {
-            return self::reject('insufficient_grants');
-        }
-        $donorTotal = bcsub($from->granted ?? throw new LogicException('Missing donor grant balance.'), $quantity, 0);
-        $recipientTotal = bcadd($to->granted ?? throw new LogicException('Missing recipient grant balance.'), $quantity, 0);
-        if (strlen($recipientTotal) > 38) {
-            return self::reject('quantity_overflow');
-        }
-
         $operation = CanonicalJson::commandDigest(['source' => $proof->source, 'kind' => self::TRANSFER_GRANT, 'operation' => $proof->operationKey]);
-        $effective = CatalogStore::timestamp($at);
-        $recorded = CatalogStore::timestamp(CommandJournal::now($db));
-        $newGrants = [];
-        $movements = [];
-        $result = [];
-        foreach ($parts as [$grant, $take]) {
-            $id = (string) Str::uuid();
-            $pair = CanonicalJson::commandDigest(['transfer' => $operation, 'source_grant' => $grant->id]);
-            $newGrants[] = [
-                'space_id' => $space, 'id' => $id, 'pool_id' => $recipient, 'occurrence_key' => 'transfer:'.$pair,
-                'beneficiary_ref' => $beneficiary, 'agreement_revision' => $grant->agreement_revision,
-                'schedule_ref' => $grant->schedule_ref, 'funding_evidence' => $grant->funding_evidence,
-                'initial_minor' => $take, 'granted' => $take, 'priority' => $grant->priority,
-                'starts_at' => $effective, 'expires_at' => $grant->expires_at, 'created_at' => $recorded,
-            ];
-            $base = ['space_id' => $space, 'transfer_ref' => $pair, 'source_ref' => $proof->source->key(), 'effective_at' => $effective];
-            $movements[] = $base + [
-                'effect_key' => 'transfer_out:'.$pair, 'kind' => 'transfer_out', 'pool_id' => $donor,
-                'grant_id' => $grant->id, 'delta_granted' => bcsub('0', $take, 0),
-            ];
-            $movements[] = $base + [
-                'effect_key' => 'transfer_in:'.$pair, 'kind' => 'transfer_in', 'pool_id' => $recipient,
-                'grant_id' => $id, 'delta_granted' => $take,
-            ];
-            $this->store->query($db, 'trf_grants', $space)->where('id', $grant->id)
-                ->update(['granted' => bcsub($grant->granted, $take, 0)]);
-            $result[] = ['source_grant_id' => $grant->id, 'grant_id' => $id, 'quantity' => $take, 'transfer_ref' => $pair];
+        $plan = GrantTransferPlanner::planTransfer(
+            donorPoolId: $donor,
+            recipientPoolId: $recipient,
+            donorPoolMeterId: $from->meter_id,
+            recipientPoolMeterId: $to->meter_id,
+            donorPoolMode: $from->mode,
+            recipientPoolMode: $to->mode,
+            donorPoolGranted: $donorGranted,
+            recipientPoolGranted: $recipientGranted,
+            grants: $grantInputs,
+            quantity: $quantity,
+            at: $at,
+            beneficiary: $beneficiary,
+            transferOperation: $operation,
+            sourceGrantIds: $sourceGrantIds,
+            spaceId: $space,
+            sourceRef: $proof->source->key(),
+            recordedAt: CommandJournal::now($db),
+            idGenerator: static fn (string $pair): string => (string) Str::uuid(),
+        );
+        if (! $plan['ok']) {
+            return self::reject($plan['reason'] ?? 'insufficient_grants');
         }
-        $this->store->insert($db, 'trf_grants', $newGrants);
-        $this->store->insert($db, 'trf_movements', $movements);
+        foreach ($plan['donor_updates'] as $update) {
+            $this->store->query($db, 'trf_grants', $space)->where('id', $update['grant_id'])
+                ->update(['granted' => $update['granted_after']]);
+        }
+        $this->store->insert($db, 'trf_grants', $plan['recipient_grants']);
+        $this->store->insert($db, 'trf_movements', $plan['movements']);
         $balances = $this->store->query($db, 'trf_pool_balances', $space);
-        (clone $balances)->where('pool_id', $donor)->update(['granted' => $donorTotal]);
-        $balances->where('pool_id', $recipient)->update(['granted' => $recipientTotal]);
+        (clone $balances)->where('pool_id', $donor)->update(['granted' => $plan['donor_pool_granted_after']]);
+        $balances->where('pool_id', $recipient)->update(['granted' => $plan['recipient_pool_granted_after']]);
+        $result = array_map(
+            static fn (array $part): array => [
+                'source_grant_id' => $part['source_grant_id'],
+                'grant_id' => $part['grant_id'],
+                'quantity' => $part['quantity'],
+                'transfer_ref' => $part['transfer_ref'],
+            ],
+            $plan['parts'],
+        );
 
         return new CommandEffect(ref: $operation, body: ['parts' => $result]);
     }
