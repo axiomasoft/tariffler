@@ -142,7 +142,7 @@ final readonly class SettleUsage
         if (! in_array($row->state, [ReservationState::Dispatching->value, ReservationState::PendingReconciliation->value], true)) {
             return UsageStore::reject('stale');
         }
-        if (count($windows) !== count($snapshot->windows)) {
+        if (! SettlePlanner::sameWindowSet($windows, $snapshot->windows)) {
             return UsageStore::reject('stream_window_unavailable');
         }
 
