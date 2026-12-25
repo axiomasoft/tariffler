@@ -1,0 +1,362 @@
+{
+    "contract_version": "tariffler.billable-feed.v2",
+    "backward_compatible_with": "BillableFeed@1.0",
+    "max_page_limit": 100,
+    "scope": {
+        "space_id": "00000000-0000-4000-8000-000000000010",
+        "recipient_ref": "flex-central-inst-1",
+        "seller_ref": "{\"external_id\":\"acme\",\"namespace\":\"test\",\"type\":\"seller\"}",
+        "environment": "production",
+        "billium_source_ref": "{\"external_id\":\"billium-usage\",\"namespace\":\"test\",\"type\":\"source\"}",
+        "scope_digest": "a2006fc7bf1aebed9ba742de70978c5c1ba80698f08be418b60cb8507c6862cb"
+    },
+    "foreign_scope": {
+        "space_id": "00000000-0000-4000-8000-000000000010",
+        "recipient_ref": "flex-central-inst-2",
+        "seller_ref": "{\"external_id\":\"acme\",\"namespace\":\"test\",\"type\":\"seller\"}",
+        "environment": "production",
+        "billium_source_ref": "{\"external_id\":\"billium-usage\",\"namespace\":\"test\",\"type\":\"source\"}",
+        "scope_digest": "89b084853c6b7a8377db7324827900a54d3ec676b12d8f25832bda32c931d9c1"
+    },
+    "lines": [
+        {
+            "outbox_id": "00000000-0000-4000-8000-000000000101",
+            "out_seq": "1",
+            "line_key": "7f0140c20af4fcf6a638b0bb329f9132f669acd0e28d355c50ca4d26e2037e3e",
+            "source_ref": "{\"external_id\":\"worker\",\"namespace\":\"test\",\"type\":\"source\"}",
+            "fact_id": "7f0140c20af4fcf6a638b0bb329f9132f669acd0e28d355c50ca4d26e2037e3e",
+            "export_revision": "1",
+            "mapping_ref": "mapping:M1-v1",
+            "quantity": "100",
+            "payload": "{\"export_revision\":\"1\",\"fact_id\":\"7f0140c20af4fcf6a638b0bb329f9132f669acd0e28d355c50ca4d26e2037e3e\",\"line_key\":\"7f0140c20af4fcf6a638b0bb329f9132f669acd0e28d355c50ca4d26e2037e3e\",\"mapping_ref\":\"mapping:M1-v1\",\"out_seq\":\"1\",\"quantity\":\"100\",\"schema\":\"tariffler.billable-line.v1\",\"space\":\"00000000-0000-4000-8000-000000000010\",\"unit\":\"token\",\"window_id\":\"00000000-0000-4000-8000-000000000001\"}",
+            "digest": "61ea1e886656855fcf4f88f6ebde69e39d0b41ff9e102db4417d263b4163558d"
+        },
+        {
+            "outbox_id": "00000000-0000-4000-8000-000000000102",
+            "out_seq": "2",
+            "line_key": "e423bdc6ae6c3e727b7b9fd4f8eb8f683d74e029fdd4e5edd941d4110d77a3f0",
+            "source_ref": "{\"external_id\":\"worker\",\"namespace\":\"test\",\"type\":\"source\"}",
+            "fact_id": "e423bdc6ae6c3e727b7b9fd4f8eb8f683d74e029fdd4e5edd941d4110d77a3f0",
+            "export_revision": "1",
+            "mapping_ref": "mapping:M1-v1",
+            "quantity": "200",
+            "payload": "{\"export_revision\":\"1\",\"fact_id\":\"e423bdc6ae6c3e727b7b9fd4f8eb8f683d74e029fdd4e5edd941d4110d77a3f0\",\"line_key\":\"e423bdc6ae6c3e727b7b9fd4f8eb8f683d74e029fdd4e5edd941d4110d77a3f0\",\"mapping_ref\":\"mapping:M1-v1\",\"out_seq\":\"2\",\"quantity\":\"200\",\"schema\":\"tariffler.billable-line.v1\",\"space\":\"00000000-0000-4000-8000-000000000010\",\"unit\":\"token\",\"window_id\":\"00000000-0000-4000-8000-000000000001\"}",
+            "digest": "9d78a7fa73d91d0e66dbabbcc8422bd8b55f8d66f7aa9f0c709baf24a550545b"
+        },
+        {
+            "outbox_id": "00000000-0000-4000-8000-000000000103",
+            "out_seq": "3",
+            "line_key": "d08177783fe3a1fb48e3b467533e13b09a612bf3a0e064614c77100a67193420",
+            "source_ref": "{\"external_id\":\"worker\",\"namespace\":\"test\",\"type\":\"source\"}",
+            "fact_id": "d08177783fe3a1fb48e3b467533e13b09a612bf3a0e064614c77100a67193420",
+            "export_revision": "1",
+            "mapping_ref": "mapping:M1-v1",
+            "quantity": "300",
+            "payload": "{\"export_revision\":\"1\",\"fact_id\":\"d08177783fe3a1fb48e3b467533e13b09a612bf3a0e064614c77100a67193420\",\"line_key\":\"d08177783fe3a1fb48e3b467533e13b09a612bf3a0e064614c77100a67193420\",\"mapping_ref\":\"mapping:M1-v1\",\"out_seq\":\"3\",\"quantity\":\"300\",\"schema\":\"tariffler.billable-line.v1\",\"space\":\"00000000-0000-4000-8000-000000000010\",\"unit\":\"token\",\"window_id\":\"00000000-0000-4000-8000-000000000001\"}",
+            "digest": "1bff7eed6fe31e910e23d6729f8bc4b43a439923c229037e8fcf81ad501bd655"
+        },
+        {
+            "outbox_id": "00000000-0000-4000-8000-000000000104",
+            "out_seq": "4",
+            "line_key": "058e9857d182b7091fc61e039626c339c5dc1f8146411ff5a673e34e53723e57",
+            "source_ref": "{\"external_id\":\"worker\",\"namespace\":\"test\",\"type\":\"source\"}",
+            "fact_id": "058e9857d182b7091fc61e039626c339c5dc1f8146411ff5a673e34e53723e57",
+            "export_revision": "1",
+            "mapping_ref": "mapping:M1-v1",
+            "quantity": "50",
+            "payload": "{\"export_revision\":\"1\",\"fact_id\":\"058e9857d182b7091fc61e039626c339c5dc1f8146411ff5a673e34e53723e57\",\"line_key\":\"058e9857d182b7091fc61e039626c339c5dc1f8146411ff5a673e34e53723e57\",\"mapping_ref\":\"mapping:M1-v1\",\"out_seq\":\"4\",\"quantity\":\"50\",\"schema\":\"tariffler.billable-line.v1\",\"space\":\"00000000-0000-4000-8000-000000000010\",\"unit\":\"token\",\"window_id\":\"00000000-0000-4000-8000-000000000001\"}",
+            "digest": "97714b88406c433b3a5790f6f648f2750c6c92f18db7c281834599a212f0aead"
+        }
+    ],
+    "cases": {
+        "empty_window": {
+            "boundary": {
+                "contract_version": "tariffler.billable-feed.v2",
+                "scope_digest": "a2006fc7bf1aebed9ba742de70978c5c1ba80698f08be418b60cb8507c6862cb",
+                "space_id": "00000000-0000-4000-8000-000000000010",
+                "window_id": "00000000-0000-4000-8000-0000000000a2",
+                "export_partition": "M1",
+                "period_ref": "2026-10",
+                "starts_at": "2026-11-01T00:00:00.000000Z",
+                "ends_at": "2026-12-01T00:00:00.000000Z",
+                "seller_ref": "{\"external_id\":\"acme\",\"namespace\":\"test\",\"type\":\"seller\"}",
+                "environment": "production",
+                "billium_source_ref": "{\"external_id\":\"billium-usage\",\"namespace\":\"test\",\"type\":\"source\"}",
+                "status": "open",
+                "generation": 0,
+                "out_through": "0"
+            },
+            "position": {
+                "window_id": "00000000-0000-4000-8000-0000000000a2",
+                "scope_digest": "a2006fc7bf1aebed9ba742de70978c5c1ba80698f08be418b60cb8507c6862cb",
+                "out_through": "0",
+                "confirmed_through": "0",
+                "status": "continuous",
+                "first_gap_seq": null,
+                "blocks_seal": false,
+                "reason": null
+            },
+            "page": {
+                "window_id": "00000000-0000-4000-8000-0000000000a2",
+                "out_through": "0",
+                "requested_after": "0",
+                "next_cursor": "0",
+                "has_more": false,
+                "gap_at_seq": null,
+                "lines": []
+            }
+        },
+        "full_page_then_next": {
+            "boundary": {
+                "contract_version": "tariffler.billable-feed.v2",
+                "scope_digest": "a2006fc7bf1aebed9ba742de70978c5c1ba80698f08be418b60cb8507c6862cb",
+                "space_id": "00000000-0000-4000-8000-000000000010",
+                "window_id": "00000000-0000-4000-8000-000000000001",
+                "export_partition": "M1",
+                "period_ref": "2026-11",
+                "starts_at": "2026-11-01T00:00:00.000000Z",
+                "ends_at": "2026-12-01T00:00:00.000000Z",
+                "seller_ref": "{\"external_id\":\"acme\",\"namespace\":\"test\",\"type\":\"seller\"}",
+                "environment": "production",
+                "billium_source_ref": "{\"external_id\":\"billium-usage\",\"namespace\":\"test\",\"type\":\"source\"}",
+                "status": "open",
+                "generation": 0,
+                "out_through": "3"
+            },
+            "limit": 2,
+            "page_1": {
+                "window_id": "00000000-0000-4000-8000-000000000001",
+                "out_through": "3",
+                "requested_after": "0",
+                "next_cursor": "2",
+                "has_more": true,
+                "gap_at_seq": null,
+                "lines": [
+                    {
+                        "outbox_id": "00000000-0000-4000-8000-000000000101",
+                        "out_seq": "1",
+                        "line_key": "7f0140c20af4fcf6a638b0bb329f9132f669acd0e28d355c50ca4d26e2037e3e",
+                        "export_revision": "1",
+                        "quantity": "100",
+                        "mapping_ref": "mapping:M1-v1",
+                        "digest": "61ea1e886656855fcf4f88f6ebde69e39d0b41ff9e102db4417d263b4163558d"
+                    },
+                    {
+                        "outbox_id": "00000000-0000-4000-8000-000000000102",
+                        "out_seq": "2",
+                        "line_key": "e423bdc6ae6c3e727b7b9fd4f8eb8f683d74e029fdd4e5edd941d4110d77a3f0",
+                        "export_revision": "1",
+                        "quantity": "200",
+                        "mapping_ref": "mapping:M1-v1",
+                        "digest": "9d78a7fa73d91d0e66dbabbcc8422bd8b55f8d66f7aa9f0c709baf24a550545b"
+                    }
+                ]
+            },
+            "page_2": {
+                "window_id": "00000000-0000-4000-8000-000000000001",
+                "out_through": "3",
+                "requested_after": "2",
+                "next_cursor": "3",
+                "has_more": false,
+                "gap_at_seq": null,
+                "lines": [
+                    {
+                        "outbox_id": "00000000-0000-4000-8000-000000000103",
+                        "out_seq": "3",
+                        "line_key": "d08177783fe3a1fb48e3b467533e13b09a612bf3a0e064614c77100a67193420",
+                        "export_revision": "1",
+                        "quantity": "300",
+                        "mapping_ref": "mapping:M1-v1",
+                        "digest": "1bff7eed6fe31e910e23d6729f8bc4b43a439923c229037e8fcf81ad501bd655"
+                    }
+                ]
+            }
+        },
+        "z7_missing_receipt_with_concurrent_row_4": {
+            "boundary": {
+                "contract_version": "tariffler.billable-feed.v2",
+                "scope_digest": "a2006fc7bf1aebed9ba742de70978c5c1ba80698f08be418b60cb8507c6862cb",
+                "space_id": "00000000-0000-4000-8000-000000000010",
+                "window_id": "00000000-0000-4000-8000-000000000001",
+                "export_partition": "M1",
+                "period_ref": "2026-11",
+                "starts_at": "2026-11-01T00:00:00.000000Z",
+                "ends_at": "2026-12-01T00:00:00.000000Z",
+                "seller_ref": "{\"external_id\":\"acme\",\"namespace\":\"test\",\"type\":\"seller\"}",
+                "environment": "production",
+                "billium_source_ref": "{\"external_id\":\"billium-usage\",\"namespace\":\"test\",\"type\":\"source\"}",
+                "status": "open",
+                "generation": 0,
+                "out_through": "3"
+            },
+            "acknowledged_seqs": [
+                "1",
+                "3"
+            ],
+            "concurrent_row_added": "4",
+            "position_before_ack_2": {
+                "window_id": "00000000-0000-4000-8000-000000000001",
+                "scope_digest": "a2006fc7bf1aebed9ba742de70978c5c1ba80698f08be418b60cb8507c6862cb",
+                "out_through": "3",
+                "confirmed_through": "1",
+                "status": "missing_receipt",
+                "first_gap_seq": "2",
+                "blocks_seal": true,
+                "reason": "delivery_ack_missing"
+            },
+            "page_on_boundary_3": {
+                "window_id": "00000000-0000-4000-8000-000000000001",
+                "out_through": "3",
+                "requested_after": "0",
+                "next_cursor": "3",
+                "has_more": false,
+                "gap_at_seq": null,
+                "lines": [
+                    {
+                        "outbox_id": "00000000-0000-4000-8000-000000000101",
+                        "out_seq": "1",
+                        "line_key": "7f0140c20af4fcf6a638b0bb329f9132f669acd0e28d355c50ca4d26e2037e3e",
+                        "export_revision": "1",
+                        "quantity": "100",
+                        "mapping_ref": "mapping:M1-v1",
+                        "digest": "61ea1e886656855fcf4f88f6ebde69e39d0b41ff9e102db4417d263b4163558d"
+                    },
+                    {
+                        "outbox_id": "00000000-0000-4000-8000-000000000102",
+                        "out_seq": "2",
+                        "line_key": "e423bdc6ae6c3e727b7b9fd4f8eb8f683d74e029fdd4e5edd941d4110d77a3f0",
+                        "export_revision": "1",
+                        "quantity": "200",
+                        "mapping_ref": "mapping:M1-v1",
+                        "digest": "9d78a7fa73d91d0e66dbabbcc8422bd8b55f8d66f7aa9f0c709baf24a550545b"
+                    },
+                    {
+                        "outbox_id": "00000000-0000-4000-8000-000000000103",
+                        "out_seq": "3",
+                        "line_key": "d08177783fe3a1fb48e3b467533e13b09a612bf3a0e064614c77100a67193420",
+                        "export_revision": "1",
+                        "quantity": "300",
+                        "mapping_ref": "mapping:M1-v1",
+                        "digest": "1bff7eed6fe31e910e23d6729f8bc4b43a439923c229037e8fcf81ad501bd655"
+                    }
+                ]
+            },
+            "position_after_ack_2": {
+                "window_id": "00000000-0000-4000-8000-000000000001",
+                "scope_digest": "a2006fc7bf1aebed9ba742de70978c5c1ba80698f08be418b60cb8507c6862cb",
+                "out_through": "3",
+                "confirmed_through": "3",
+                "status": "continuous",
+                "first_gap_seq": null,
+                "blocks_seal": false,
+                "reason": null
+            },
+            "next_pass_boundary": {
+                "contract_version": "tariffler.billable-feed.v2",
+                "scope_digest": "a2006fc7bf1aebed9ba742de70978c5c1ba80698f08be418b60cb8507c6862cb",
+                "space_id": "00000000-0000-4000-8000-000000000010",
+                "window_id": "00000000-0000-4000-8000-000000000001",
+                "export_partition": "M1",
+                "period_ref": "2026-11",
+                "starts_at": "2026-11-01T00:00:00.000000Z",
+                "ends_at": "2026-12-01T00:00:00.000000Z",
+                "seller_ref": "{\"external_id\":\"acme\",\"namespace\":\"test\",\"type\":\"seller\"}",
+                "environment": "production",
+                "billium_source_ref": "{\"external_id\":\"billium-usage\",\"namespace\":\"test\",\"type\":\"source\"}",
+                "status": "open",
+                "generation": 0,
+                "out_through": "4"
+            },
+            "next_pass_page": {
+                "window_id": "00000000-0000-4000-8000-000000000001",
+                "out_through": "4",
+                "requested_after": "3",
+                "next_cursor": "4",
+                "has_more": false,
+                "gap_at_seq": null,
+                "lines": [
+                    {
+                        "outbox_id": "00000000-0000-4000-8000-000000000104",
+                        "out_seq": "4",
+                        "line_key": "058e9857d182b7091fc61e039626c339c5dc1f8146411ff5a673e34e53723e57",
+                        "export_revision": "1",
+                        "quantity": "50",
+                        "mapping_ref": "mapping:M1-v1",
+                        "digest": "97714b88406c433b3a5790f6f648f2750c6c92f18db7c281834599a212f0aead"
+                    }
+                ]
+            }
+        },
+        "z7_physical_gap_seq_2": {
+            "boundary": {
+                "contract_version": "tariffler.billable-feed.v2",
+                "scope_digest": "a2006fc7bf1aebed9ba742de70978c5c1ba80698f08be418b60cb8507c6862cb",
+                "space_id": "00000000-0000-4000-8000-000000000010",
+                "window_id": "00000000-0000-4000-8000-000000000001",
+                "export_partition": "M1",
+                "period_ref": "2026-11",
+                "starts_at": "2026-11-01T00:00:00.000000Z",
+                "ends_at": "2026-12-01T00:00:00.000000Z",
+                "seller_ref": "{\"external_id\":\"acme\",\"namespace\":\"test\",\"type\":\"seller\"}",
+                "environment": "production",
+                "billium_source_ref": "{\"external_id\":\"billium-usage\",\"namespace\":\"test\",\"type\":\"source\"}",
+                "status": "open",
+                "generation": 0,
+                "out_through": "3"
+            },
+            "present_seqs": [
+                "1",
+                "3"
+            ],
+            "acknowledged_seqs": [
+                "1",
+                "3"
+            ],
+            "position": {
+                "window_id": "00000000-0000-4000-8000-000000000001",
+                "scope_digest": "a2006fc7bf1aebed9ba742de70978c5c1ba80698f08be418b60cb8507c6862cb",
+                "out_through": "3",
+                "confirmed_through": "1",
+                "status": "physical_gap",
+                "first_gap_seq": "2",
+                "blocks_seal": true,
+                "reason": "outbox_gap"
+            },
+            "page_from_0": {
+                "window_id": "00000000-0000-4000-8000-000000000001",
+                "out_through": "3",
+                "requested_after": "0",
+                "next_cursor": "1",
+                "has_more": false,
+                "gap_at_seq": "2",
+                "lines": [
+                    {
+                        "outbox_id": "00000000-0000-4000-8000-000000000101",
+                        "out_seq": "1",
+                        "line_key": "7f0140c20af4fcf6a638b0bb329f9132f669acd0e28d355c50ca4d26e2037e3e",
+                        "export_revision": "1",
+                        "quantity": "100",
+                        "mapping_ref": "mapping:M1-v1",
+                        "digest": "61ea1e886656855fcf4f88f6ebde69e39d0b41ff9e102db4417d263b4163558d"
+                    }
+                ]
+            },
+            "page_from_1": {
+                "window_id": "00000000-0000-4000-8000-000000000001",
+                "out_through": "3",
+                "requested_after": "1",
+                "next_cursor": "1",
+                "has_more": false,
+                "gap_at_seq": "2",
+                "lines": []
+            }
+        },
+        "foreign_scope_denied": {
+            "scope_digest": "89b084853c6b7a8377db7324827900a54d3ec676b12d8f25832bda32c931d9c1",
+            "error": "FeedAccessDenied",
+            "reason": "scope_mismatch",
+            "rows_returned": 0,
+            "receipts_changed": 0
+        }
+    }
+}
