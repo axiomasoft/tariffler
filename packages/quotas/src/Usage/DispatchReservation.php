@@ -64,7 +64,7 @@ final readonly class DispatchReservation
         AccessQuery $query, string $reservationId, int $stateVersion, int $fence,
         ?string $attempt = null, ?DateTimeImmutable $leaseUntil = null, ?Ref $noEffect = null,
     ): array {
-        if ($stateVersion < 1 || $fence < 1 || $attempt === '') {
+        if ($stateVersion < 1 || $fence < 1 || ($attempt !== null && (trim($attempt) === '' || str_contains($attempt, "\0") || preg_match('//u', $attempt) !== 1))) {
             throw new InvalidArgumentException('A transition requires positive CAS coordinates and a valid attempt if supplied.');
         }
 
@@ -283,20 +283,46 @@ final readonly class DispatchReservation
         }
 
         if ($action === self::RENEW) {
-            if ($leaseUntil === null || $leaseUntil <= new DateTimeImmutable($row->lease_until)
-                || $leaseUntil > new DateTimeImmutable($snapshot->admitted_until)) {
-                return UsageStore::reject('lease_outside_admission');
-            }
-            $row = $this->store->cas($db, $row, ReservationState::Held, ['lease_until' => CatalogStore::timestamp($leaseUntil)]);
+            return $this->renewLocked($db, $row, $snapshot, $leaseUntil);
+        }
 
-            return new CommandEffect(ref: $id, body: UsageStore::stateBody($row));
+        return $this->authorizeLocked($db, $row, $attempt, $now);
+    }
+
+    /**
+     * @param  Reservation  $row
+     * @param  Snapshot  $snapshot
+     */
+    private function renewLocked(
+        PostgresConnection $db, stdClass $row, stdClass $snapshot, ?DateTimeImmutable $leaseUntil,
+    ): CommandEffect {
+        if ($row->dispatch_attempt !== null) {
+            return UsageStore::reject('stale');
+        }
+        if ($leaseUntil === null || $leaseUntil <= new DateTimeImmutable($row->lease_until)
+            || $leaseUntil > new DateTimeImmutable($snapshot->admitted_until)) {
+            return UsageStore::reject('lease_outside_admission');
+        }
+        $row = $this->store->cas($db, $row, ReservationState::Held, ['lease_until' => CatalogStore::timestamp($leaseUntil)]);
+
+        return new CommandEffect(ref: $row->id, body: UsageStore::stateBody($row));
+    }
+
+    /** @param Reservation $row */
+    private function authorizeLocked(
+        PostgresConnection $db, stdClass $row, ?string $attempt, DateTimeImmutable $now,
+    ): CommandEffect {
+        if ($row->dispatch_attempt !== null) {
+            return UsageStore::reject('stale');
+        }
+        if ($attempt === null || trim($attempt) === '' || str_contains($attempt, "\0") || preg_match('//u', $attempt) !== 1) {
+            throw new InvalidArgumentException('Authorizing dispatch requires a valid non-blank attempt key.');
         }
         $row = $this->store->cas($db, $row, ReservationState::Dispatching, [
             'dispatch_attempt' => $attempt, 'lease_until' => CatalogStore::timestamp($now->modify('+60 seconds')),
         ]);
 
-        return new CommandEffect(ref: $id, body: UsageStore::stateBody($row));
-
+        return new CommandEffect(ref: $row->id, body: UsageStore::stateBody($row));
     }
 
     /** @param Reservation $row */
