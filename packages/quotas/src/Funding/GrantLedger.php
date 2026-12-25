@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tariffler\Quotas\Funding;
 
+use DateMalformedStringException;
 use DateTimeImmutable;
 use Illuminate\Database\PostgresConnection;
 use Illuminate\Support\Str;
@@ -651,6 +652,244 @@ final readonly class GrantLedger
     }
 
     /**
+     * Pure finite-grant remaining calculation at explicit boundary $at over half-open term [$startsAt, $expiresAt).
+     *
+     * Missing, negative, non-canonical, over-consumed, invalid-term, not-started, voided, or expired grants never
+     * become unlimited (null): `available` is always a canonical non-negative numeric(38,0) string, returning '0'
+     * when the grant cannot supply units. Permanent grants (`expires_at === null`) remain quantity-bounded unless
+     * `$requireExpiry` is true.
+     *
+     * @return array{
+     *     status: 'active'|'not_started'|'expired'|'voided'|'invalid_term'|'invalid_quantity'|'over_consumed'|'missing_basis',
+     *     valid: bool,
+     *     active: bool,
+     *     unlimited: false,
+     *     available: numeric-string,
+     *     granted: ?numeric-string,
+     *     used: ?numeric-string,
+     *     held: ?numeric-string,
+     *     expired: ?numeric-string,
+     *     frozen: ?numeric-string,
+     *     starts_at: ?string,
+     *     expires_at: ?string,
+     *     voided_at: ?string,
+     *     at: string,
+     *     reason: ?string
+     * }
+     */
+    public static function remainingPure(
+        ?string $granted,
+        ?string $used,
+        DateTimeImmutable $at,
+        ?DateTimeImmutable $startsAt,
+        ?DateTimeImmutable $expiresAt,
+        ?string $held = '0',
+        ?string $expired = '0',
+        ?string $frozen = '0',
+        ?DateTimeImmutable $voidedAt = null,
+        bool $requireExpiry = false,
+    ): array {
+        $atStamp = CatalogStore::timestamp($at);
+        $startsStamp = $startsAt === null ? null : CatalogStore::timestamp($startsAt);
+        $expiresStamp = $expiresAt === null ? null : CatalogStore::timestamp($expiresAt);
+        $voidedStamp = $voidedAt === null ? null : CatalogStore::timestamp($voidedAt);
+
+        $rawQuantities = [
+            'granted' => $granted,
+            'used' => $used,
+            'held' => $held,
+            'expired' => $expired,
+            'frozen' => $frozen,
+        ];
+        /** @var array<string, ?numeric-string> $parsed */
+        $parsed = [];
+        $missingQuantity = false;
+        $invalidQuantity = false;
+        foreach ($rawQuantities as $field => $raw) {
+            if ($raw === null) {
+                $parsed[$field] = null;
+                $missingQuantity = true;
+
+                continue;
+            }
+            $valid = self::parseQuantity($raw);
+            $parsed[$field] = $valid;
+            if ($valid === null) {
+                $invalidQuantity = true;
+            }
+        }
+
+        $base = [
+            'unlimited' => false,
+            'granted' => $parsed['granted'],
+            'used' => $parsed['used'],
+            'held' => $parsed['held'],
+            'expired' => $parsed['expired'],
+            'frozen' => $parsed['frozen'],
+            'starts_at' => $startsStamp,
+            'expires_at' => $expiresStamp,
+            'voided_at' => $voidedStamp,
+            'at' => $atStamp,
+        ];
+
+        if ($invalidQuantity) {
+            return ['status' => 'invalid_quantity', 'valid' => false, 'active' => false, 'available' => '0', 'reason' => 'grant_quantity_invalid'] + $base;
+        }
+        if ($missingQuantity || $parsed['granted'] === null || $parsed['used'] === null
+            || $parsed['held'] === null || $parsed['expired'] === null || $parsed['frozen'] === null) {
+            return ['status' => 'missing_basis', 'valid' => false, 'active' => false, 'available' => '0', 'reason' => 'grant_quantity_missing'] + $base;
+        }
+        if ($startsAt === null) {
+            return ['status' => 'missing_basis', 'valid' => false, 'active' => false, 'available' => '0', 'reason' => 'grant_start_missing'] + $base;
+        }
+        if ($requireExpiry && $expiresAt === null) {
+            return ['status' => 'missing_basis', 'valid' => false, 'active' => false, 'available' => '0', 'reason' => 'grant_expiry_missing'] + $base;
+        }
+        if ($expiresAt !== null && $startsAt >= $expiresAt) {
+            return ['status' => 'invalid_term', 'valid' => false, 'active' => false, 'available' => '0', 'reason' => 'grant_term_invalid'] + $base;
+        }
+
+        $committed = bcadd(bcadd(bcadd($parsed['held'], $parsed['used'], 0), $parsed['expired'], 0), $parsed['frozen'], 0);
+        if (bccomp($committed, $parsed['granted'], 0) > 0) {
+            return ['status' => 'over_consumed', 'valid' => false, 'active' => false, 'available' => '0', 'reason' => 'grant_over_consumed'] + $base;
+        }
+        if ($at < $startsAt) {
+            return ['status' => 'not_started', 'valid' => true, 'active' => false, 'available' => '0', 'reason' => 'grant_not_started'] + $base;
+        }
+        if ($voidedAt !== null && $at >= $voidedAt) {
+            return ['status' => 'voided', 'valid' => true, 'active' => false, 'available' => '0', 'reason' => 'grant_voided'] + $base;
+        }
+        if ($expiresAt !== null && $at >= $expiresAt) {
+            return ['status' => 'expired', 'valid' => true, 'active' => false, 'available' => '0', 'reason' => 'grant_expired'] + $base;
+        }
+
+        return [
+            'status' => 'active',
+            'valid' => true,
+            'active' => true,
+            'available' => bcsub($parsed['granted'], $committed, 0),
+            'reason' => null,
+        ] + $base;
+    }
+
+    /**
+     * Pure pool aggregation over finite grant rows at explicit boundary $at.
+     * Expired, voided, not-started, missing, negative, or over-consumed grants contribute '0' and never expand
+     * available quantity. When $grants is null (missing source), fails closed with available='0' and
+     * status='source_unavailable'.
+     *
+     * @param  list<array{
+     *     id?: string,
+     *     granted: ?string,
+     *     used: ?string,
+     *     held?: ?string,
+     *     expired?: ?string,
+     *     frozen?: ?string,
+     *     starts_at: DateTimeImmutable|string|null,
+     *     expires_at: DateTimeImmutable|string|null,
+     *     voided_at?: DateTimeImmutable|string|null
+     * }>|null  $grants
+     * @return array{
+     *     status: 'known'|'source_unavailable',
+     *     unlimited: false,
+     *     available: numeric-string,
+     *     active_count: int,
+     *     inactive_count: int,
+     *     invalid_count: int,
+     *     reason: ?string,
+     *     results: list<array{id: ?string, status: string, valid: bool, active: bool, available: numeric-string, reason: ?string}>
+     * }
+     */
+    public static function poolRemainingPure(
+        ?array $grants,
+        DateTimeImmutable $at,
+        bool $requireExpiry = false,
+    ): array {
+        if ($grants === null) {
+            return [
+                'status' => 'source_unavailable',
+                'unlimited' => false,
+                'available' => '0',
+                'active_count' => 0,
+                'inactive_count' => 0,
+                'invalid_count' => 0,
+                'reason' => 'grant_source_unavailable',
+                'results' => [],
+            ];
+        }
+
+        $available = '0';
+        $activeCount = 0;
+        $inactiveCount = 0;
+        $invalidCount = 0;
+        $results = [];
+
+        foreach ($grants as $grant) {
+            $id = $grant['id'] ?? null;
+            $startsAt = self::parseInstant($grant['starts_at']);
+            $expiresAt = self::parseInstant($grant['expires_at']);
+            $voidedAt = self::parseInstant($grant['voided_at'] ?? null);
+
+            $invalidInstant = ($grant['starts_at'] !== null && $startsAt === false)
+                || ($grant['expires_at'] !== null && $expiresAt === false)
+                || (($grant['voided_at'] ?? null) !== null && $voidedAt === false);
+            if ($invalidInstant) {
+                $invalidCount++;
+                $results[] = [
+                    'id' => $id,
+                    'status' => 'invalid_term',
+                    'valid' => false,
+                    'active' => false,
+                    'available' => '0',
+                    'reason' => 'grant_term_invalid',
+                ];
+
+                continue;
+            }
+
+            $evaluated = self::remainingPure(
+                $grant['granted'],
+                $grant['used'],
+                $at,
+                $startsAt === false ? null : $startsAt,
+                $expiresAt === false ? null : $expiresAt,
+                array_key_exists('held', $grant) ? $grant['held'] : '0',
+                array_key_exists('expired', $grant) ? $grant['expired'] : '0',
+                array_key_exists('frozen', $grant) ? $grant['frozen'] : '0',
+                $voidedAt === false ? null : $voidedAt,
+                $requireExpiry,
+            );
+            $available = bcadd($available, $evaluated['available'], 0);
+            if (! $evaluated['valid']) {
+                $invalidCount++;
+            } elseif ($evaluated['active']) {
+                $activeCount++;
+            } else {
+                $inactiveCount++;
+            }
+            $results[] = [
+                'id' => $id,
+                'status' => $evaluated['status'],
+                'valid' => $evaluated['valid'],
+                'active' => $evaluated['active'],
+                'available' => $evaluated['available'],
+                'reason' => $evaluated['reason'],
+            ];
+        }
+
+        return [
+            'status' => 'known',
+            'unlimited' => false,
+            'available' => $available,
+            'active_count' => $activeCount,
+            'inactive_count' => $inactiveCount,
+            'invalid_count' => $invalidCount,
+            'reason' => null,
+            'results' => $results,
+        ];
+    }
+
+    /**
      * @internal
      *
      * @return numeric-string
@@ -658,21 +897,60 @@ final readonly class GrantLedger
     public function eligibleOn(PostgresConnection $db, string $space, string $pool, DateTimeImmutable $at): string
     {
         $grants = $this->store->activeGrants($db, $space, $pool, $at);
-        $later = [];
+        $laterGranted = [];
+        $laterExpired = [];
         $movements = $this->store->query($db, 'trf_movements', $space)->where('pool_id', $pool)
             ->where('effective_at', '>', CatalogStore::timestamp($at))
             ->whereIn('kind', ['grant_void', 'grant_expire', 'transfer_out', 'refund_freeze_release']);
         /** @var object{grant_id: string, delta_granted: numeric-string, delta_expired: numeric-string} $movement */
         foreach ($movements->cursor() as $movement) {
-            $change = bcsub($movement->delta_expired, $movement->delta_granted, 0);
-            $later[$movement->grant_id] = bcadd($later[$movement->grant_id] ?? '0', $change, 0);
+            $laterGranted[$movement->grant_id] = bcadd($laterGranted[$movement->grant_id] ?? '0', $movement->delta_granted, 0);
+            $laterExpired[$movement->grant_id] = bcadd($laterExpired[$movement->grant_id] ?? '0', $movement->delta_expired, 0);
         }
         $eligible = '0';
         foreach ($grants as $grant) {
-            $eligible = bcadd($eligible, bcadd(QuotaStore::free($grant), $later[$grant->id] ?? '0', 0), 0);
+            $adjustedGranted = bcsub($grant->granted, $laterGranted[$grant->id] ?? '0', 0);
+            $adjustedExpired = bcsub($grant->expired, $laterExpired[$grant->id] ?? '0', 0);
+            $evaluated = self::remainingPure(
+                $adjustedGranted,
+                $grant->used,
+                $at,
+                new DateTimeImmutable($grant->starts_at),
+                $grant->expires_at === null ? null : new DateTimeImmutable($grant->expires_at),
+                $grant->held,
+                $adjustedExpired,
+                $grant->frozen ?? '0',
+                $grant->voided_at === null ? null : new DateTimeImmutable($grant->voided_at),
+            );
+            $eligible = bcadd($eligible, $evaluated['available'], 0);
         }
 
         return $eligible;
+    }
+
+    /** @return numeric-string|null */
+    private static function parseQuantity(string $value): ?string
+    {
+        try {
+            return MinorUnits::validate($value);
+        } catch (InvalidArgumentException) {
+            return null;
+        }
+    }
+
+    private static function parseInstant(DateTimeImmutable|string|null $value): DateTimeImmutable|false|null
+    {
+        if ($value === null || $value instanceof DateTimeImmutable) {
+            return $value;
+        }
+        if ($value === '') {
+            return false;
+        }
+        try {
+            return new DateTimeImmutable($value);
+        } catch (DateMalformedStringException) {
+            return false;
+        }
     }
 
     /** @return array{?numeric-string, ?numeric-string, ?string} */
