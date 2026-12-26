@@ -96,16 +96,16 @@ final readonly class ResolveCoverage
 
         usort($ordered, static fn (CoverageCandidate $a, CoverageCandidate $b): int => [
             self::rankOf($a),
+            $a->coverageSelector,
             self::agreementKey($a, $termIdsByVersion),
             $a->assignmentId,
             $a->assignmentRevisionId,
-            $a->coverageSelector,
         ] <=> [
             self::rankOf($b),
+            $b->coverageSelector,
             self::agreementKey($b, $termIdsByVersion),
             $b->assignmentId,
             $b->assignmentRevisionId,
-            $b->coverageSelector,
         ]);
 
         $winner = $ordered[0];

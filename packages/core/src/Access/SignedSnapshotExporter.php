@@ -508,6 +508,7 @@ final readonly class SignedSnapshotExporter
             termAt: $termAt ?? $issuedAt,
             normalizedPaidThrough: $normalizedPaidThrough,
             normalizedSlotPaidThrough: $normalizedSlotPaidThrough,
+            activeSlots: $activeSlots,
             metadata: $metadata,
             activeRevisions: $activeRevisions,
             verifyRevisionFundingMode: $verifyRevisionFundingMode,
@@ -1753,6 +1754,7 @@ final readonly class SignedSnapshotExporter
      * Pure pre-issuance gate separating wire profile, slot-term, and revision-term checks
      * from both DecideAccess evaluation and Ed25519 signing.
      *
+     * @param  list<string>  $activeSlots
      * @param  array<string, mixed>  $metadata
      * @param  list<object>|null  $activeRevisions
      */
@@ -1763,12 +1765,13 @@ final readonly class SignedSnapshotExporter
         DateTimeImmutable $termAt,
         ?string $normalizedPaidThrough,
         ?stdClass $normalizedSlotPaidThrough,
+        array $activeSlots,
         array $metadata,
         ?array $activeRevisions,
         bool $verifyRevisionFundingMode = true,
     ): void {
         self::assertIssuanceProfileMetadata($metadata);
-        self::assertSlotTermsNotExpired($normalizedPaidThrough, $normalizedSlotPaidThrough, $issuedAt);
+        self::assertSlotTermsNotExpired($normalizedPaidThrough, $normalizedSlotPaidThrough, $issuedAt, $activeSlots);
 
         if ($activeRevisions !== null) {
             $activeById = self::indexActiveRevisions($activeRevisions);
@@ -1827,10 +1830,12 @@ final readonly class SignedSnapshotExporter
         }
     }
 
+    /** @param list<string> $activeSlots */
     private static function assertSlotTermsNotExpired(
         ?string $paidThroughPeriod,
         ?stdClass $slotPaidThrough,
         DateTimeImmutable $issuedAt,
+        array $activeSlots,
     ): void {
         $issuedPeriod = $issuedAt->setTimezone(new DateTimeZone('UTC'))->format('Y-m');
         if ($paidThroughPeriod !== null && $paidThroughPeriod < $issuedPeriod) {
@@ -1839,8 +1844,9 @@ final readonly class SignedSnapshotExporter
             );
         }
         if ($slotPaidThrough !== null) {
+            $activeLookup = array_fill_keys($activeSlots, true);
             foreach (get_object_vars($slotPaidThrough) as $slotKey => $period) {
-                if (is_string($period) && $period < $issuedPeriod) {
+                if (isset($activeLookup[$slotKey]) && is_string($period) && $period < $issuedPeriod) {
                     throw new InvalidArgumentException(
                         "Slot [$slotKey] paid_through period [$period] expired before issuance period [$issuedPeriod].",
                     );
