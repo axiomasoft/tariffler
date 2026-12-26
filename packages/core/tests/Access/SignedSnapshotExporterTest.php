@@ -33,6 +33,7 @@ use Tariffler\Core\Enums\DecisionReason;
 use Tariffler\Core\Enums\FundingMode;
 use Tariffler\Core\Enums\OverridePolicy;
 use Tariffler\Core\Enums\RuleState;
+use Tariffler\Core\Enums\SnapshotProfile;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Core\Storage\CommandJournal;
 use Tariffler\Core\Storage\HandlerRegistry;
@@ -1887,6 +1888,76 @@ final class SignedSnapshotExporterTest extends TestCase
             $decide,
             storageGaugeReader: $storageGaugeReader,
             finiteGrantsReader: $finiteGrantsReader,
+        );
+    }
+
+    public function test_slot_paid_through_allows_expired_inactive_slot_but_rejects_expired_active_slot_and_profile_check(): void
+    {
+        SignedSnapshotExporter::assertProfileCompatible(SnapshotProfile::TarifflerPhpExtendedV1);
+        $this->addToAssertionCount(1);
+
+        try {
+            SignedSnapshotExporter::assertProfileCompatible(SnapshotProfile::ParitoneClosedV1);
+            self::fail('Expected InvalidArgumentException for ParitoneClosedV1.');
+        } catch (InvalidArgumentException) {
+            $this->addToAssertionCount(1);
+        }
+
+        $exporter = $this->makeExporter(
+            storageGaugeReader: static fn (): array => ['used_bytes' => '0', 'max_storage_bytes' => '1024'],
+            finiteGrantsReader: static fn (): array => [],
+        );
+        $secretKey = sodium_crypto_sign_secretkey(sodium_crypto_sign_seed_keypair(str_repeat("\x42", SODIUM_CRYPTO_SIGN_SEEDBYTES)));
+        $issuedAt = new DateTimeImmutable('2026-12-03T18:00:00.000000Z');
+        $expiresAt = new DateTimeImmutable('2027-12-03T23:59:59.000000Z');
+        $spaceId = '01940000-0000-7000-8000-000000000001';
+        $subject = new Ref('org', 'account', '01JEC9Q7K1M4N8P2R6S9T3V5WX');
+
+        $quotas = ['monthly_ai_credits_minor' => '0', 'max_storage_bytes' => '1024'];
+        $storageGauge = ['used_bytes' => '0', 'max_storage_bytes' => '1024'];
+
+        // Inactive slot (conf:payroll_zup) expired prior to issuance period (2026-12) is allowed.
+        $snapshot = $exporter->exportCommercialSnapshot(
+            spaceId: $spaceId,
+            subject: $subject,
+            assignmentRevisionId: 'trf_rev_01JEC9R2T5V8W1X4Y7Z0A3B6C9',
+            policyEpoch: 1,
+            fundingMode: 'direct',
+            activeSlots: ['app:accounting'],
+            issuedAt: $issuedAt,
+            expiresAt: $expiresAt,
+            quotas: $quotas,
+            serviceKeyId: 'trf-svc-ed25519-2026-q4',
+            secretKey: $secretKey,
+            slotPaidThrough: [
+                'app:accounting' => '2026-12',
+                'conf:payroll_zup' => '2026-06',
+            ],
+            storageGauge: $storageGauge,
+        );
+        self::assertSame([
+            'app:accounting' => '2026-12',
+            'conf:payroll_zup' => '2026-06',
+        ], $snapshot->payload['slot_paid_through']);
+
+        // Active slot (app:accounting) expired prior to issuance period (2026-12) is rejected.
+        $this->expectException(InvalidArgumentException::class);
+        $exporter->exportCommercialSnapshot(
+            spaceId: $spaceId,
+            subject: $subject,
+            assignmentRevisionId: 'trf_rev_01JEC9R2T5V8W1X4Y7Z0A3B6C9',
+            policyEpoch: 1,
+            fundingMode: 'direct',
+            activeSlots: ['app:accounting'],
+            issuedAt: $issuedAt,
+            expiresAt: $expiresAt,
+            quotas: $quotas,
+            serviceKeyId: 'trf-svc-ed25519-2026-q4',
+            secretKey: $secretKey,
+            slotPaidThrough: [
+                'app:accounting' => '2026-11',
+            ],
+            storageGauge: $storageGauge,
         );
     }
 }

@@ -469,6 +469,42 @@ final class DeliveryReceiptsQ12PostgresTest extends TestCase
         return ['outbox_id' => $outboxId, 'out_seq' => $seq, 'digest' => $digest];
     }
 
+    public function test_database_delivery_evidence_rejects_outside_tx_and_handles_empty_and_mismatched_scope(): void
+    {
+        $this->seedWindow(self::WINDOW_A, 'part-a', '2026-11');
+        $store = $this->app->make(StreamStore::class);
+        $evidence = new DatabaseDeliveryEvidence($store, $this->scope);
+        $row = $this->db->table('trf_stream_windows')->where('space_id', Fixture::SPACE)->where('id', self::WINDOW_A)->first();
+        self::assertNotNull($row);
+        $window = StreamStore::window($row, '0');
+
+        $outsideTxThrown = false;
+        try {
+            $evidence->acknowledged($window, '0');
+        } catch (\LogicException) {
+            $outsideTxThrown = true;
+        }
+        self::assertTrue($outsideTxThrown);
+
+        $this->direct->transaction(function () use ($store, $evidence, $window): void {
+            $empty = $evidence->acknowledged($window, '0');
+            self::assertSame('0', $empty->count);
+            self::assertNotNull($empty->digest);
+            self::assertFalse($empty->hasConflicts);
+
+            $beyond = $evidence->acknowledged($window, '1');
+            self::assertSame('0', $beyond->count);
+            self::assertNull($beyond->digest);
+            self::assertTrue($beyond->hasConflicts);
+
+            $otherSeller = new FeedScope(Fixture::SPACE, 'flex-inst-1', Fixture::ref('seller', 'other'), 'production', $this->source);
+            $mismatch = (new DatabaseDeliveryEvidence($store, $otherSeller))->acknowledged($window, '0');
+            self::assertSame('0', $mismatch->count);
+            self::assertNull($mismatch->digest);
+            self::assertTrue($mismatch->hasConflicts);
+        });
+    }
+
     /** @param numeric-string $through */
     private function setOutThrough(string $windowId, string $through): void
     {

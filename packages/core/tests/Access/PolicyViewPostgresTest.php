@@ -313,6 +313,57 @@ final class PolicyViewPostgresTest extends TestCase
         self::assertSame(DecisionReason::HistoryUnavailable, $deletedEpoch->reason);
     }
 
+    public function test_policy_view_caches_reads_resets_unresolved_flag_and_rejects_nested_snapshot(): void
+    {
+        $this->grantAccess();
+        [$plan, $feature] = $this->catalogFixture(requiresContext: true);
+        $v1 = $this->publish($plan, $feature, 1, RuleState::Enabled);
+        $this->assign('cache-assign', $v1, new DateTimeImmutable('2026-04-01T00:00:00Z'), null, 'school');
+        $epoch = (int) $this->database->table('trf_spaces')->where('id', self::SPACE)->value('policy_epoch');
+        $query = $this->accessQuery('school', new DateTimeImmutable('2026-04-15T00:00:00Z'));
+
+        $nestedRejected = false;
+        $this->database->transaction(function () use (&$nestedRejected): void {
+            try {
+                PolicyView::snapshot($this->catalog, static fn (): bool => true);
+            } catch (\LogicException) {
+                $nestedRejected = true;
+            }
+        });
+        self::assertTrue($nestedRejected);
+
+        PolicyView::snapshot($this->catalog, function (PostgresConnection $db) use ($query, $epoch, $v1): void {
+            $pv = PolicyView::at($db, $this->catalog, $query, $epoch, CommandJournal::now($db));
+            self::assertNotNull($pv);
+
+            $pv->reportUnresolvedCoverageChain();
+            self::assertTrue($pv->hasUnresolvedCoverageChain());
+            $pv->resetUnresolvedCoverageChain();
+            self::assertFalse($pv->hasUnresolvedCoverageChain());
+
+            $firstAssignments = $pv->assignments($query);
+            $firstTerm = $pv->term($v1, 'journal');
+            self::assertNotNull($firstTerm);
+            $firstDigest = $pv->versionDigest($v1);
+            $firstReqCtx = $pv->termRequiresContext($firstTerm);
+
+            $repeatSql = [];
+            $listening = true;
+            DB::listen(static function (QueryExecuted $q) use (&$repeatSql, &$listening): void {
+                if ($listening) {
+                    $repeatSql[] = $q->sql;
+                }
+            });
+            self::assertSame($firstAssignments, $pv->assignments($query));
+            self::assertSame($firstTerm, $pv->term($v1, 'journal'));
+            self::assertSame($firstDigest, $pv->versionDigest($v1));
+            self::assertSame($firstReqCtx, $pv->termRequiresContext($firstTerm));
+            $listening = false;
+
+            self::assertSame([], $repeatSql);
+        });
+    }
+
     private function grantAccess(): void
     {
         $this->app->instance(AuthorityVerifier::class, $this->verifier);

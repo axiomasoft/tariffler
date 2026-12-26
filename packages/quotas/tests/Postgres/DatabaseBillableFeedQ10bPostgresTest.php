@@ -495,6 +495,18 @@ final class DatabaseBillableFeedQ10bPostgresTest extends TestCase
         return ['outbox_id' => $outboxId, 'out_seq' => $seq, 'digest' => $digest];
     }
 
+    public function test_v2_manifest_validates_generation_and_returns_null_when_missing(): void
+    {
+        $this->seedWindow(self::WINDOW_ID, 'part-a', '2026-11', $this->seller, 'production', $this->source);
+        $this->setOutThrough(self::WINDOW_ID, '0');
+        $feed = new DatabaseBillableFeed($this->app->make(StreamStore::class));
+
+        $this->assertInvalid(fn () => $feed->manifest($this->scope, self::WINDOW_ID, 0));
+        $this->assertInvalid(fn () => $feed->manifest($this->scope, self::WINDOW_ID, -1));
+        self::assertNull($feed->manifest($this->scope, self::WINDOW_ID, 99));
+        self::assertSame('pgsql', CentralConnection::name());
+    }
+
     /** @param numeric-string $through */
     private function setOutThrough(string $windowId, string $through): void
     {

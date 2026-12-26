@@ -611,6 +611,25 @@ final class SettlePlannerTest extends TestCase
         self::assertSame([], $badGrant['movements']);
     }
 
+    public function test_rejects_invalid_snapshot_maximum_and_inverted_fact_interval(): void
+    {
+        $badSnap = SettlePlanner::plan(
+            '450', true, 'work-B', 'attempt-B', self::METER_ID, 'token',
+            '2026-11-30T23:55:00.000000+00:00', '2026-11-30T23:55:01.000000+00:00', '2026-12-01T00:05:00.000000+00:00',
+            $this->reservation(), $this->snapshot(['included_max' => 'bad']), $this->parts(),
+        );
+        self::assertFalse($badSnap['ok']);
+        self::assertSame('invalid_snapshot_maximum', $badSnap['reason']);
+
+        $inverted = SettlePlanner::plan(
+            '450', true, 'work-B', 'attempt-B', self::METER_ID, 'token',
+            '2026-11-30T23:56:00.000000+00:00', '2026-11-30T23:55:00.000000+00:00', '2026-12-01T00:05:00.000000+00:00',
+            $this->reservation(), $this->snapshot(), $this->parts(),
+        );
+        self::assertFalse($inverted['ok']);
+        self::assertSame('conflict', $inverted['reason']);
+    }
+
     /**
      * @param  array<string, mixed>  $overrides
      * @return array{id: string, work_ref: ?string, state: string, state_version: int, fence: int, dispatch_attempt: ?string, snapshot_id: string}

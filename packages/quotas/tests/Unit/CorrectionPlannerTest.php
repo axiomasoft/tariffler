@@ -396,6 +396,39 @@ final class CorrectionPlannerTest extends TestCase
         self::assertSame([], $mismatch['unexpected_in_persisted']);
     }
 
+    public function test_rejects_invalid_quantities_windows_and_respects_binding_limits_and_capacity_mode(): void
+    {
+        $from = new DateTimeImmutable('2026-01-10T00:00:00Z');
+        $until = new DateTimeImmutable('2026-01-10T00:05:00Z');
+        $at = new DateTimeImmutable('2026-01-11T00:00:00Z');
+
+        $badQty = CorrectionPlanner::plan('-1', 2, true, self::HEAD_DIGEST, 'work-B', 'attempt-B', self::METER_ID, 'token', $from, $until, $at, $this->head(), $this->snapshot(), $this->parts(), $this->prior());
+        self::assertSame('invalid_quantity', $badQty['reason']);
+
+        $badSnapMax = CorrectionPlanner::plan('450', 2, true, self::HEAD_DIGEST, 'work-B', 'attempt-B', self::METER_ID, 'token', $from, $until, $at, $this->head(), $this->snapshot(['included_max' => 'bad']), $this->parts(), $this->prior());
+        self::assertSame('invalid_snapshot_maximum', $badSnapMax['reason']);
+
+        $inverted = CorrectionPlanner::plan('450', 2, true, self::HEAD_DIGEST, 'work-B', 'attempt-B', self::METER_ID, 'token', $until, $from, $at, $this->head(), $this->snapshot(), $this->parts(), $this->prior());
+        self::assertSame('conflict', $inverted['reason']);
+
+        $outsideWindow = CorrectionPlanner::plan('450', 2, true, self::HEAD_DIGEST, 'work-B', 'attempt-B', self::METER_ID, 'token', new DateTimeImmutable('2026-03-01T00:00:00Z'), new DateTimeImmutable('2026-03-01T00:05:00Z'), $at, $this->head(), $this->snapshot(), $this->parts(), $this->prior());
+        self::assertSame('conflict', $outsideWindow['reason']);
+
+        $parts = $this->parts();
+        $parts[0]['pool_mode'] = 'capacity';
+        $parts[0]['pool_granted'] = '250';
+        $parts[0]['pool_used'] = '150';
+        $parts[0]['pool_held'] = '50';
+        $capPlan = CorrectionPlanner::plan(
+            '210', 2, true, self::HEAD_DIGEST, 'work-B', 'attempt-B', self::METER_ID, 'token',
+            $from, $until, $at, $this->head(), $this->snapshot(), $parts,
+            [self::PART_INC_ID => '100', self::PART_BILL_ID => '50'],
+            bindingLimits: [self::BINDING_CHILD_ID => ['limit_minor' => '180', 'held' => '0', 'used' => '150']],
+        );
+        self::assertTrue($capPlan['ok']);
+        self::assertSame('130', $capPlan['included']);
+    }
+
     /** @return array{id: string, revision: int, digest: string, work_ref: ?string, attempt_ref: ?string, snapshot_id: string} */
     private function head(): array
     {

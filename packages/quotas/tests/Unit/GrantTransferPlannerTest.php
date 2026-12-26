@@ -532,4 +532,41 @@ final class GrantTransferPlannerTest extends TestCase
         self::assertSame('2026-12-01T00:00:00.000000Z', $planned['parts'][0]['expires_at']);
         self::assertNull($planned['parts'][1]['expires_at']);
     }
+
+    public function test_parent_limit_inactive_and_malformed_dates_fail_closed(): void
+    {
+        $at = new DateTimeImmutable('2026-11-20T00:00:00Z');
+        $grants = [
+            [
+                'id' => self::GRANT_NOV,
+                'pool_id' => self::DONOR_POOL,
+                'granted' => '50',
+                'starts_at' => '2026-11-01T00:00:00Z',
+                'expires_at' => null,
+            ],
+        ];
+
+        $badLimit = GrantTransferPlanner::planAvailability($grants, $at, [
+            ['key' => 'bad-num', 'limit' => 'not-a-number', 'held' => '0', 'used' => '0'],
+        ]);
+        self::assertSame('parent_limit_invalid', $badLimit['status']);
+        self::assertSame('0', $badLimit['available']);
+
+        $badWindow = GrantTransferPlanner::planAvailability($grants, $at, [
+            ['key' => 'inverted', 'limit' => '100', 'held' => '0', 'used' => '0', 'starts_at' => '2026-12-01T00:00:00Z', 'expires_at' => '2026-11-01T00:00:00Z'],
+        ]);
+        self::assertSame('parent_limit_invalid', $badWindow['status']);
+        self::assertSame('parent_limit_invalid', $badWindow['reason']);
+
+        $inactiveWindow = GrantTransferPlanner::planAvailability($grants, $at, [
+            ['key' => 'future', 'limit' => '100', 'held' => '0', 'used' => '0', 'starts_at' => '2026-12-01T00:00:00Z', 'expires_at' => '2027-01-01T00:00:00Z'],
+        ]);
+        self::assertSame('parent_limit_invalid', $inactiveWindow['status']);
+        self::assertSame('parent_limit_inactive', $inactiveWindow['reason']);
+
+        $sourceUnavailable = GrantTransferPlanner::planAvailability(null, $at);
+        self::assertSame('source_unavailable', $sourceUnavailable['status']);
+        self::assertSame('0', $sourceUnavailable['eligible']);
+        self::assertSame('0', $sourceUnavailable['available']);
+    }
 }

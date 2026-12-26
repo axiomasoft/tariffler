@@ -312,4 +312,21 @@ final class CompatibleSnapshotReaderTest extends TestCase
             return false;
         }
     }
+
+    public function test_read_rejects_malformed_json_non_object_and_duplicate_keys(): void
+    {
+        foreach ([
+            '{not-json',
+            '[]',
+            '{"a":1,"a":2}',
+            '{"tarifflerKeyId":"k1","payload":{},"signatureEd25519":"AAAA","extra":1}',
+        ] as $raw) {
+            try {
+                CompatibleSnapshotReader::read($raw, SnapshotProfile::ParitoneClosedV1, []);
+                self::fail('Expected InvalidArgumentException.');
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
 }

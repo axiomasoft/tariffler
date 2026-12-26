@@ -6,6 +6,7 @@ unset DB_URL
 php -r 'if (PHP_VERSION_ID < 80400) { fwrite(STDERR, "PostgreSQL CI requires PHP 8.4+.\n"); exit(1); }'
 
 check_server() {
+    # shellcheck disable=SC2016
     php -r '
         $dsn = sprintf("pgsql:host=%s;port=%s;dbname=%s", getenv("DB_HOST"), getenv("DB_PORT"), getenv("DB_DATABASE"));
         $db = new PDO($dsn, getenv("DB_USERNAME"), getenv("DB_PASSWORD"));

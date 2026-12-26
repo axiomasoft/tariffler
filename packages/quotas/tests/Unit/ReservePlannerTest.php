@@ -462,4 +462,52 @@ final class ReservePlannerTest extends TestCase
         self::assertSame('overage_not_permitted', $malformedPlan['reason']);
         self::assertSame([], $malformedPlan['parts']);
     }
+
+    public function test_invalid_inputs_seats_mode_and_unlimited_overflow_reject(): void
+    {
+        $now = new DateTimeImmutable('2026-11-15T12:00:00.000000Z');
+        $balances = [
+            self::POOL_A => ['pool_id' => self::POOL_A, 'mode' => PoolMode::FiniteGrants->value, 'granted' => '100', 'held' => '0', 'used' => '0'],
+        ];
+        $windows = [
+            self::BINDING_WIN => ['limit' => '100', 'available' => '100', 'binding_ids' => [self::BINDING_ID]],
+        ];
+
+        $badQty = ReservePlanner::plan(self::METER, 'token', '-1', $now, 1, null, self::BINDING_ID, 1, self::POOL_A, [1 => self::POOL_A], self::BINDING_WIN, [self::BINDING_WIN], [], $balances, [], $windows, 'b');
+        self::assertSame('invalid_quantity', $badQty['reason']);
+
+        $badLimit = ReservePlanner::plan(self::METER, 'token', '10', $now, 1, 'bad', self::BINDING_ID, 1, self::POOL_A, [1 => self::POOL_A], self::BINDING_WIN, [self::BINDING_WIN], [], $balances, [], $windows, 'b');
+        self::assertSame('invalid_limit', $badLimit['reason']);
+
+        $noPool = ReservePlanner::plan(self::METER, 'token', '10', $now, 1, null, self::BINDING_ID, 1, self::POOL_A, [1 => self::POOL_A], self::BINDING_WIN, [self::BINDING_WIN], [], [], [], $windows, 'b');
+        self::assertSame('pool_unavailable', $noPool['reason']);
+
+        $seatsBalances = [
+            self::POOL_A => ['pool_id' => self::POOL_A, 'mode' => PoolMode::Seats->value, 'granted' => '10', 'held' => '0', 'used' => '0'],
+        ];
+        $seatsPool = ReservePlanner::plan(self::METER, 'token', '10', $now, 1, null, self::BINDING_ID, 1, self::POOL_A, [1 => self::POOL_A], self::BINDING_WIN, [self::BINDING_WIN], [], $seatsBalances, [], $windows, 'b');
+        self::assertSame('pool_unavailable', $seatsPool['reason']);
+
+        $badWinThrown = false;
+        try {
+            ReservePlanner::plan(self::METER, 'token', '10', $now, 1, null, self::BINDING_ID, 1, self::POOL_A, [1 => self::POOL_A], self::BINDING_WIN, [self::BINDING_WIN], [], $balances, [], [
+                self::BINDING_WIN => ['limit' => '100', 'available' => 'not-num', 'binding_ids' => [self::BINDING_ID]],
+            ], 'b');
+        } catch (\InvalidArgumentException) {
+            $badWinThrown = true;
+        }
+        self::assertTrue($badWinThrown);
+
+        $unlimited = [
+            self::POOL_A => ['pool_id' => self::POOL_A, 'mode' => PoolMode::Unlimited->value, 'granted' => null, 'held' => str_repeat('9', 38), 'used' => '0'],
+        ];
+        $overflow = ReservePlanner::plan(self::METER, 'token', '1', $now, 1, null, self::BINDING_ID, 1, self::POOL_A, [1 => self::POOL_A], self::BINDING_WIN, [self::BINDING_WIN], [], $unlimited, [], $windows, 'b');
+        self::assertSame('quantity_overflow', $overflow['reason']);
+
+        $unlimitedOk = ReservePlanner::plan(self::METER, 'token', '50', $now, 1, null, self::BINDING_ID, 1, self::POOL_A, [1 => self::POOL_A], self::BINDING_WIN, [self::BINDING_WIN], [], [
+            self::POOL_A => ['pool_id' => self::POOL_A, 'mode' => PoolMode::Unlimited->value, 'granted' => null, 'held' => '0', 'used' => '0'],
+        ], [], $windows, 'b');
+        self::assertTrue($unlimitedOk['ok']);
+        self::assertSame('50', $unlimitedOk['included_max']);
+    }
 }

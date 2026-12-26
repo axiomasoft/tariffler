@@ -221,4 +221,33 @@ final class SlotRegistryProfileTest extends TestCase
         self::assertTrue(SlotRegistry::isProductSlot('app:resto_core'));
         self::assertFalse(SlotRegistry::isProductSlot('reghub:plg_demo'));
     }
+
+    public function test_define_and_profile_versions_reject_invalid_metadata(): void
+    {
+        try {
+            SlotRegistry::profileVersions('unknown');
+            self::fail('Expected InvalidArgumentException.');
+        } catch (InvalidArgumentException) {
+            $this->addToAssertionCount(1);
+        }
+
+        foreach ([
+            fn () => SlotRegistry::define('Bad', 'v1', 'app:core', ['app:core']),
+            fn () => SlotRegistry::define('custom', '', 'app:core', ['app:core']),
+            fn () => SlotRegistry::define('custom', 'v1', 'app:core', ['app:core'], offerRevision: ' rev '),
+            fn () => SlotRegistry::define('custom', 'v1', 'app:core', []),
+            fn () => SlotRegistry::define('custom', 'v1', 'app:core', ['']),
+            fn () => SlotRegistry::define('custom', 'v1', 'app:core', [' app:core ']),
+            fn () => SlotRegistry::define('custom', 'v1', 'app:core', ['app:core', 'app:core']),
+            fn () => SlotRegistry::define('custom', 'v1', 'app:missing', ['app:core']),
+            fn () => SlotRegistry::define('custom', 'v1', 'app:core', ['app:core'], aliasMap: ['' => 'app:core']),
+        ] as $bad) {
+            try {
+                $bad();
+                self::fail('Expected InvalidArgumentException.');
+            } catch (InvalidArgumentException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
 }

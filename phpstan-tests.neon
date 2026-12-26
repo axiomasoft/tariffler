@@ -13,10 +13,12 @@ parameters:
         - tests/Consumer/CoreOnlyApplication.php
         - packages/testkit/tests
         - packages/quotas/tests/Unit
+        - packages/sponsorship/tests/Unit
         - packages/quotas/tests/Meters/SeatOccupancyS02aTest.php
         - packages/quotas/tests/Meters/StorageGaugeQ08Test.php
         - packages/quotas/tests/Meters/StorageGaugeS02bTest.php
         - packages/core/tests/Access/CompatibleSnapshotReaderTest.php
+        - packages/core/tests/Access/CoreSupportPureTest.php
         - packages/core/tests/Access/DecideAccessPureTest.php
         - packages/core/tests/Access/ResolveCoveragePureTest.php
         - packages/core/tests/Access/RestoTariffTest.php
