@@ -8,4 +8,5 @@ parameters:
         - packages/quotas/database/migrations
         - packages/sponsorship/src
         - packages/sponsorship/database/migrations
+        - packages/testkit/src
     tmpDir: build/phpstan

@@ -258,7 +258,9 @@
     "scripts": {
         "ci:lint": [
             "pint --test",
-            "phpstan analyse --no-progress"
+            "phpstan analyse --no-progress",
+            "phpstan analyse --no-progress -c phpstan-tests.neon",
+            "@php scripts/check-schema-parity.php"
         ],
         "ci:test": "phpunit --testsuite unit --fail-on-skipped --fail-on-incomplete --fail-on-deprecation --fail-on-risky",
         "ci:postgres": "bash scripts/with-postgres.sh vendor/bin/phpunit --testsuite postgres --fail-on-skipped --fail-on-incomplete --fail-on-deprecation --fail-on-risky",

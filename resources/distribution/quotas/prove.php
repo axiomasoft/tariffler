@@ -22,6 +22,7 @@ return static function (Application $app, QuotaSandbox $sandbox, string $profile
         'shared' => $scenarios->shared(),
         'replacements' => $scenarios->replacements(),
         'annual' => $scenarios->annual(),
+        'release_contracts' => $scenarios->releaseContracts(),
     ];
     $s12 = json_decode(file_get_contents(__DIR__.'/e34-receipt.json'), true, flags: JSON_THROW_ON_ERROR | JSON_BIGINT_AS_STRING);
     Check::same($s12['old_window_generations'][0]['payload']['generation'], $proof['shared']['reseal'][0], 'E3.4 first generation');

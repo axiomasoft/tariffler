@@ -9,3 +9,6 @@ vendor/
 rust/paritone-runner/.deps/
 rust/paritone-runner/Cargo.lock
 rust/paritone-runner/target/
+rust/paritone-runner/paritone-bridge/.deps/
+rust/paritone-runner/paritone-bridge/Cargo.lock
+rust/paritone-runner/paritone-bridge/target/

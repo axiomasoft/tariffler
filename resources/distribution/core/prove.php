@@ -5,15 +5,20 @@ declare(strict_types=1);
 use Illuminate\Foundation\Application;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Str;
+use Tariffler\Core\Access\CompatibleSnapshotReader;
 use Tariffler\Core\Access\DecideAccess;
+use Tariffler\Core\Access\SignedSnapshotExporter;
 use Tariffler\Core\Catalog\AssignPlan;
 use Tariffler\Core\Catalog\BuiltinFeatureEvaluator;
 use Tariffler\Core\Catalog\PublishPlanVersion;
+use Tariffler\Core\Catalog\SlotRegistry;
 use Tariffler\Core\Data\AccessQuery;
 use Tariffler\Core\Data\AdminProof;
+use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Enums\DecisionOutcome;
 use Tariffler\Core\Enums\RuleState;
+use Tariffler\Core\Enums\SnapshotProfile;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Testkit\FakeAuthority;
 use Tariffler\Testkit\FrozenClock;
@@ -66,7 +71,80 @@ return static function (Application $app, QuotaSandbox $sandbox, string $profile
         && $before->planVersionId === $v1 && $after->planVersionId === $v1 && $before->termId === $after->termId
         && $db->table('trf_commands')->count() === $commandCount, 'S1 must retain the v1 term and avoid write effects on read.');
 
-    $result = ['call' => DecideAccess::class.'::decide', 'outcome' => $after->outcome->value, 'pinned_plan' => $v1, 'published_plan' => $v2];
+    $aifina = SlotRegistry::forProduct('aifina');
+    $airesto = SlotRegistry::forProduct('airesto');
+    ArchiveApplication::check(
+        $aifina->lookup('conf:warehouse') === 'conf:trade_warehouse'
+        && $aifina->normalize(['conf:warehouse', 'app:accounting']) === ['app:accounting', 'conf:trade_warehouse']
+        && in_array('app:resto_core', $airesto->keys, true),
+        'SlotRegistry profiles must resolve aliases and isolate product slots.',
+    );
+    try {
+        $aifina->normalize(['conf:unknown_slot']);
+        throw new RuntimeException('SlotRegistry must reject unknown slots.');
+    } catch (InvalidArgumentException) {
+    }
+
+    $kp = sodium_crypto_sign_keypair();
+    $exporter = new SignedSnapshotExporter(
+        $decide,
+        storageGaugeReader: static fn (): array => ['used_bytes' => '512', 'max_storage_bytes' => '10240'],
+        finiteGrantsReader: static fn (): array => [['grant_id' => 'g1', 'limit_minor' => '1000', 'remaining_minor' => '800']],
+    );
+    $issuedAt = new DateTimeImmutable('2026-12-01T00:00:00Z');
+    $snapshot = $exporter->exportCommercialSnapshot(
+        spaceId: $space,
+        subject: new Ref('org', 'account', 'ten_01JEC9Q7K1M4N8P2R6S9T3V5WX'),
+        assignmentRevisionId: 'trf_rev_01JEC9R2T5V8W1X4Y7Z0A3B6C9',
+        policyEpoch: 1,
+        fundingMode: 'direct',
+        activeSlots: ['app:accounting'],
+        issuedAt: $issuedAt,
+        expiresAt: $issuedAt->modify('+30 days'),
+        quotas: [
+            'max_active_orgs' => 1,
+            'max_concurrent_seats' => 2,
+            'max_storage_bytes' => '10240',
+            'monthly_ai_credits_minor' => '1000',
+        ],
+        serviceKeyId: 'consumer-key',
+        secretKey: sodium_crypto_sign_secretkey($kp),
+        metadata: ['product_code' => 'aifina', 'edition' => 'standard'],
+    );
+    $env = json_decode(CanonicalJson::encode($snapshot->toArray()), associative: false, flags: JSON_THROW_ON_ERROR);
+    $env->payload = json_decode($snapshot->canonicalJson, associative: false, flags: JSON_THROW_ON_ERROR);
+    $rawSnapshot = CanonicalJson::encode($env);
+    $keys = ['consumer-key' => sodium_crypto_sign_publickey($kp)];
+    $parsed = CompatibleSnapshotReader::read($rawSnapshot, SnapshotProfile::TarifflerPhpExtendedV1, $keys);
+    ArchiveApplication::check(
+        $parsed->rawBytes === $rawSnapshot
+        && $parsed->rawSha256 === hash('sha256', $rawSnapshot)
+        && $parsed->productCode === 'aifina'
+        && $parsed->edition === 'standard'
+        && $parsed->activeSlots === ['app:accounting'],
+        'CompatibleSnapshotReader must round-trip extended commercial snapshots.',
+    );
+    foreach ([
+        [SnapshotProfile::ParitoneClosedV1, $rawSnapshot],
+        [SnapshotProfile::TarifflerPhpExtendedV1, str_replace('"standard"', '"tampered"', $rawSnapshot)],
+    ] as [$wrongProfile, $badBytes]) {
+        try {
+            CompatibleSnapshotReader::read($badBytes, $wrongProfile, $keys);
+            throw new RuntimeException('CompatibleSnapshotReader must fail closed on wrong profile or tampered bytes.');
+        } catch (InvalidArgumentException) {
+        }
+    }
+
+    $result = [
+        'call' => DecideAccess::class.'::decide',
+        'outcome' => $after->outcome->value,
+        'pinned_plan' => $v1,
+        'published_plan' => $v2,
+        'release_contracts' => [
+            'slot_profiles' => ['aifina', 'airesto'],
+            'compatible_reader' => 'verified',
+        ],
+    ];
     if ($profile === 'dev-testkit') {
         $clock = new FrozenClock(new DateTimeImmutable('2026-12-01T00:59:59+01:00'));
         $authority = new FakeAuthority($clock);

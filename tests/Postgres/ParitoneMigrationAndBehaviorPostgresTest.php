@@ -21,6 +21,7 @@ use Tariffler\Quotas\Enums\ReservationState;
 use Tariffler\Quotas\Paritone\QuotaBehaviorEngine;
 use Tariffler\Quotas\QuotasServiceProvider;
 use Tariffler\Quotas\Usage\DispatchReservation;
+use Tariffler\Sponsorship\SponsorshipServiceProvider;
 use Tariffler\Testkit\ScenarioFixtures as Fixture;
 use Tariffler\Tests\Consumer\QuotaFixture;
 use Tariffler\Tests\Consumer\QuotaSandbox;
@@ -32,7 +33,7 @@ final class ParitoneMigrationAndBehaviorPostgresTest extends TestCase
 {
     protected function getPackageProviders($app): array
     {
-        return [PluginsServiceProvider::class, TarifflerServiceProvider::class, QuotasServiceProvider::class];
+        return [PluginsServiceProvider::class, TarifflerServiceProvider::class, QuotasServiceProvider::class, SponsorshipServiceProvider::class];
     }
 
     public function test_pg19_migrations_match_byte_for_byte_and_enforce_usage_split_trigger(): void
@@ -61,11 +62,12 @@ final class ParitoneMigrationAndBehaviorPostgresTest extends TestCase
                 $pdo->exec(str_replace('__SCHEMA__', 'public', $step['sql']));
             }
             $pdo->commit();
-            self::assertSame(40, (int) $pdo->query("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname LIKE 'trf_%'")->fetchColumn());
+            self::assertSame(41, (int) $pdo->query("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname LIKE 'trf_%'")->fetchColumn());
             self::assertSame(8, (int) $pdo->query("SELECT count(*) FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid WHERE c.relname LIKE 'trf_%' AND k.contype = 'x'")->fetchColumn());
             self::assertSame('{"type": "t", "namespace": "ns", "external_id": "1"}', (string) $pdo->query("SELECT trf_ref_key('{\"namespace\":\"ns\",\"type\":\"t\",\"external_id\":\"1\"}'::jsonb)")->fetchColumn());
             self::assertStringContainsString('pending_reconciliation', (string) $pdo->query("SELECT string_agg(pg_get_constraintdef(oid), ' ') FROM pg_constraint WHERE conrelid = 'trf_reservations'::regclass AND contype = 'c'")->fetchColumn());
             self::assertUsageSplitTrigger($pdo);
+            self::assertLaravelSchemaParity($pdo);
             $pdo = null;
         } finally {
             $admin->exec("DROP DATABASE IF EXISTS $dbStandalone WITH (FORCE)");
@@ -165,6 +167,42 @@ final class ParitoneMigrationAndBehaviorPostgresTest extends TestCase
             $f->advance('+30 seconds');
             $late = $svc->escalateExpiredDispatch($f->space, $disp->reservationId, $disp->stateVersion, $disp->fence, ReservationState::Dispatching);
             self::assertSame([CommandResultCode::Succeeded, 'pending_reconciliation'], [$late->command->resultCode, $f->db->table('trf_reservations')->where('id', $h2->reservationId)->value('state')]);
+        } finally {
+            $sandbox->close();
+        }
+    }
+
+    private static function assertLaravelSchemaParity(PDO $paritonePdo): void
+    {
+        $sandbox = new QuotaSandbox;
+        $sandbox->open(freezeClock: false);
+        try {
+            $laravel = $sandbox->connection();
+            $schema = $sandbox->schema();
+            $prefix = $laravel->getTablePrefix();
+            $fetch = static function (PDO $pdo, string $nsp, string $pfx): array {
+                $stmt = $pdo->prepare(<<<'SQL'
+                    SELECT substr(c.relname, length(:pfx) + 1) AS table_name,
+                           a.attname AS column_name,
+                           format_type(a.atttypid, a.atttypmod) AS column_type,
+                           a.attnotnull AS not_null
+                    FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    JOIN pg_attribute a ON a.attrelid = c.oid
+                    WHERE n.nspname = :nsp
+                      AND c.relkind = 'r'
+                      AND starts_with(c.relname, :pfx || 'trf_')
+                      AND a.attnum > 0
+                      AND NOT a.attisdropped
+                    ORDER BY 1, 2
+                    SQL);
+                $stmt->execute(['nsp' => $nsp, 'pfx' => $pfx]);
+
+                return $stmt->fetchAll(PDO::FETCH_ASSOC);
+            };
+            $expected = $fetch($paritonePdo, 'public', '');
+            $actual = $fetch($laravel->getPdo(), $schema, $prefix);
+            self::assertSame($expected, $actual, 'Laravel migrations and Paritone SQL schemas diverged.');
         } finally {
             $sandbox->close();
         }

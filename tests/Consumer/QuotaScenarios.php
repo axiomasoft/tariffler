@@ -22,11 +22,15 @@ use Tariffler\Core\Enums\DecisionOutcome;
 use Tariffler\Core\Enums\DecisionReason;
 use Tariffler\Quotas\Console\SweepReservations;
 use Tariffler\Quotas\Contracts\BillableFeed;
+use Tariffler\Quotas\Contracts\BillableFeedV2;
 use Tariffler\Quotas\Contracts\DeliveryEvidence;
+use Tariffler\Quotas\Contracts\UsageTransitionGuard;
 use Tariffler\Quotas\Data\AllocationResult;
 use Tariffler\Quotas\Data\BillableLine;
 use Tariffler\Quotas\Data\BillableWindow;
 use Tariffler\Quotas\Data\DeliveryAcknowledgement;
+use Tariffler\Quotas\Data\FeedAcknowledgementRequest;
+use Tariffler\Quotas\Data\FeedScope;
 use Tariffler\Quotas\Data\GaugeSample;
 use Tariffler\Quotas\Data\GaugeSeries;
 use Tariffler\Quotas\Data\PreapprovedBasis;
@@ -35,9 +39,13 @@ use Tariffler\Quotas\Data\ResolutionEvidence;
 use Tariffler\Quotas\Data\SourcePosition;
 use Tariffler\Quotas\Data\UsageFact;
 use Tariffler\Quotas\Data\WindowManifest;
+use Tariffler\Quotas\Delivery\DatabaseBillableFeed;
+use Tariffler\Quotas\Delivery\DatabaseDeliveryEvidence;
 use Tariffler\Quotas\Delivery\DeliveryDigest;
 use Tariffler\Quotas\Delivery\RecordSourceInput;
 use Tariffler\Quotas\Delivery\SealWindow;
+use Tariffler\Quotas\Enums\FeedAckOutcome;
+use Tariffler\Quotas\Enums\FeedPositionStatus;
 use Tariffler\Quotas\Enums\GaugeMetric;
 use Tariffler\Quotas\Enums\GaugeSampleState;
 use Tariffler\Quotas\Enums\MeterAggregation;
@@ -49,6 +57,8 @@ use Tariffler\Quotas\Funding\GrantSchedule;
 use Tariffler\Quotas\Meters\SeatOccupancy;
 use Tariffler\Quotas\Meters\StorageGauge;
 use Tariffler\Quotas\Storage\QuotaStore;
+use Tariffler\Quotas\Storage\StreamStore;
+use Tariffler\Quotas\Storage\UsageStore;
 use Tariffler\Quotas\Storage\VerifyProjections;
 use Tariffler\Quotas\Usage\ReadUsage;
 use Tariffler\Quotas\Usage\ResolveAllocation;
@@ -398,6 +408,107 @@ final readonly class QuotaScenarios
         Check::same([], $this->app->make(VerifyProjections::class)->verify($f->space), 'Unavailable original capacity replay');
 
         return ['150' => ['150', '0', '0'], '540' => ['200', '300', '40', 'platform_absorbed'], 'original_lot_spent' => ['100', '0', '50']];
+    }
+
+    public function releaseContracts(): array
+    {
+        [$f, , , , , $window, $end] = $this->sharedFixture();
+        $a = $this->send($f, 'A', 'v2-a', '800', ['800', '0']);
+        $b = $this->send($f, 'B', 'v2-b', '500', ['200', '300']);
+        $p1 = $this->position($window, 'november', '1');
+        $p2 = $this->position($window, 'november', '2');
+        $f->settle('A', $a, $f->fact($a, 'v2-a', '800', $p1));
+        $f->settle('B', $b, $f->fact($b, 'v2-b', '500', $p2));
+        $inputs = $this->app->make(RecordSourceInput::class);
+        $source = Fixture::ref('source', 'quota-worker');
+        Check::same(true, $inputs->attest($f->space, $window, 'worker/november', $source, 1, '1', '2', '2',
+            DeliveryDigest::pairs(self::pairs($p1, $p2)), $end), 'V2 source attestation');
+
+        $scope = new FeedScope(
+            $f->space,
+            'consumer-v2',
+            Fixture::ref('seller', $f->space),
+            'test',
+            Fixture::ref('source', 'billium'),
+        );
+        $this->app->instance(DeliveryEvidence::class, new DatabaseDeliveryEvidence($this->app->make(StreamStore::class), $scope));
+        $this->app->forgetInstance(BillableFeedV2::class);
+        $feedV2 = $this->app->make(BillableFeedV2::class);
+        Check::same(true, $feedV2 instanceof DatabaseBillableFeed, 'BillableFeedV2 resolves to DatabaseBillableFeed');
+
+        $boundary = $feedV2->openWindow($scope, $window);
+        $page = $feedV2->readPage($scope, $boundary, '0', 1);
+        Check::same(1, count($page->lines), 'V2 bounded page size');
+        [$line] = $page->lines;
+        $req = new FeedAcknowledgementRequest($line->outboxId, $line->outSeq, $line->digest, 'rcpt-v2-1');
+        $accepted = $feedV2->acknowledge($scope, $boundary, $req);
+        $replayed = $feedV2->acknowledge($scope, $boundary, $req);
+        $pos = $feedV2->position($scope, $boundary);
+        Check::same([FeedAckOutcome::Recorded, FeedAckOutcome::Replayed, FeedPositionStatus::Continuous, '1'],
+            [$accepted->outcome, $replayed->outcome, $pos->status, $pos->confirmedThrough], 'V2 acknowledge & replay');
+
+        $sealResult = $this->app->make(SealWindow::class)->seal($f->space, $window);
+        Check::same([null, 1], [$sealResult->reason, $sealResult->manifest?->generation], 'DatabaseDeliveryEvidence seals window');
+
+        $conflict = $feedV2->acknowledge($scope, $boundary, new FeedAcknowledgementRequest($line->outboxId, $line->outSeq, str_repeat('0', 64), 'rcpt-conflict'));
+        Check::same([FeedAckOutcome::Conflict, $line->digest], [$conflict->outcome, $conflict->committedDigest], 'V2 conflict preserves original');
+
+        Check::same(false, $this->app->bound(UsageTransitionGuard::class), 'UsageTransitionGuard unbound by default');
+        $allowGuard = false;
+        $calls = 0;
+        $guard = new class($allowGuard, $calls) implements UsageTransitionGuard
+        {
+            public function __construct(private bool &$allow, private int &$calls) {}
+
+            public function reopenWindows(PostgresConnection $db, Closure $update): void
+            {
+                $update();
+            }
+
+            public function casReservation(PostgresConnection $db, Closure $update): void
+            {
+                $this->calls++;
+                if (! $this->allow) {
+                    throw new RuntimeException('consumer_guard_veto');
+                }
+                $update();
+            }
+        };
+        $this->app->forgetInstance(UsageStore::class);
+        $this->app->forgetScopedInstances();
+        $this->app->instance(UsageTransitionGuard::class, $guard);
+        try {
+            $gf = $this->fixture();
+            $school = $gf->query('B')->beneficiary;
+            $gBasis = Fixture::ref('basis', 'guard-basis');
+            $gAssign = $gf->assign('guard', $school, basis: $gBasis, payer: $school);
+            $gPool = $gf->pool('guard-pool');
+            $gf->bind('B', $gAssign, $gBasis, 'direct', $gPool, '100');
+            $this->issue($gf, $gPool, '100', 'guard-grant');
+            $gf->window('november', $gf->start, $gf->start->modify('+1 month'), $gBasis);
+            $hold = $gf->reserve('B', 'guarded-hold', '10');
+            Check::result($hold->command);
+            try {
+                $gf->release('B', 'guarded-hold', $hold);
+                throw new RuntimeException('Expected UsageTransitionGuard veto.');
+            } catch (RuntimeException $e) {
+                Check::same('consumer_guard_veto', $e->getMessage(), 'Guard veto propagates');
+            }
+            Check::same('held', $gf->db->table('trf_reservations')->where('id', $hold->reservationId)->value('state'), 'Veto rolls back release');
+            $allowGuard = true;
+            $released = $gf->release('B', 'guarded-hold', $hold);
+            Check::same([ReservationState::Released, 2], [$released->state, $calls], 'Guard permits release on retry');
+        } finally {
+            $this->app->offsetUnset(UsageTransitionGuard::class);
+            $this->app->forgetInstance(UsageStore::class);
+            $this->app->forgetScopedInstances();
+        }
+
+        return [
+            'billable_feed_v2' => 'verified',
+            'delivery_evidence' => 'verified',
+            'usage_transition_guard' => 'verified',
+        ];
     }
 
     private function fixture(): Check

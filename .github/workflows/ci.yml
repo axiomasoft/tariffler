@@ -10,7 +10,7 @@ on:
       suite:
         description: Checks to run
         type: choice
-        options: [all, quality, unit, postgres, consumer]
+        options: [all, quality, rust, unit, postgres, consumer]
         default: all
 
 permissions:
@@ -30,6 +30,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       quality: ${{ steps.select.outputs.quality }}
+      rust: ${{ steps.select.outputs.rust }}
       unit: ${{ steps.select.outputs.unit }}
       postgres: ${{ steps.select.outputs.postgres }}
       archive: ${{ steps.select.outputs.archive }}
@@ -86,12 +87,38 @@ jobs:
       - uses: ./.github/actions/php
         with:
           php: '8.6'
+      - name: Lint shell scripts
+        run: shellcheck scripts/*.sh
       - name: Validate manifests, audit locked dependencies and analyse
         run: |
           composer validate --strict
           for manifest in packages/*/composer.json; do composer validate --strict --no-check-publish "$manifest"; done
           composer audit --locked
           composer ci:lint
+
+  rust:
+    needs: plan
+    if: needs.plan.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/paritone-runner/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust/paritone-runner/Cargo.toml', 'rust/paritone-runner/src/**') }}
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Check and test standalone Rust paritone-runner
+        run: |
+          rustc --version
+          cargo check --manifest-path rust/paritone-runner/Cargo.toml --all-targets
+          cargo test --manifest-path rust/paritone-runner/Cargo.toml
+          cargo run --quiet --manifest-path rust/paritone-runner/Cargo.toml -- verify-manifest migrations/manifest.json migrations/pg19
 
   unit:
     needs: plan
@@ -109,8 +136,18 @@ jobs:
       - uses: ./.github/actions/php
         with:
           php: ${{ matrix.php }}
-          coverage: 'none'
-      - run: composer ci:test
+          coverage: 'pcov'
+      - name: Run unit tests with pcov line coverage
+        run: |
+          composer ci:test -- --coverage-clover "$RUNNER_TEMP/unit-clover.xml"
+          python3 -B .github/scripts/coverage_report.py "$RUNNER_TEMP/unit-clover.xml" --min-line-coverage 30 >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tariffler-unit-coverage-${{ matrix.php }}
+          path: ${{ runner.temp }}/unit-clover.xml
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
 
   postgres:
     needs: plan
@@ -219,7 +256,7 @@ jobs:
   gate:
     name: ${{ github.event_name == 'workflow_dispatch' && 'Tariffler manual result' || 'Tariffler CI gate' }}
     if: always()
-    needs: [plan, workflow, quality, unit, postgres, archive, consumer]
+    needs: [plan, workflow, quality, rust, unit, postgres, archive, consumer]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

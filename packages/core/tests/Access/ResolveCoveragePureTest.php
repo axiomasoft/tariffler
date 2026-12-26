@@ -76,9 +76,9 @@ final class ResolveCoveragePureTest extends TestCase
             $result = ResolveCoverage::selectPure($perm, termIdsByVersion: $termIds);
             self::assertNull($result['reason']);
             self::assertNotNull($result['winner']);
-            self::assertSame($first['winner']->includedFunding?->key(), $result['winner']->includedFunding?->key());
-            self::assertSame($first['winner']->overageFunding?->key(), $result['winner']->overageFunding?->key());
-            self::assertSame($first['winner']->payerRef?->key(), $result['winner']->payerRef?->key());
+            self::assertSame($first['winner']->includedFunding->key(), $result['winner']->includedFunding->key());
+            self::assertSame($first['winner']->overageFunding->key(), $result['winner']->overageFunding->key());
+            self::assertSame($first['winner']->payerRef->key(), $result['winner']->payerRef->key());
             self::assertSame($first['winner']->assignmentId, $result['winner']->assignmentId);
             self::assertSame($first['winner']->evidences, $result['winner']->evidences);
         }
@@ -92,8 +92,9 @@ final class ResolveCoveragePureTest extends TestCase
         foreach ([[$delegatedLow, $direct], [$direct, $delegatedLow]] as $pair) {
             $res = ResolveCoverage::selectPure($pair, termIdsByVersion: $termIds);
             self::assertNull($res['reason']);
-            self::assertSame(FundingMode::SelfPay, $res['winner']?->fundingMode);
-            self::assertSame($directBasis->key(), $res['winner']?->includedFunding?->key());
+            self::assertNotNull($res['winner']);
+            self::assertSame(FundingMode::SelfPay, $res['winner']->fundingMode);
+            self::assertSame($directBasis->key(), $res['winner']->includedFunding?->key());
             self::assertSame('lower_rank', $res['dispositions'][1]['disposition']);
         }
     }

@@ -174,34 +174,36 @@ final class SignedSnapshotExporterTest extends TestCase
         $publicKey = sodium_crypto_sign_publickey($keypair);
 
         $exporter = $this->makeExporter();
+        /** @var array<string, array<string, mixed>> $features */
+        $features = [
+            'empty.obj' => [
+                'outcome' => 'allow',
+                'reason' => 'allowed',
+                'rule_state' => 'enabled',
+                'limit_minor' => null,
+                'attributes' => (object) [
+                    'nested_obj' => (object) [],
+                    'nested_list' => [],
+                    'numeric_key_obj' => (object) ['0' => 'zero'],
+                    'large_number' => 1e20,
+                    'large_string' => '100000000000000000000',
+                ],
+            ],
+            '42' => [
+                'outcome' => 'allow',
+                'reason' => 'allowed',
+                'rule_state' => 'unlimited',
+                'limit_minor' => null,
+                'attributes' => (object) [],
+            ],
+        ];
         $snapshot = $exporter->exportPayload(
             '01940000-0000-7000-8000-000000000001',
             new Ref('acme', 'workspace', 'ws-1'),
             3,
             new DateTimeImmutable('2026-11-30T00:00:00Z'),
             new DateTimeImmutable('2026-11-30T00:05:00Z'),
-            [
-                'empty.obj' => [
-                    'outcome' => 'allow',
-                    'reason' => 'allowed',
-                    'rule_state' => 'enabled',
-                    'limit_minor' => null,
-                    'attributes' => (object) [
-                        'nested_obj' => (object) [],
-                        'nested_list' => [],
-                        'numeric_key_obj' => (object) ['0' => 'zero'],
-                        'large_number' => 1e20,
-                        'large_string' => '100000000000000000000',
-                    ],
-                ],
-                '42' => [
-                    'outcome' => 'allow',
-                    'reason' => 'allowed',
-                    'rule_state' => 'unlimited',
-                    'limit_minor' => null,
-                    'attributes' => (object) [],
-                ],
-            ],
+            $features,
             [],
             'kid-obj',
             $secretKey,
@@ -259,7 +261,7 @@ final class SignedSnapshotExporterTest extends TestCase
         $decide = new DecideAccess(
             new UnavailableAuthorityVerifier,
             new AuthorityHeads,
-            new CatalogStore(new CommandJournal, $handlers),
+            new CatalogStore(new CommandJournal),
             new ResolveCoverage($extensions),
             $handlers,
         );

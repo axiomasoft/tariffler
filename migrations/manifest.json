@@ -11,6 +11,7 @@
     {"version": 1, "file": "001_core_catalog.sql", "sha256": "ba9546813c82fea5254601c04fb87999313f20c0cf4c3a9806dabd61a61c29ba"},
     {"version": 2, "file": "002_quotas_funding_usage.sql", "sha256": "84e64c610395ee240693825e041043287b64aa5d223319216846b1981e6c9281"},
     {"version": 3, "file": "003_quotas_delivery_occupancy.sql", "sha256": "21756340a609417ee42fa7bf989f5ae58db7074449541f78d7c7c9e3f532cc73"},
-    {"version": 4, "file": "004_sponsorship.sql", "sha256": "13db022cb54b0a8f9bf3e041cd6ac08e238f59275ebdd7bbb0b6103bac07fa96"}
+    {"version": 4, "file": "004_sponsorship.sql", "sha256": "13db022cb54b0a8f9bf3e041cd6ac08e238f59275ebdd7bbb0b6103bac07fa96"},
+    {"version": 5, "file": "005_quotas_delivery_receipts.sql", "sha256": "317be62eb04560996de0b495df2048649debbb5261c20c9c91140e55e7fb4b9b"}
   ]
 }

@@ -22,6 +22,7 @@ class Routing(unittest.TestCase):
 
     def test_archive_dependency_and_manual_isolation(self):
         self.assertEqual(ci.select("workflow_dispatch", "consumer", ["composer.json"], []), {"archive", "consumer"})
+        self.assertEqual(ci.select("workflow_dispatch", "rust", ["composer.json"], []), {"rust"})
         for event, suite, files in [("push", "unit", ["composer.json"]), ("workflow_dispatch", "postgres", []),
                                    ("workflow_dispatch", "typo", ["composer.json"])]:
             with self.subTest(event=event, suite=suite), self.assertRaises(ValueError):

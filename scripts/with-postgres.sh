@@ -49,7 +49,8 @@ container=$(docker run --detach --rm "${labels[@]}" --publish "$DB_HOST::5432" \
     -c max_connections=300 -c fsync=off -c synchronous_commit=off -c full_page_writes=off)
 trap 'docker stop "$container" >/dev/null' EXIT
 binding=$(docker port "$container" 5432/tcp)
-export DB_PORT=${binding##*:} TARIFFLER_PG_CONTAINER="$container"
+DB_PORT="${binding##*:}"
+export DB_PORT TARIFFLER_PG_CONTAINER="$container"
 
 for ((attempt = 0; attempt < 30; attempt++)); do
     if docker exec "$container" pg_isready -h 127.0.0.1 -U "$DB_USERNAME" -d "$DB_DATABASE" >/dev/null; then

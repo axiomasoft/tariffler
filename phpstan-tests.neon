@@ -1,0 +1,30 @@
+parameters:
+    level: 5
+    treatPhpDocTypesAsCertain: false
+    scanFiles:
+        - tests/Arch/PackageGraphTest.php
+    paths:
+        - scripts/build-dist.php
+        - scripts/verify-dist.php
+        - scripts/check-schema-parity.php
+        - tests/Unit
+        - tests/Arch
+        - tests/Consumer/QuotaSandbox.php
+        - tests/Consumer/CoreOnlyApplication.php
+        - packages/testkit/tests
+        - packages/quotas/tests/Unit
+        - packages/quotas/tests/Meters/SeatOccupancyS02aTest.php
+        - packages/quotas/tests/Meters/StorageGaugeQ08Test.php
+        - packages/quotas/tests/Meters/StorageGaugeS02bTest.php
+        - packages/core/tests/Access/CompatibleSnapshotReaderTest.php
+        - packages/core/tests/Access/DecideAccessPureTest.php
+        - packages/core/tests/Access/ResolveCoveragePureTest.php
+        - packages/core/tests/Access/RestoTariffTest.php
+        - packages/core/tests/Access/SignedSnapshotExporterTest.php
+        - packages/core/tests/Catalog/AssignPlanPureTest.php
+        - packages/core/tests/Catalog/LegacySlotRecordReaderTest.php
+        - packages/core/tests/Catalog/PublishPlanVersionPureTest.php
+        - packages/core/tests/Catalog/RetirePlanVersionPureTest.php
+        - packages/core/tests/Catalog/SetOverridePureTest.php
+        - packages/core/tests/Catalog/SlotRegistryProfileTest.php
+    tmpDir: build/phpstan-tests

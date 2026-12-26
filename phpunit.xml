@@ -6,18 +6,47 @@
          failOnEmptyTestSuite="true"
          failOnRisky="true"
          failOnSkipped="true">
+    <source>
+        <include>
+            <directory>packages/core/src</directory>
+            <directory>packages/quotas/src</directory>
+            <directory>packages/sponsorship/src</directory>
+        </include>
+    </source>
     <testsuites>
         <testsuite name="unit">
             <directory>tests/Unit</directory>
             <directory>packages/quotas/tests/Unit</directory>
             <directory>packages/testkit/tests/Contracts</directory>
+            <file>packages/quotas/tests/Meters/SeatOccupancyS02aTest.php</file>
+            <file>packages/quotas/tests/Meters/StorageGaugeQ08Test.php</file>
+            <file>packages/quotas/tests/Meters/StorageGaugeS02bTest.php</file>
+            <directory suffix="PureTest.php">packages/core/tests/Access</directory>
+            <directory suffix="PureTest.php">packages/core/tests/Catalog</directory>
+            <file>packages/core/tests/Access/CompatibleSnapshotReaderTest.php</file>
+            <file>packages/core/tests/Access/RestoTariffTest.php</file>
+            <file>packages/core/tests/Access/SignedSnapshotExporterTest.php</file>
+            <file>packages/core/tests/Catalog/LegacySlotRecordReaderTest.php</file>
+            <file>packages/core/tests/Catalog/SlotRegistryProfileTest.php</file>
         </testsuite>
         <testsuite name="postgres">
             <directory>tests/Postgres</directory>
             <directory>packages/core/tests/Access</directory>
             <directory>packages/core/tests/Catalog</directory>
             <directory>packages/quotas/tests/Postgres</directory>
+            <file>packages/quotas/tests/Meters/SeatOccupancyS02aPostgresTest.php</file>
             <directory>packages/sponsorship/tests/Coverage</directory>
+            <exclude>packages/core/tests/Access/DecideAccessPureTest.php</exclude>
+            <exclude>packages/core/tests/Access/ResolveCoveragePureTest.php</exclude>
+            <exclude>packages/core/tests/Access/CompatibleSnapshotReaderTest.php</exclude>
+            <exclude>packages/core/tests/Access/RestoTariffTest.php</exclude>
+            <exclude>packages/core/tests/Access/SignedSnapshotExporterTest.php</exclude>
+            <exclude>packages/core/tests/Catalog/AssignPlanPureTest.php</exclude>
+            <exclude>packages/core/tests/Catalog/PublishPlanVersionPureTest.php</exclude>
+            <exclude>packages/core/tests/Catalog/RetirePlanVersionPureTest.php</exclude>
+            <exclude>packages/core/tests/Catalog/SetOverridePureTest.php</exclude>
+            <exclude>packages/core/tests/Catalog/LegacySlotRecordReaderTest.php</exclude>
+            <exclude>packages/core/tests/Catalog/SlotRegistryProfileTest.php</exclude>
         </testsuite>
     </testsuites>
 </phpunit>

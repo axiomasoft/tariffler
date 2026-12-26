@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-LANES = ("quality", "unit", "postgres", "archive", "consumer")
+LANES = ("quality", "rust", "unit", "postgres", "archive", "consumer")
 PRODUCT_DIRS = {"packages", "tests", "examples", "resources", "src", "database"}
 MANIFESTS = {"composer.json", "composer.lock"}
 
@@ -23,7 +23,7 @@ def document_path(name):
 
 
 def select(event, suite, head_paths, changed):
-    if suite not in ("all", "quality", "unit", "postgres", "consumer"):
+    if suite not in ("all", "quality", "rust", "unit", "postgres", "consumer"):
         raise ValueError(f"Unknown suite: {suite}")
     runtime = any(map(product_path, head_paths)) or any(map(product_path, changed))
     if suite != "all":

@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Tariffler\Quotas\Tests\Unit;
 
 use PHPUnit\Framework\TestCase;
-use stdClass;
 use Tariffler\Core\Catalog\CatalogRejection;
 use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\Ref;
@@ -142,7 +141,6 @@ final class SealWindowQ14Test extends TestCase
         self::assertArrayHasKey('worker/period', $parsed);
         self::assertSame($source->key(), $parsed['worker/period']->key());
 
-        /** @var stdClass&object{id: string, space_id: string, export_partition: string, period_ref: string, starts_at: string, ends_at: string, status: string, generation: int, sealed_out_through: ?numeric-string, required_inputs: string, input_watermark_at: ?string, dirty: bool, series_revision_digest: ?string, seller_ref: ?string, environment: ?string, billium_source_ref: ?string} $window */
         $window = (object) [
             'id' => '00000000-0000-4000-8000-000000000001',
             'space_id' => '00000000-0000-4000-8000-000000000002',
@@ -151,6 +149,7 @@ final class SealWindowQ14Test extends TestCase
             'starts_at' => '2026-11-01T00:00:00.000000Z',
             'ends_at' => '2026-12-01T00:00:00.000000Z',
             'status' => 'open',
+            'basis_refs' => '[]',
             'generation' => 1,
             'sealed_out_through' => null,
             'required_inputs' => $encoded,
