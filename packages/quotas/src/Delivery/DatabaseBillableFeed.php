@@ -8,6 +8,7 @@ use Closure;
 use Illuminate\Database\PostgresConnection;
 use InvalidArgumentException;
 use stdClass;
+use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Quotas\Contracts\BillableFeed;
 use Tariffler\Quotas\Contracts\BillableFeedV2;
 use Tariffler\Quotas\Contracts\DeliveryEvidence;
@@ -231,9 +232,10 @@ final readonly class DatabaseBillableFeed implements BillableFeed, BillableFeedV
                 );
             }
 
+            $scopeDigest = $scope->digest();
             $key = [
                 'space_id' => $scope->spaceId,
-                'scope_digest' => $scope->digest(),
+                'scope_digest' => $scopeDigest,
                 'outbox_id' => $line->id,
             ];
             $existing = $this->lockReceipt($db, $key);
@@ -280,7 +282,7 @@ final readonly class DatabaseBillableFeed implements BillableFeed, BillableFeedV
                     ->first(['id']);
                 if ($predecessor !== null) {
                     $predAcked = $this->store->table($db, 'trf_delivery_receipts', $scope->spaceId)
-                        ->where('scope_digest', $scope->digest())
+                        ->where('scope_digest', $scopeDigest)
                         ->where('outbox_id', $predecessor->id)
                         ->where('conflicted', false)
                         ->whereNotNull('receipt_ref')
@@ -353,7 +355,7 @@ final readonly class DatabaseBillableFeed implements BillableFeed, BillableFeedV
                 $physicalGapAt = $expected;
                 break;
             }
-            if (! hash_equals($row->digest, hash('sha256', StreamStore::line($row)->payload))) {
+            if (! hash_equals($row->digest, self::payloadHash($row->payload))) {
                 return new FeedPosition(
                     $boundary,
                     $physicalPrefix,
@@ -391,27 +393,31 @@ final readonly class DatabaseBillableFeed implements BillableFeed, BillableFeedV
 
         $confirmed = MinorUnits::min($ack->count, $physicalPrefix);
         if ($ack->count === $confirmed && $confirmed !== '0') {
-            $expectedDigest = DeliveryDigest::pairs($prefixPairs);
-            if ($ack->count !== $physicalPrefix) {
-                $subset = [];
-                foreach ($prefixPairs as $pair) {
-                    $subset[] = $pair;
-                    if ($pair[0] === $confirmed) {
-                        break;
-                    }
+            if ($ack->digest === null) {
+                if ($ack->count === $boundary->outThrough && $physicalGapAt === null) {
+                    return new FeedPosition(
+                        $boundary,
+                        '0',
+                        FeedPositionStatus::Conflict,
+                        '1',
+                        true,
+                        'delivery_ack_digest_mismatch',
+                    );
                 }
-                $expectedDigest = DeliveryDigest::pairs($subset);
-            }
-            if (($ack->count === $boundary->outThrough && $physicalGapAt === null && $ack->digest === null)
-                || ($ack->digest !== null && ! hash_equals($expectedDigest, $ack->digest))) {
-                return new FeedPosition(
-                    $boundary,
-                    '0',
-                    FeedPositionStatus::Conflict,
-                    '1',
-                    true,
-                    'delivery_ack_digest_mismatch',
-                );
+            } else {
+                $digestPairs = $ack->count === $physicalPrefix
+                    ? $prefixPairs
+                    : array_slice($prefixPairs, 0, (int) $confirmed);
+                if (! hash_equals(DeliveryDigest::pairs($digestPairs), $ack->digest)) {
+                    return new FeedPosition(
+                        $boundary,
+                        '0',
+                        FeedPositionStatus::Conflict,
+                        '1',
+                        true,
+                        'delivery_ack_digest_mismatch',
+                    );
+                }
             }
         }
 
@@ -461,7 +467,7 @@ final readonly class DatabaseBillableFeed implements BillableFeed, BillableFeedV
             if ($row->out_seq !== $expected) {
                 return new FeedPosition($boundary, $confirmed, FeedPositionStatus::PhysicalGap, $expected, true, 'outbox_gap');
             }
-            if (! hash_equals($row->digest, hash('sha256', StreamStore::line($row)->payload))) {
+            if (! hash_equals($row->digest, self::payloadHash($row->payload))) {
                 return new FeedPosition($boundary, $confirmed, FeedPositionStatus::Conflict, $expected, true, 'outbox_digest_mismatch');
             }
             $seq = $row->out_seq;
@@ -606,6 +612,11 @@ final readonly class DatabaseBillableFeed implements BillableFeed, BillableFeedV
 
             return $read($db);
         });
+    }
+
+    private static function payloadHash(string $storedPayload): string
+    {
+        return hash('sha256', CanonicalJson::encode(CanonicalJson::decodeStoredObject($storedPayload)));
     }
 
     private static function validateLimit(int $limit, ?int $max = null): void

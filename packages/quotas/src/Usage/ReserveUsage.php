@@ -6,6 +6,7 @@ namespace Tariffler\Quotas\Usage;
 
 use DateTimeImmutable;
 use Illuminate\Database\PostgresConnection;
+use LogicException;
 use stdClass;
 use Tariffler\Core\Access\AuthorityHeads;
 use Tariffler\Core\Access\DecideAccess;
@@ -32,6 +33,7 @@ use Tariffler\Quotas\Storage\IssuesPreparedCommands;
 use Tariffler\Quotas\Storage\LockOrder;
 use Tariffler\Quotas\Storage\QuotaStore;
 use Tariffler\Quotas\Storage\UsageStore;
+use WeakMap;
 
 /**
  * @phpstan-import-type Part from UsageStore
@@ -52,8 +54,8 @@ final readonly class ReserveUsage
 
     public const int ADMISSION_SECONDS = 300;
 
-    /** @var \WeakMap<object, ?string> */
-    private \WeakMap $expectedVersions;
+    /** @var WeakMap<object, ?string> */
+    private WeakMap $expectedVersions;
 
     public function __construct(
         private CommandJournal $journal,
@@ -65,8 +67,8 @@ final readonly class ReserveUsage
         private UsageStore $store,
         private ?BillingRouteSupport $billing = null,
     ) {
-        $this->issued = new \WeakMap;
-        $this->expectedVersions = new \WeakMap;
+        $this->issued = new WeakMap;
+        $this->expectedVersions = new WeakMap;
     }
 
     /** @return array<string, mixed> */
@@ -114,7 +116,7 @@ final readonly class ReserveUsage
         $expectedBalanceVersion = $this->expectedVersions[$prepared] ?? null;
 
         return $this->store->executePreparedReserve($db, $prepared, function (PostgresConnection $tx, PreparedReservation $item) use ($expectedBalanceVersion): CommandEffect {
-            $proof = $item->proof ?? throw new \LogicException('Prepared reservation requires authority proof.');
+            $proof = $item->proof ?? throw new LogicException('Prepared reservation requires authority proof.');
 
             return $this->reserveLocked(
                 $tx,

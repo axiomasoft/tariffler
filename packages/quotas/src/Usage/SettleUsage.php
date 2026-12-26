@@ -7,6 +7,7 @@ namespace Tariffler\Quotas\Usage;
 use DateTimeImmutable;
 use Illuminate\Database\PostgresConnection;
 use InvalidArgumentException;
+use LogicException;
 use stdClass;
 use Tariffler\Core\Catalog\CatalogRejection;
 use Tariffler\Core\Contracts\AuthorityVerifier;
@@ -31,6 +32,7 @@ use Tariffler\Quotas\Storage\QuotaStore;
 use Tariffler\Quotas\Storage\StreamStore;
 use Tariffler\Quotas\Storage\UsageRevisions;
 use Tariffler\Quotas\Storage\UsageStore;
+use WeakMap;
 
 /**
  * @phpstan-import-type Consent from QuotaStore
@@ -47,8 +49,8 @@ final readonly class SettleUsage
 
     private StreamStore $streams;
 
-    /** @var \WeakMap<object, array{settlementVersion: ?string, stateVersion: ?int, fence: ?int}> */
-    private \WeakMap $expectedVersions;
+    /** @var WeakMap<object, array{settlementVersion: ?string, stateVersion: ?int, fence: ?int}> */
+    private WeakMap $expectedVersions;
 
     public function __construct(
         private UsageStore $store,
@@ -60,8 +62,8 @@ final readonly class SettleUsage
         private ?BillingRouteSupport $billing = null,
         ?StreamStore $streams = null,
     ) {
-        $this->issued = new \WeakMap;
-        $this->expectedVersions = new \WeakMap;
+        $this->issued = new WeakMap;
+        $this->expectedVersions = new WeakMap;
 
         $this->streams = $streams ?? new StreamStore($store);
     }
@@ -341,7 +343,7 @@ final readonly class SettleUsage
             ],
         ]);
         $snapshot = $this->store->snapshotById($db, $space, $id);
-        $part = $snapshot->record_part ?? throw new \LogicException('Record snapshot has no original consent part.');
+        $part = $snapshot->record_part ?? throw new LogicException('Record snapshot has no original consent part.');
         $result = $this->revisions->write($db, $space, $fact, $snapshot,
             UsageRevisions::digest($fact, $snapshot, approval: (array) $basis), [$part]);
         if ($gaugeWindow === null) {

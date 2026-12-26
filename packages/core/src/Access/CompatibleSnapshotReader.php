@@ -609,12 +609,6 @@ final readonly class CompatibleSnapshotReader
 
     private static function hasDuplicateKeys(string $json, stdClass $root): bool
     {
-        $members = <<<'REGEX'
-            ~"(?:[^"\\]++|\\.)*+"(*SKIP)(*F)|:~
-            REGEX;
-        $before = preg_match_all($members, $json);
-        $after = preg_match_all($members, CanonicalJson::encode($root));
-
-        return $before === false || $before !== $after;
+        return CanonicalJson::hasDuplicateKeys($json, $root);
     }
 }

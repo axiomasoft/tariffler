@@ -21,6 +21,7 @@ use Tariffler\Quotas\Storage\IssuesPreparedCommands;
 use Tariffler\Quotas\Storage\StreamStore;
 use Tariffler\Quotas\Storage\UsageRevisions;
 use Tariffler\Quotas\Storage\UsageStore;
+use WeakMap;
 
 /** @phpstan-import-type Window from UsageStore */
 final readonly class CorrectUsage
@@ -31,8 +32,8 @@ final readonly class CorrectUsage
 
     private StreamStore $streams;
 
-    /** @var \WeakMap<object, array{correctionVersion: ?string, headRevision: ?int, headDigest: ?string}> */
-    private \WeakMap $expectedVersions;
+    /** @var WeakMap<object, array{correctionVersion: ?string, headRevision: ?int, headDigest: ?string}> */
+    private WeakMap $expectedVersions;
 
     public function __construct(
         private UsageStore $store,
@@ -41,8 +42,8 @@ final readonly class CorrectUsage
         ?StreamStore $streams = null,
         private CommandJournal $journal = new CommandJournal,
     ) {
-        $this->issued = new \WeakMap;
-        $this->expectedVersions = new \WeakMap;
+        $this->issued = new WeakMap;
+        $this->expectedVersions = new WeakMap;
 
         $this->streams = $streams ?? new StreamStore($store);
     }

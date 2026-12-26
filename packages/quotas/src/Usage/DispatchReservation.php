@@ -29,6 +29,7 @@ use Tariffler\Quotas\Funding\ConfigureFunding;
 use Tariffler\Quotas\Storage\IssuesPreparedCommands;
 use Tariffler\Quotas\Storage\QuotaStore;
 use Tariffler\Quotas\Storage\UsageStore;
+use WeakMap;
 
 /**
  * @phpstan-import-type Reservation from UsageStore
@@ -57,7 +58,7 @@ final readonly class DispatchReservation
         private QuotaStore $quotas,
         private UsageStore $store,
     ) {
-        $this->issued = new \WeakMap;
+        $this->issued = new WeakMap;
     }
 
     /** @return array<string, mixed> */

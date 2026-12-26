@@ -8,3 +8,4 @@ vendor/
 /build/
 rust/paritone-runner/.deps/
 rust/paritone-runner/Cargo.lock
+rust/paritone-runner/target/

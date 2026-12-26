@@ -4,13 +4,10 @@ declare(strict_types=1);
 
 namespace Tariffler\Quotas\Usage;
 
-use DateMalformedStringException;
 use DateTimeImmutable;
-use InvalidArgumentException;
 use stdClass;
 use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\Ref;
-use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Quotas\Enums\AllocationKind;
 use Tariffler\Quotas\Funding\MinorUnits;
 use Tariffler\Quotas\Storage\LockOrder;
@@ -264,19 +261,19 @@ final class CorrectionPlanner
             'effective_plan' => $previousPlan,
         ];
 
-        $parsedQuantity = self::parseQuantity($quantity);
+        $parsedQuantity = PlannerSupport::parseQuantity($quantity);
         if ($parsedQuantity === null) {
             return $reject('invalid_quantity');
         }
-        $includedMax = self::parseQuantity($snapshot['included_max']);
-        $billableMax = self::parseQuantity($snapshot['billable_max']);
+        $includedMax = PlannerSupport::parseQuantity($snapshot['included_max']);
+        $billableMax = PlannerSupport::parseQuantity($snapshot['billable_max']);
         if ($includedMax === null || $billableMax === null) {
             return $reject('invalid_snapshot_maximum');
         }
 
-        $from = self::parseInstant($factFrom);
-        $until = self::parseInstant($factUntil);
-        $at = self::parseInstant($recordedAt);
+        $from = PlannerSupport::parseInstant($factFrom);
+        $until = PlannerSupport::parseInstant($factUntil);
+        $at = PlannerSupport::parseInstant($recordedAt);
         if (! $from instanceof DateTimeImmutable || ! $until instanceof DateTimeImmutable || ! $at instanceof DateTimeImmutable || $from >= $until) {
             return $reject('conflict');
         }
@@ -292,8 +289,8 @@ final class CorrectionPlanner
         }
 
         foreach ($snapshot['windows'] as $window) {
-            $winStart = self::parseInstant($window['starts_at']);
-            $winEnd = self::parseInstant($window['ends_at']);
+            $winStart = PlannerSupport::parseInstant($window['starts_at']);
+            $winEnd = PlannerSupport::parseInstant($window['ends_at']);
             if (! $winStart instanceof DateTimeImmutable || ! $winEnd instanceof DateTimeImmutable
                 || $from < $winStart || $until > $winEnd) {
                 return $reject('conflict');
@@ -301,8 +298,8 @@ final class CorrectionPlanner
         }
 
         foreach ($normalizedParts as $part) {
-            if (self::parseInstant($part['grant_expires_at']) === false
-                || self::parseInstant($part['grant_voided_at']) === false) {
+            if (PlannerSupport::parseInstant($part['grant_expires_at']) === false
+                || PlannerSupport::parseInstant($part['grant_voided_at']) === false) {
                 return $reject('invalid_grant_timestamp');
             }
         }
@@ -354,7 +351,7 @@ final class CorrectionPlanner
         }
 
         $consentWindowLimit = isset($snapshot['consent_window_limit'])
-            ? self::parseQuantity($snapshot['consent_window_limit'])
+            ? PlannerSupport::parseQuantity($snapshot['consent_window_limit'])
             : null;
 
         /** @var list<array{part: array{id: ?string, pool_id: ?string, grant_id: ?string, binding_window_id: ?string, consent_window_id: ?string, included_max: numeric-string, billable_max: numeric-string, pool_granted: ?numeric-string, pool_mode: ?string, pool_held: numeric-string, pool_used: numeric-string, grant_free: ?numeric-string, grant_expires_at: ?string, grant_voided_at: ?string, consent_cap_minor: numeric-string, consent_held: numeric-string, consent_used: numeric-string}, key: string, kind: AllocationKind::Included|AllocationKind::Billable, previous: numeric-string, free: numeric-string}> $slices */
@@ -377,7 +374,7 @@ final class CorrectionPlanner
                         '0',
                         bcsub($part['pool_granted'], bcadd($part['pool_held'], $part['pool_used'], 0), 0),
                     ),
-                    $part['grant_id'] !== null && ! self::grantClosed($part['grant_expires_at'], $part['grant_voided_at'], $at) => $part['grant_free'] ?? '0',
+                    $part['grant_id'] !== null && ! PlannerSupport::grantClosed($part['grant_expires_at'], $part['grant_voided_at'], $at) => $part['grant_free'] ?? '0',
                     default => '0',
                 };
                 $free = MinorUnits::min($free, $headroom);
@@ -497,7 +494,7 @@ final class CorrectionPlanner
                 }
             }
 
-            $expired = self::grantClosed($part['grant_expires_at'], $part['grant_voided_at'], $at)
+            $expired = PlannerSupport::grantClosed($part['grant_expires_at'], $part['grant_voided_at'], $at)
                 ? MinorUnits::max('0', bcsub('0', $used, 0))
                 : '0';
 
@@ -645,56 +642,7 @@ final class CorrectionPlanner
      */
     public static function matchMovements(array $plannedMovements, array $persistedMovements): array
     {
-        $plannedKeys = [];
-        foreach ($plannedMovements as $m) {
-            $plannedKeys[] = $m['match_key'];
-        }
-        sort($plannedKeys, SORT_STRING);
-
-        $persistedKeys = [];
-        foreach ($persistedMovements as $row) {
-            $r = is_array($row) ? $row : (array) $row;
-            $persistedKeys[] = SettlePlanner::movementMatchKey(
-                self::str($r['kind'] ?? ''),
-                self::nullableStr($r['pool_id'] ?? null),
-                self::nullableStr($r['grant_id'] ?? null),
-                self::nullableStr($r['binding_window_id'] ?? null),
-                self::nullableStr($r['consent_window_id'] ?? null),
-                self::str($r['delta_held'] ?? '0'),
-                self::str($r['delta_used'] ?? '0'),
-                self::str($r['delta_expired'] ?? '0'),
-                self::str($r['cap_held_delta'] ?? '0'),
-                self::str($r['cap_used_delta'] ?? '0'),
-                self::str($r['limit_held_delta'] ?? '0'),
-                self::str($r['limit_used_delta'] ?? '0'),
-            );
-        }
-        sort($persistedKeys, SORT_STRING);
-
-        $missing = [];
-        $unexpected = [];
-        $plannedCounts = array_count_values($plannedKeys);
-        $persistedCounts = array_count_values($persistedKeys);
-        $allKeys = array_unique([...array_keys($plannedCounts), ...array_keys($persistedCounts)]);
-        sort($allKeys, SORT_STRING);
-        foreach ($allKeys as $key) {
-            $pCount = $plannedCounts[$key] ?? 0;
-            $sCount = $persistedCounts[$key] ?? 0;
-            for ($i = 0; $i < $pCount - $sCount; $i++) {
-                $missing[] = $key;
-            }
-            for ($i = 0; $i < $sCount - $pCount; $i++) {
-                $unexpected[] = $key;
-            }
-        }
-
-        return [
-            'matched' => $missing === [] && $unexpected === [],
-            'planned_count' => count($plannedKeys),
-            'persisted_count' => count($persistedKeys),
-            'missing_in_persisted' => $missing,
-            'unexpected_in_persisted' => $unexpected,
-        ];
+        return SettlePlanner::matchMovements($plannedMovements, $persistedMovements);
     }
 
     /**
@@ -722,27 +670,27 @@ final class CorrectionPlanner
     private static function normalizePart(array|stdClass $part): array
     {
         $row = is_array($part) ? $part : (array) $part;
-        $poolGrantedRaw = self::nullableStr($row['pool_granted'] ?? null);
-        $grantFreeRaw = self::nullableStr($row['grant_free'] ?? null);
+        $poolGrantedRaw = PlannerSupport::nullableStr($row['pool_granted'] ?? null);
+        $grantFreeRaw = PlannerSupport::nullableStr($row['grant_free'] ?? null);
 
         return [
-            'id' => Ref::normalizeId(self::nullableStr($row['id'] ?? null)),
-            'pool_id' => Ref::normalizeId(self::nullableStr($row['pool_id'] ?? null)),
-            'grant_id' => Ref::normalizeId(self::nullableStr($row['grant_id'] ?? null)),
-            'binding_window_id' => Ref::normalizeId(self::nullableStr($row['binding_window_id'] ?? null)),
-            'consent_window_id' => Ref::normalizeId(self::nullableStr($row['consent_window_id'] ?? null)),
-            'included_max' => MinorUnits::validate(self::str($row['included_max'] ?? '0')),
-            'billable_max' => MinorUnits::validate(self::str($row['billable_max'] ?? '0')),
+            'id' => Ref::normalizeId(PlannerSupport::nullableStr($row['id'] ?? null)),
+            'pool_id' => Ref::normalizeId(PlannerSupport::nullableStr($row['pool_id'] ?? null)),
+            'grant_id' => Ref::normalizeId(PlannerSupport::nullableStr($row['grant_id'] ?? null)),
+            'binding_window_id' => Ref::normalizeId(PlannerSupport::nullableStr($row['binding_window_id'] ?? null)),
+            'consent_window_id' => Ref::normalizeId(PlannerSupport::nullableStr($row['consent_window_id'] ?? null)),
+            'included_max' => MinorUnits::validate(PlannerSupport::str($row['included_max'] ?? '0')),
+            'billable_max' => MinorUnits::validate(PlannerSupport::str($row['billable_max'] ?? '0')),
             'pool_granted' => $poolGrantedRaw === null ? null : MinorUnits::validate($poolGrantedRaw),
-            'pool_mode' => self::nullableStr($row['pool_mode'] ?? null),
-            'pool_held' => MinorUnits::validate(self::str($row['pool_held'] ?? '0')),
-            'pool_used' => MinorUnits::validate(self::str($row['pool_used'] ?? '0')),
+            'pool_mode' => PlannerSupport::nullableStr($row['pool_mode'] ?? null),
+            'pool_held' => MinorUnits::validate(PlannerSupport::str($row['pool_held'] ?? '0')),
+            'pool_used' => MinorUnits::validate(PlannerSupport::str($row['pool_used'] ?? '0')),
             'grant_free' => $grantFreeRaw === null ? null : MinorUnits::validate($grantFreeRaw),
-            'grant_expires_at' => self::nullableStamp($row['grant_expires_at'] ?? null),
-            'grant_voided_at' => self::nullableStamp($row['grant_voided_at'] ?? null),
-            'consent_cap_minor' => MinorUnits::validate(self::str($row['consent_cap_minor'] ?? '0')),
-            'consent_held' => MinorUnits::validate(self::str($row['consent_held'] ?? '0')),
-            'consent_used' => MinorUnits::validate(self::str($row['consent_used'] ?? '0')),
+            'grant_expires_at' => PlannerSupport::nullableStamp($row['grant_expires_at'] ?? null),
+            'grant_voided_at' => PlannerSupport::nullableStamp($row['grant_voided_at'] ?? null),
+            'consent_cap_minor' => MinorUnits::validate(PlannerSupport::str($row['consent_cap_minor'] ?? '0')),
+            'consent_held' => MinorUnits::validate(PlannerSupport::str($row['consent_held'] ?? '0')),
+            'consent_used' => MinorUnits::validate(PlannerSupport::str($row['consent_used'] ?? '0')),
         ];
     }
 
@@ -759,75 +707,5 @@ final class CorrectionPlanner
         ksort($normalized, SORT_STRING);
 
         return $normalized;
-    }
-
-    private static function grantClosed(?string $expiresAt, ?string $voidedAt, DateTimeImmutable $at): bool
-    {
-        $exp = self::parseInstant($expiresAt);
-        $void = self::parseInstant($voidedAt);
-
-        return ($exp instanceof DateTimeImmutable && $exp <= $at)
-            || ($void instanceof DateTimeImmutable && $void <= $at);
-    }
-
-    private static function str(mixed $value): string
-    {
-        if (is_string($value)) {
-            return $value;
-        }
-        if (is_int($value) || is_float($value)) {
-            return (string) $value;
-        }
-
-        throw new InvalidArgumentException('Expected scalar string value.');
-    }
-
-    private static function nullableStr(mixed $value): ?string
-    {
-        return $value === null ? null : self::str($value);
-    }
-
-    private static function nullableStamp(mixed $value): ?string
-    {
-        if ($value === null) {
-            return null;
-        }
-        if ($value instanceof DateTimeImmutable) {
-            return CatalogStore::timestamp($value);
-        }
-        $raw = self::str($value);
-        if ($raw === '') {
-            return '';
-        }
-        try {
-            return CatalogStore::timestamp(new DateTimeImmutable($raw));
-        } catch (DateMalformedStringException) {
-            return $raw;
-        }
-    }
-
-    /** @return numeric-string|null */
-    private static function parseQuantity(string $value): ?string
-    {
-        try {
-            return MinorUnits::validate($value);
-        } catch (InvalidArgumentException) {
-            return null;
-        }
-    }
-
-    private static function parseInstant(DateTimeImmutable|string|null $value): DateTimeImmutable|false|null
-    {
-        if ($value === null || $value instanceof DateTimeImmutable) {
-            return $value;
-        }
-        if ($value === '') {
-            return false;
-        }
-        try {
-            return new DateTimeImmutable($value);
-        } catch (DateMalformedStringException) {
-            return false;
-        }
     }
 }

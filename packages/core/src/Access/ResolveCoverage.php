@@ -84,8 +84,7 @@ final readonly class ResolveCoverage
         bool $unresolvedChain = false,
         array $termIdsByVersion = [],
     ): array {
-        $ordered = $candidates;
-        if ($ordered === []) {
+        if ($candidates === []) {
             return [
                 'winner' => null,
                 'reason' => $unresolvedChain ? DecisionReason::UnresolvedChain : null,
@@ -94,47 +93,55 @@ final readonly class ResolveCoverage
             ];
         }
 
-        usort($ordered, static fn (CoverageCandidate $a, CoverageCandidate $b): int => [
-            self::rankOf($a),
-            $a->coverageSelector,
-            self::agreementKey($a, $termIdsByVersion),
-            $a->assignmentId,
-            $a->assignmentRevisionId,
+        $entries = [];
+        foreach ($candidates as $candidate) {
+            $entries[] = [
+                'candidate' => $candidate,
+                'rank' => self::rankOf($candidate),
+                'agreement' => self::agreementKey($candidate, $termIdsByVersion),
+            ];
+        }
+        usort($entries, static fn (array $a, array $b): int => [
+            $a['rank'],
+            $a['candidate']->coverageSelector,
+            $a['agreement'],
+            $a['candidate']->assignmentId,
+            $a['candidate']->assignmentRevisionId,
         ] <=> [
-            self::rankOf($b),
-            $b->coverageSelector,
-            self::agreementKey($b, $termIdsByVersion),
-            $b->assignmentId,
-            $b->assignmentRevisionId,
+            $b['rank'],
+            $b['candidate']->coverageSelector,
+            $b['agreement'],
+            $b['candidate']->assignmentId,
+            $b['candidate']->assignmentRevisionId,
         ]);
 
-        $winner = $ordered[0];
-        $rank = self::rankOf($winner);
-        $agreement = self::agreementKey($winner, $termIdsByVersion);
+        $winner = $entries[0]['candidate'];
+        $rank = $entries[0]['rank'];
+        $agreement = $entries[0]['agreement'];
         $mergedEvidences = $winner->evidences;
         $failure = $unresolvedChain && $winner->fundingMode === FundingMode::Delegated
             ? DecisionReason::UnresolvedChain
             : null;
 
         if ($failure === null) {
-            foreach (array_slice($ordered, 1) as $candidate) {
-                if (self::rankOf($candidate) !== $rank) {
+            for ($i = 1, $count = count($entries); $i < $count; $i++) {
+                if ($entries[$i]['rank'] !== $rank) {
                     break;
                 }
-                if (self::agreementKey($candidate, $termIdsByVersion) !== $agreement) {
+                if ($entries[$i]['agreement'] !== $agreement) {
                     $failure = DecisionReason::AmbiguousCoverage;
                     break;
                 }
-                array_push($mergedEvidences, ...$candidate->evidences);
+                array_push($mergedEvidences, ...$entries[$i]['candidate']->evidences);
             }
         }
 
         $dispositions = [];
-        foreach ($ordered as $index => $candidate) {
+        foreach ($entries as $index => $entry) {
             $dispositions[] = [
-                'candidate' => $candidate,
+                'candidate' => $entry['candidate'],
                 'disposition' => match (true) {
-                    self::rankOf($candidate) !== $rank => 'lower_rank',
+                    $entry['rank'] !== $rank => 'lower_rank',
                     $failure !== null => $failure->value,
                     $index === 0 => 'selected',
                     default => 'equivalent',
@@ -147,7 +154,7 @@ final readonly class ResolveCoverage
                 'winner' => null,
                 'reason' => $failure,
                 'dispositions' => $dispositions,
-                'eligible_count' => count($ordered),
+                'eligible_count' => count($entries),
             ];
         }
 
@@ -165,7 +172,7 @@ final readonly class ResolveCoverage
             'winner' => $winner,
             'reason' => null,
             'dispositions' => $dispositions,
-            'eligible_count' => count($ordered),
+            'eligible_count' => count($entries),
         ];
     }
 
@@ -230,6 +237,9 @@ final readonly class ResolveCoverage
      */
     private static function deduplicateEvidences(array $evidences): array
     {
+        if (count($evidences) <= 1) {
+            return $evidences;
+        }
         $utc = new DateTimeZone('UTC');
         $byKey = [];
         foreach ($evidences as $evidence) {

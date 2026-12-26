@@ -353,7 +353,9 @@ final readonly class UsageRevisions
         if ($split['unresolved'] !== '0') {
             $unresolved = QuotaStore::row($space, [
                 'usage_revision_id' => $id, 'slice_key' => 'unresolved', 'kind' => AllocationKind::Unresolved->value,
-                'quantity' => $split['unresolved'], 'reason' => $split['reason'],
+                'quantity' => $split['unresolved'], 'basis_ref' => null, 'payer_ref' => null,
+                'reservation_part_id' => null, 'pool_id' => null, 'grant_id' => null,
+                'binding_window_id' => null, 'consent_window_id' => null, 'reason' => $split['reason'],
             ]);
             $allocations[] = $unresolved;
             $unresolvedId = $unresolved['id'];
@@ -400,6 +402,7 @@ final readonly class UsageRevisions
                     'basis_ref' => $isIncluded ? $includedBasis : $paidBasis, 'payer_ref' => $isIncluded ? null : $payer,
                     'reservation_part_id' => $part->id, 'pool_id' => $part->pool_id, 'grant_id' => $part->grant_id,
                     'binding_window_id' => $part->binding_window_id, 'consent_window_id' => $part->consent_window_id,
+                    'reason' => null,
                 ]);
             }
             $used = bcsub($quantity, $slice['previous'], 0);
@@ -449,8 +452,8 @@ final readonly class UsageRevisions
                 throw new LogicException('Persisted correction movements diverged from CorrectionPlanner.');
             }
         }
-        foreach ($allocations as $allocation) {
-            $db->table('trf_usage_allocations')->insert($allocation);
+        if ($allocations !== []) {
+            $db->table('trf_usage_allocations')->insert($allocations);
         }
 
         return new CommandEffect(ref: $id, body: $result);

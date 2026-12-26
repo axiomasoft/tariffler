@@ -101,6 +101,8 @@ final readonly class DecideAccess
             $policy = $epoch === null ? null : PolicyView::at($database, $this->catalog, $anchor, $epoch, $now);
 
             $decisions = [];
+            $authorityChecked = false;
+            $authorityFailure = null;
             foreach ($queries as $query) {
                 $key = $query->featureKey;
                 if ($proof === null || ! AuthorityHeads::binds($proof, $query, self::ACTION)) {
@@ -113,9 +115,12 @@ final readonly class DecideAccess
 
                     continue;
                 }
-                $failure = $this->authority->check($database, $query->space->externalId, $proof->evidences, self::ACTION, $now, $required);
-                if ($failure !== null) {
-                    $decisions[$key] = self::failure($failure);
+                if (! $authorityChecked) {
+                    $authorityFailure = $this->authority->check($database, $query->space->externalId, $proof->evidences, self::ACTION, $now, $required);
+                    $authorityChecked = true;
+                }
+                if ($authorityFailure !== null) {
+                    $decisions[$key] = self::failure($authorityFailure);
 
                     continue;
                 }

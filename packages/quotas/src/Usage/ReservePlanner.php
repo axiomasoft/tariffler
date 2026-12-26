@@ -4,12 +4,9 @@ declare(strict_types=1);
 
 namespace Tariffler\Quotas\Usage;
 
-use DateMalformedStringException;
 use DateTimeImmutable;
-use InvalidArgumentException;
 use stdClass;
 use Tariffler\Core\Data\CanonicalJson;
-use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Quotas\Enums\PoolMode;
 use Tariffler\Quotas\Funding\MinorUnits;
 use Tariffler\Quotas\Storage\LockOrder;
@@ -269,11 +266,11 @@ final class ReservePlanner
             'effective_plan' => $previousPlan,
         ];
 
-        $parsedMax = self::parseQuantity($maximum);
+        $parsedMax = PlannerSupport::parseQuantity($maximum);
         if ($parsedMax === null) {
             return $reject('invalid_quantity');
         }
-        $parsedLimit = $limitMinor === null ? $parsedMax : self::parseQuantity($limitMinor);
+        $parsedLimit = $limitMinor === null ? $parsedMax : PlannerSupport::parseQuantity($limitMinor);
         if ($parsedLimit === null) {
             return $reject('invalid_limit');
         }
@@ -301,7 +298,7 @@ final class ReservePlanner
 
         $target = MinorUnits::min($parsedMax, $parsedLimit);
         foreach ($bindingWindows as $win) {
-            $winAvailable = self::parseQuantity($win['available']);
+            $winAvailable = PlannerSupport::parseQuantity($win['available']);
             if ($winAvailable === null) {
                 return $reject('binding_window_invalid');
             }
@@ -371,8 +368,8 @@ final class ReservePlanner
                 if ($remaining === '0') {
                     break;
                 }
-                $expiresAt = self::parseInstant($grant['expires_at']);
-                $voidedAt = self::parseInstant($grant['voided_at']);
+                $expiresAt = PlannerSupport::parseInstant($grant['expires_at']);
+                $voidedAt = PlannerSupport::parseInstant($grant['voided_at']);
                 if ($expiresAt === false || $voidedAt === false
                     || ($expiresAt instanceof DateTimeImmutable && $expiresAt <= $now)
                     || ($voidedAt instanceof DateTimeImmutable && $voidedAt <= $now)) {
@@ -417,7 +414,7 @@ final class ReservePlanner
             if ($consent === null) {
                 return $reject('overage_not_permitted');
             }
-            $proofValidUntil = $billingProof === null ? null : self::parseInstant($billingProof['valid_until']);
+            $proofValidUntil = $billingProof === null ? null : PlannerSupport::parseInstant($billingProof['valid_until']);
             $qualified = $billingProof !== null
                 && $proofValidUntil instanceof DateTimeImmutable
                 && $proofValidUntil > $now
@@ -431,7 +428,7 @@ final class ReservePlanner
             if (! $qualified) {
                 return $reject('billing_route_unqualified');
             }
-            $capAvailable = self::parseQuantity($consent['cap_available']);
+            $capAvailable = PlannerSupport::parseQuantity($consent['cap_available']);
             if ($capAvailable === null || bccomp($billable, $capAvailable, 0) > 0) {
                 return $reject('consent_cap_exceeded');
             }
@@ -589,42 +586,18 @@ final class ReservePlanner
         foreach ($persistedMovements as $row) {
             $r = is_array($row) ? $row : (array) $row;
             $persistedKeys[] = self::movementMatchKey(
-                self::str($r['kind'] ?? ''),
-                self::nullableStr($r['pool_id'] ?? null),
-                self::nullableStr($r['grant_id'] ?? null),
-                self::nullableStr($r['binding_window_id'] ?? null),
-                self::nullableStr($r['consent_window_id'] ?? null),
-                self::str($r['delta_held'] ?? '0'),
-                self::str($r['cap_held_delta'] ?? '0'),
-                self::str($r['limit_held_delta'] ?? '0'),
+                PlannerSupport::str($r['kind'] ?? ''),
+                PlannerSupport::nullableStr($r['pool_id'] ?? null),
+                PlannerSupport::nullableStr($r['grant_id'] ?? null),
+                PlannerSupport::nullableStr($r['binding_window_id'] ?? null),
+                PlannerSupport::nullableStr($r['consent_window_id'] ?? null),
+                PlannerSupport::str($r['delta_held'] ?? '0'),
+                PlannerSupport::str($r['cap_held_delta'] ?? '0'),
+                PlannerSupport::str($r['limit_held_delta'] ?? '0'),
             );
         }
-        sort($persistedKeys, SORT_STRING);
 
-        $missing = [];
-        $unexpected = [];
-        $plannedCounts = array_count_values($plannedKeys);
-        $persistedCounts = array_count_values($persistedKeys);
-        $allKeys = array_unique([...array_keys($plannedCounts), ...array_keys($persistedCounts)]);
-        sort($allKeys, SORT_STRING);
-        foreach ($allKeys as $key) {
-            $pCount = $plannedCounts[$key] ?? 0;
-            $sCount = $persistedCounts[$key] ?? 0;
-            for ($i = 0; $i < $pCount - $sCount; $i++) {
-                $missing[] = $key;
-            }
-            for ($i = 0; $i < $sCount - $pCount; $i++) {
-                $unexpected[] = $key;
-            }
-        }
-
-        return [
-            'matched' => $missing === [] && $unexpected === [],
-            'planned_count' => count($plannedKeys),
-            'persisted_count' => count($persistedKeys),
-            'missing_in_persisted' => $missing,
-            'unexpected_in_persisted' => $unexpected,
-        ];
+        return PlannerSupport::diffMatchKeys($plannedKeys, $persistedKeys);
     }
 
     public static function movementMatchKey(
@@ -656,16 +629,16 @@ final class ReservePlanner
     private static function normalizeBalance(array|stdClass $balance): array
     {
         $row = is_array($balance) ? $balance : (array) $balance;
-        $granted = self::nullableStr($row['granted'] ?? null);
+        $granted = PlannerSupport::nullableStr($row['granted'] ?? null);
 
         return [
-            'pool_id' => self::str($row['pool_id'] ?? ''),
-            'mode' => self::str($row['mode'] ?? ''),
+            'pool_id' => PlannerSupport::str($row['pool_id'] ?? ''),
+            'mode' => PlannerSupport::str($row['mode'] ?? ''),
             'granted' => $granted !== null ? MinorUnits::validate($granted) : null,
-            'held' => MinorUnits::validate(self::str($row['held'] ?? '0')),
-            'used' => MinorUnits::validate(self::str($row['used'] ?? '0')),
-            'expired' => MinorUnits::validate(self::str($row['expired'] ?? '0')),
-            'frozen' => MinorUnits::validate(self::str($row['frozen'] ?? '0')),
+            'held' => MinorUnits::validate(PlannerSupport::str($row['held'] ?? '0')),
+            'used' => MinorUnits::validate(PlannerSupport::str($row['used'] ?? '0')),
+            'expired' => MinorUnits::validate(PlannerSupport::str($row['expired'] ?? '0')),
+            'frozen' => MinorUnits::validate(PlannerSupport::str($row['frozen'] ?? '0')),
         ];
     }
 
@@ -678,77 +651,16 @@ final class ReservePlanner
         $row = is_array($grant) ? $grant : (array) $grant;
 
         return [
-            'id' => self::str($row['id'] ?? ''),
-            'pool_id' => self::str($row['pool_id'] ?? ''),
-            'granted' => MinorUnits::validate(self::str($row['granted'] ?? '0')),
-            'held' => MinorUnits::validate(self::str($row['held'] ?? '0')),
-            'used' => MinorUnits::validate(self::str($row['used'] ?? '0')),
-            'expired' => MinorUnits::validate(self::str($row['expired'] ?? '0')),
-            'frozen' => MinorUnits::validate(self::str($row['frozen'] ?? '0')),
-            'expires_at' => self::nullableStamp($row['expires_at'] ?? null),
-            'voided_at' => self::nullableStamp($row['voided_at'] ?? null),
-            'agreement_revision' => self::nullableStr($row['agreement_revision'] ?? null),
+            'id' => PlannerSupport::str($row['id'] ?? ''),
+            'pool_id' => PlannerSupport::str($row['pool_id'] ?? ''),
+            'granted' => MinorUnits::validate(PlannerSupport::str($row['granted'] ?? '0')),
+            'held' => MinorUnits::validate(PlannerSupport::str($row['held'] ?? '0')),
+            'used' => MinorUnits::validate(PlannerSupport::str($row['used'] ?? '0')),
+            'expired' => MinorUnits::validate(PlannerSupport::str($row['expired'] ?? '0')),
+            'frozen' => MinorUnits::validate(PlannerSupport::str($row['frozen'] ?? '0')),
+            'expires_at' => PlannerSupport::nullableStamp($row['expires_at'] ?? null),
+            'voided_at' => PlannerSupport::nullableStamp($row['voided_at'] ?? null),
+            'agreement_revision' => PlannerSupport::nullableStr($row['agreement_revision'] ?? null),
         ];
-    }
-
-    private static function str(mixed $value): string
-    {
-        if (is_string($value)) {
-            return $value;
-        }
-        if (is_int($value) || is_float($value)) {
-            return (string) $value;
-        }
-
-        throw new InvalidArgumentException('Expected scalar string value.');
-    }
-
-    private static function nullableStr(mixed $value): ?string
-    {
-        return $value === null ? null : self::str($value);
-    }
-
-    private static function nullableStamp(mixed $value): ?string
-    {
-        if ($value === null) {
-            return null;
-        }
-        if ($value instanceof DateTimeImmutable) {
-            return CatalogStore::timestamp($value);
-        }
-        $raw = self::str($value);
-        if ($raw === '') {
-            return '';
-        }
-        try {
-            return CatalogStore::timestamp(new DateTimeImmutable($raw));
-        } catch (DateMalformedStringException) {
-            return $raw;
-        }
-    }
-
-    /** @return numeric-string|null */
-    private static function parseQuantity(string $value): ?string
-    {
-        try {
-            return MinorUnits::validate($value);
-        } catch (InvalidArgumentException) {
-            return null;
-        }
-    }
-
-    private static function parseInstant(DateTimeImmutable|string|null $value): DateTimeImmutable|false|null
-    {
-        if ($value === null || $value instanceof DateTimeImmutable) {
-            return $value;
-        }
-        if ($value === '') {
-            return false;
-        }
-        try {
-            return new DateTimeImmutable($value);
-        } catch (DateMalformedStringException) {
-            return false;
-        }
     }
 }

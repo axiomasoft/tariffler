@@ -41,6 +41,7 @@ use Tariffler\Quotas\Data\ReservationReceipt;
 use Tariffler\Quotas\Data\UsageFact;
 use Tariffler\Quotas\Enums\ReservationState;
 use Tariffler\Quotas\Funding\MinorUnits;
+use WeakMap;
 
 /**
  * @internal
@@ -75,7 +76,7 @@ final readonly class UsageStore
         private CommandJournal $journal,
         private ?UsageTransitionGuard $guard = null,
     ) {
-        $this->issued = new \WeakMap;
+        $this->issued = new WeakMap;
     }
 
     public function table(PostgresConnection $db, string $table, string $space): Builder
@@ -653,9 +654,10 @@ final readonly class UsageStore
             'lease_until' => CatalogStore::timestamp($lease), 'fence' => 1, 'state_version' => 1, 'dispatch_attempt' => null,
         ];
         $db->table('trf_reservations')->insert($reservation);
-        foreach ($windows as $window) {
-            $db->table('trf_window_work')->insert(['space_id' => $space, 'stream_window_id' => $window->id, 'reservation_id' => $id]);
-        }
+        $db->table('trf_window_work')->insert(array_map(
+            static fn (stdClass $window): array => ['space_id' => $space, 'stream_window_id' => $window->id, 'reservation_id' => $id],
+            $windows,
+        ));
         $partsHeldByWindow = [];
         foreach ($parts as $ordinal => $part) {
             $row = QuotaStore::row($space, $part + ['reservation_id' => $id, 'ordinal' => $ordinal + 1]);

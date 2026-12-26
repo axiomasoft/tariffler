@@ -480,6 +480,7 @@ final readonly class SignedSnapshotExporter
         ?array $activeRevisions = null,
         ?DateTimeImmutable $termAt = null,
         bool $verifyRevisionFundingMode = true,
+        ?stdClass $preNormalizedQuotas = null,
     ): SignedSnapshot {
         $storageGauge = $authoritativeStorageGauge;
         self::assertSodium();
@@ -521,7 +522,7 @@ final readonly class SignedSnapshotExporter
             : $assignmentRevisionId;
 
         $normalizedFeatures = self::normalizeFeatures($features);
-        $normalizedQuotas = self::normalizeCommercialQuotas(
+        $normalizedQuotas = $preNormalizedQuotas ?? self::normalizeCommercialQuotas(
             $quotas,
             $seatOccupancy,
             $storageGauge,
@@ -1099,6 +1100,7 @@ final readonly class SignedSnapshotExporter
             activeRevisions: $activeRevisions,
             termAt: $batch->effectiveAt,
             verifyRevisionFundingMode: false,
+            preNormalizedQuotas: $validatedQuotas,
         );
     }
 

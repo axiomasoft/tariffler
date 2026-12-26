@@ -4,12 +4,12 @@ declare(strict_types=1);
 
 namespace Tariffler\Quotas\Funding;
 
-use DateMalformedStringException;
 use DateTimeImmutable;
 use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Data\Ref;
 use Tariffler\Core\Storage\CatalogStore;
 use Tariffler\Quotas\Enums\PoolMode;
+use Tariffler\Quotas\Usage\PlannerSupport;
 
 /**
  * Pure, lock-free grant eligibility, parent-limit, transfer, and replacement planner.
@@ -147,9 +147,9 @@ final class GrantTransferPlanner
                 ];
             }
 
-            $limit = self::parseQuantity($rawLimit);
-            $held = self::parseQuantity($rawHeld);
-            $used = self::parseQuantity($rawUsed);
+            $limit = PlannerSupport::parseQuantity($rawLimit);
+            $held = PlannerSupport::parseQuantity($rawHeld);
+            $used = PlannerSupport::parseQuantity($rawUsed);
             if ($limit === null || $held === null || $used === null) {
                 $windows[] = ['key' => $key, 'valid' => false, 'limit' => null, 'remaining' => '0', 'reason' => 'parent_limit_invalid'];
 
@@ -164,8 +164,8 @@ final class GrantTransferPlanner
 
             $hasStarts = array_key_exists('starts_at', $entry) && $entry['starts_at'] !== null;
             $hasExpires = array_key_exists('expires_at', $entry) && $entry['expires_at'] !== null;
-            $startsAt = $hasStarts ? self::parseInstant($entry['starts_at']) : null;
-            $expiresAt = $hasExpires ? self::parseInstant($entry['expires_at']) : null;
+            $startsAt = $hasStarts ? PlannerSupport::parseInstant($entry['starts_at']) : null;
+            $expiresAt = $hasExpires ? PlannerSupport::parseInstant($entry['expires_at']) : null;
             if ($startsAt === false || $expiresAt === false || ($startsAt !== null && $expiresAt !== null && $startsAt >= $expiresAt)) {
                 $windows[] = ['key' => $key, 'valid' => false, 'limit' => $limit, 'remaining' => '0', 'reason' => 'parent_limit_invalid'];
 
@@ -327,8 +327,8 @@ final class GrantTransferPlanner
         $recordedStamp = CatalogStore::timestamp($recordedAt ?? $at);
         $beneficiaryKey = $beneficiary instanceof Ref ? $beneficiary->key() : $beneficiary;
 
-        $donorGranted = self::parseQuantity($donorPoolGranted);
-        $recipientGranted = self::parseQuantity($recipientPoolGranted);
+        $donorGranted = PlannerSupport::parseQuantity($donorPoolGranted);
+        $recipientGranted = PlannerSupport::parseQuantity($recipientPoolGranted);
         $totalBefore = $donorGranted !== null && $recipientGranted !== null
             ? bcadd($donorGranted, $recipientGranted, 0)
             : null;
@@ -336,8 +336,8 @@ final class GrantTransferPlanner
         $reject = static fn (string $reason, ?string $parentLimit = null, ?string $parentRemaining = null): array => self::rejectedTransfer(
             $reason, $transferOperation, $donor, $recipient, $quantity, $atStamp,
             $donorGranted, $recipientGranted, $totalBefore,
-            $parentLimit === null ? null : self::parseQuantity($parentLimit),
-            $parentRemaining === null ? null : self::parseQuantity($parentRemaining),
+            $parentLimit === null ? null : PlannerSupport::parseQuantity($parentLimit),
+            $parentRemaining === null ? null : PlannerSupport::parseQuantity($parentRemaining),
             $previousPlan,
         );
 
@@ -353,7 +353,7 @@ final class GrantTransferPlanner
             return $reject('invalid_pool_balance', null, null);
         }
 
-        $parsedQuantity = self::parseQuantity($quantity);
+        $parsedQuantity = PlannerSupport::parseQuantity($quantity);
         if ($parsedQuantity === null || $parsedQuantity === '0') {
             return $reject('invalid_quantity', null, null);
         }
@@ -388,9 +388,9 @@ final class GrantTransferPlanner
                 continue;
             }
 
-            $startsAt = self::parseInstant($grant['starts_at']);
-            $expiresAt = self::parseInstant($grant['expires_at']);
-            $voidedAt = self::parseInstant($grant['voided_at'] ?? null);
+            $startsAt = PlannerSupport::parseInstant($grant['starts_at']);
+            $expiresAt = PlannerSupport::parseInstant($grant['expires_at']);
+            $voidedAt = PlannerSupport::parseInstant($grant['voided_at'] ?? null);
             if ($startsAt === false || $expiresAt === false || $voidedAt === false) {
                 continue;
             }
@@ -422,7 +422,7 @@ final class GrantTransferPlanner
                 'available' => $remaining['available'],
                 'expires_at' => $expiresAt,
                 'expires_stamp' => $expiresAt === null ? null : CatalogStore::timestamp($expiresAt),
-                'created_at' => self::parseInstant($grant['created_at'] ?? null),
+                'created_at' => PlannerSupport::parseInstant($grant['created_at'] ?? null),
                 'created_raw' => is_string($grant['created_at'] ?? null) ? $grant['created_at'] : '',
             ];
         }
@@ -629,8 +629,8 @@ final class GrantTransferPlanner
         array $existingGrants,
     ): array {
         $pool = strtolower($targetPoolId);
-        $grantedBefore = self::parseQuantity($poolGranted);
-        $parsedQuantity = self::parseQuantity($quantity);
+        $grantedBefore = PlannerSupport::parseQuantity($poolGranted);
+        $parsedQuantity = PlannerSupport::parseQuantity($quantity);
         $reject = static fn (string $reason): array => [
             'ok' => false,
             'replayed' => false,
@@ -774,31 +774,6 @@ final class GrantTransferPlanner
             'retained_previous_plan' => $previousPlan !== null,
             'effective_plan' => $previousPlan,
         ];
-    }
-
-    /** @return numeric-string|null */
-    private static function parseQuantity(string $value): ?string
-    {
-        try {
-            return MinorUnits::validate($value);
-        } catch (\InvalidArgumentException) {
-            return null;
-        }
-    }
-
-    private static function parseInstant(DateTimeImmutable|string|null $value): DateTimeImmutable|false|null
-    {
-        if ($value === null || $value instanceof DateTimeImmutable) {
-            return $value;
-        }
-        if ($value === '') {
-            return false;
-        }
-        try {
-            return new DateTimeImmutable($value);
-        } catch (DateMalformedStringException) {
-            return false;
-        }
     }
 
     private static function deterministicUuid(string $digest): string

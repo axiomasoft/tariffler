@@ -26,6 +26,7 @@ use Tariffler\Core\Storage\RefKey;
  * A space-scoped snapshot passed to local policy contributors.
  *
  * @phpstan-import-type AssignmentRow from CatalogStore
+ * @phpstan-import-type VersionRow from CatalogStore
  */
 final class PolicyView
 {
@@ -36,6 +37,12 @@ final class PolicyView
 
     /** @var array<string, bool> */
     private array $featureContextCache = [];
+
+    /** @var array<string, ?VersionRow> */
+    private array $versionCache = [];
+
+    /** @var array<string, ?PlanTermView> */
+    private array $termCache = [];
 
     private function __construct(
         private readonly PostgresConnection $database,
@@ -175,8 +182,10 @@ final class PolicyView
         $features = $this->table('trf_features')->where('feature_key', $query->featureKey);
         $pinned = (clone $features)->whereIn('id', $this->table('trf_plan_terms')->where('feature_key', $query->featureKey)
             ->whereIn('version_id', $versions)->select('feature_id'));
-        if ((clone $pinned)->exists()) {
-            return $pinned->where('requires_context', true)->exists();
+        /** @var (stdClass&object{cnt: int|string, req: ?bool})|null $pinnedState */
+        $pinnedState = $pinned->selectRaw('COUNT(*) AS cnt, BOOL_OR(requires_context) AS req')->first();
+        if ($pinnedState !== null && (int) $pinnedState->cnt > 0) {
+            return (bool) $pinnedState->req;
         }
 
         if ($this->knownEpoch === 0) {
@@ -214,16 +223,31 @@ final class PolicyView
         );
     }
 
+    /** @return ?VersionRow */
+    private function versionRow(string $versionId): ?stdClass
+    {
+        if (! array_key_exists($versionId, $this->versionCache)) {
+            $this->versionCache[$versionId] = $this->catalog->version($this->database, $this->spaceId, $versionId);
+        }
+
+        return $this->versionCache[$versionId];
+    }
+
     /** Read the immutable term pinned to a plan version. */
     public function term(string $versionId, string $featureKey): ?PlanTermView
     {
-        $version = $this->catalog->version($this->database, $this->spaceId, $versionId);
+        $cacheKey = $versionId."\0".$featureKey;
+        if (array_key_exists($cacheKey, $this->termCache)) {
+            return $this->termCache[$cacheKey];
+        }
+
+        $version = $this->versionRow($versionId);
         if ($version === null || $version->state === PlanVersionState::Draft->value) {
-            return null;
+            return $this->termCache[$cacheKey] = null;
         }
         $row = $this->catalog->termRows($this->database, $this->spaceId, $versionId, $featureKey)[0] ?? null;
 
-        return $row === null ? null : $this->catalog->termView($row);
+        return $this->termCache[$cacheKey] = $row === null ? null : $this->catalog->termView($row);
     }
 
     /** @internal */
@@ -238,7 +262,7 @@ final class PolicyView
     /** @internal */
     public function versionDigest(string $versionId): ?string
     {
-        return $this->catalog->version($this->database, $this->spaceId, $versionId)->terms_digest ?? null;
+        return $this->versionRow($versionId)->terms_digest ?? null;
     }
 
     /** @internal

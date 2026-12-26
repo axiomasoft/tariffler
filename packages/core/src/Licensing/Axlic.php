@@ -31,7 +31,7 @@ final readonly class Axlic
         if (! $envelope instanceof stdClass || count(get_object_vars($envelope)) !== 4
             || ($envelope->envelopeVersion ?? null) !== 1 || ! is_string($envelope->keyId ?? null)
             || ! is_string($envelope->signatureEd25519 ?? null) || ! ($envelope->payload ?? null) instanceof stdClass
-            || self::hasDuplicateKeys($json, $envelope)) {
+            || CanonicalJson::hasDuplicateKeys($json, $envelope)) {
             throw new DomainException('INVALID_AXLIC');
         }
         $payload = $envelope->payload;
@@ -48,19 +48,6 @@ final readonly class Axlic
         }
 
         return new self($bytes, $epoch, $seq);
-    }
-
-    private static function hasDuplicateKeys(string $json, stdClass $envelope): bool
-    {
-        // Each member contributes one colon outside strings. Decoding can only
-        // decrease this count if an object key was overwritten (including escaped aliases).
-        $members = <<<'REGEX'
-            ~"(?:[^"\\]++|\\.)*+"(*SKIP)(*F)|:~
-            REGEX;
-        $before = preg_match_all($members, $json);
-        $after = preg_match_all($members, CanonicalJson::encode($envelope));
-
-        return $before === false || $before !== $after;
     }
 
     /** @internal */

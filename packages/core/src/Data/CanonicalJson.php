@@ -11,6 +11,20 @@ use stdClass;
 /** @internal Digest format v1: RFC 8785 and SHA-256. */
 final class CanonicalJson
 {
+    private const int JSON_FLAGS = JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS;
+
+    private const string MEMBER_COLONS = '~"(?:[^"\\\\]++|\\\\.)*+"(*SKIP)(*F)|:~';
+
+    public static function hasDuplicateKeys(string $json, stdClass $decoded): bool
+    {
+        // Each member contributes one colon outside strings. Decoding can only
+        // decrease this count if an object key was overwritten (including escaped aliases).
+        $before = preg_match_all(self::MEMBER_COLONS, $json);
+        $after = preg_match_all(self::MEMBER_COLONS, self::encode($decoded));
+
+        return $before === false || $before !== $after;
+    }
+
     public static function digest(mixed $value): string
     {
         return hash('sha256', self::encode($value));
@@ -88,10 +102,7 @@ final class CanonicalJson
                 : self::object($value, $preserveFloatType),
             is_int($value) => self::integer($value),
             is_float($value) => self::encodeFloat($value, $preserveFloatType),
-            is_string($value), is_bool($value), $value === null => json_encode(
-                $value,
-                JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS,
-            ),
+            is_string($value), is_bool($value), $value === null => json_encode($value, self::JSON_FLAGS),
             default => throw new InvalidArgumentException('Value is not representable as canonical JSON.'),
         };
     }
@@ -99,14 +110,20 @@ final class CanonicalJson
     /** @param array<array-key, mixed> $members */
     private static function object(array $members, bool $preserveFloatType): string
     {
-        uksort($members, static fn (int|string $left, int|string $right): int => strcmp(
-            mb_convert_encoding((string) $left, 'UTF-16BE', 'UTF-8'),
-            mb_convert_encoding((string) $right, 'UTF-16BE', 'UTF-8'),
-        ));
+        if (count($members) > 1) {
+            if (preg_match('/[\x80-\xFF]/', implode('', array_map('strval', array_keys($members)))) !== 1) {
+                ksort($members, SORT_STRING);
+            } else {
+                uksort($members, static fn (int|string $left, int|string $right): int => strcmp(
+                    mb_convert_encoding((string) $left, 'UTF-16BE', 'UTF-8'),
+                    mb_convert_encoding((string) $right, 'UTF-16BE', 'UTF-8'),
+                ));
+            }
+        }
 
         $encoded = [];
         foreach ($members as $key => $value) {
-            $encoded[] = self::encode((string) $key).':'.self::encodeValue($value, $preserveFloatType);
+            $encoded[] = json_encode((string) $key, self::JSON_FLAGS).':'.self::encodeValue($value, $preserveFloatType);
         }
 
         return '{'.implode(',', $encoded).'}';

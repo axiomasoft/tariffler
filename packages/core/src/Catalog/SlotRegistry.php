@@ -336,27 +336,8 @@ final readonly class SlotRegistry
             throw new InvalidArgumentException("Core slot [$coreSlot] is not declared in profile [{$normalizedProduct}@{$normalizedVersion}].");
         }
 
-        $normalizedAliases = [];
-        foreach ($aliasMap as $alias => $target) {
-            $trimmedAlias = trim($alias);
-            $trimmedTarget = trim($target);
-            if ($trimmedAlias === '' || $trimmedTarget === '') {
-                throw new InvalidArgumentException("Slot alias mapping in profile [{$normalizedProduct}@{$normalizedVersion}] must use non-empty strings.");
-            }
-            if (! isset($keySet[$trimmedTarget])) {
-                throw new InvalidArgumentException("Alias [$alias] targets unknown canonical slot [$target] in profile [{$normalizedProduct}@{$normalizedVersion}].");
-            }
-            if (isset($keySet[$trimmedAlias]) && $trimmedTarget !== $trimmedAlias) {
-                throw new InvalidArgumentException("Alias [$trimmedAlias] conflicts with canonical slot [$trimmedAlias] in profile [{$normalizedProduct}@{$normalizedVersion}].");
-            }
-            if (isset($normalizedAliases[$trimmedAlias]) && $normalizedAliases[$trimmedAlias] !== $trimmedTarget) {
-                throw new InvalidArgumentException("Conflicting alias [$trimmedAlias] in profile [{$normalizedProduct}@{$normalizedVersion}]: already mapped to [{$normalizedAliases[$trimmedAlias]}], cannot remap to [$trimmedTarget].");
-            }
-            if (! isset($keySet[$trimmedAlias])) {
-                $normalizedAliases[$trimmedAlias] = $trimmedTarget;
-            }
-        }
-        ksort($normalizedAliases, SORT_STRING);
+        $profileId = "{$normalizedProduct}@{$normalizedVersion}";
+        $normalizedAliases = self::validateAliases($aliasMap, $keySet, $profileId);
 
         return new self(
             productCode: $normalizedProduct,
@@ -384,29 +365,9 @@ final readonly class SlotRegistry
      */
     public function withAliases(array $aliasMap): self
     {
-        $merged = $this->aliasMap;
-        $keySet = array_fill_keys($this->keys, true);
-        foreach ($aliasMap as $alias => $target) {
-            $trimmedAlias = trim($alias);
-            $trimmedTarget = trim($target);
-            if ($trimmedAlias === '' || $trimmedTarget === '') {
-                throw new InvalidArgumentException("Slot alias mapping in profile [{$this->profileId()}] must use non-empty strings.");
-            }
-            if (! isset($keySet[$trimmedTarget])) {
-                throw new InvalidArgumentException("Alias [$alias] targets unknown canonical slot [$target] in profile [{$this->profileId()}].");
-            }
-            if (isset($keySet[$trimmedAlias]) && $trimmedTarget !== $trimmedAlias) {
-                throw new InvalidArgumentException("Alias [$trimmedAlias] conflicts with canonical slot [$trimmedAlias] in profile [{$this->profileId()}].");
-            }
-            if (isset($merged[$trimmedAlias]) && $merged[$trimmedAlias] !== $trimmedTarget) {
-                throw new InvalidArgumentException("Conflicting alias [$trimmedAlias] in profile [{$this->profileId()}]: already mapped to [{$merged[$trimmedAlias]}], cannot remap to [$trimmedTarget].");
-            }
-            if (! isset($keySet[$trimmedAlias])) {
-                $merged[$trimmedAlias] = $trimmedTarget;
-            }
-        }
+        $merged = self::validateAliases($aliasMap, array_fill_keys($this->keys, true), $this->profileId(), $this->aliasMap);
 
-        return self::define(
+        return new self(
             productCode: $this->productCode,
             profileVersion: $this->profileVersion,
             coreSlot: $this->coreSlot,
@@ -415,6 +376,39 @@ final readonly class SlotRegistry
             supportsDynamicExtensions: $this->supportsDynamicExtensions,
             offerRevision: $this->offerRevision,
         );
+    }
+
+    /**
+     * @param  array<string, string>  $aliasMap
+     * @param  array<string, true>  $keySet
+     * @param  array<string, string>  $base
+     * @return array<string, string>
+     */
+    private static function validateAliases(array $aliasMap, array $keySet, string $profileId, array $base = []): array
+    {
+        $merged = $base;
+        foreach ($aliasMap as $alias => $target) {
+            $trimmedAlias = trim($alias);
+            $trimmedTarget = trim($target);
+            if ($trimmedAlias === '' || $trimmedTarget === '') {
+                throw new InvalidArgumentException("Slot alias mapping in profile [$profileId] must use non-empty strings.");
+            }
+            if (! isset($keySet[$trimmedTarget])) {
+                throw new InvalidArgumentException("Alias [$alias] targets unknown canonical slot [$target] in profile [$profileId].");
+            }
+            if (isset($keySet[$trimmedAlias]) && $trimmedTarget !== $trimmedAlias) {
+                throw new InvalidArgumentException("Alias [$trimmedAlias] conflicts with canonical slot [$trimmedAlias] in profile [$profileId].");
+            }
+            if (isset($merged[$trimmedAlias]) && $merged[$trimmedAlias] !== $trimmedTarget) {
+                throw new InvalidArgumentException("Conflicting alias [$trimmedAlias] in profile [$profileId]: already mapped to [{$merged[$trimmedAlias]}], cannot remap to [$trimmedTarget].");
+            }
+            if (! isset($keySet[$trimmedAlias])) {
+                $merged[$trimmedAlias] = $trimmedTarget;
+            }
+        }
+        ksort($merged, SORT_STRING);
+
+        return $merged;
     }
 
     public function profileId(): string
@@ -600,10 +594,16 @@ final readonly class SlotRegistry
         }
 
         $list = array_keys($resolved);
-        usort($list, static fn (string $a, string $b): int => strcmp(
-            mb_convert_encoding($a, 'UTF-16BE', 'UTF-8'),
-            mb_convert_encoding($b, 'UTF-16BE', 'UTF-8'),
-        ));
+        if (count($list) > 1) {
+            if (preg_match('/[\x80-\xFF]/', implode('', $list)) !== 1) {
+                sort($list, SORT_STRING);
+            } else {
+                usort($list, static fn (string $a, string $b): int => strcmp(
+                    mb_convert_encoding($a, 'UTF-16BE', 'UTF-8'),
+                    mb_convert_encoding($b, 'UTF-16BE', 'UTF-8'),
+                ));
+            }
+        }
 
         return $list;
     }

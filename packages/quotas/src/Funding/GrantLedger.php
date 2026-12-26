@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Tariffler\Quotas\Funding;
 
-use DateMalformedStringException;
 use DateTimeImmutable;
 use Illuminate\Database\PostgresConnection;
 use Illuminate\Support\Str;
@@ -24,6 +23,7 @@ use Tariffler\Core\Storage\CommandJournal;
 use Tariffler\Quotas\Enums\PoolMode;
 use Tariffler\Quotas\Storage\LockOrder;
 use Tariffler\Quotas\Storage\QuotaStore;
+use Tariffler\Quotas\Usage\PlannerSupport;
 
 /**
  * @phpstan-import-type Balance from QuotaStore
@@ -734,7 +734,7 @@ final readonly class GrantLedger
 
                 continue;
             }
-            $valid = self::parseQuantity($raw);
+            $valid = PlannerSupport::parseQuantity($raw);
             $parsed[$field] = $valid;
             if ($valid === null) {
                 $invalidQuantity = true;
@@ -848,9 +848,9 @@ final readonly class GrantLedger
 
         foreach ($grants as $grant) {
             $id = $grant['id'] ?? null;
-            $startsAt = self::parseInstant($grant['starts_at']);
-            $expiresAt = self::parseInstant($grant['expires_at']);
-            $voidedAt = self::parseInstant($grant['voided_at'] ?? null);
+            $startsAt = PlannerSupport::parseInstant($grant['starts_at']);
+            $expiresAt = PlannerSupport::parseInstant($grant['expires_at']);
+            $voidedAt = PlannerSupport::parseInstant($grant['voided_at'] ?? null);
 
             $invalidInstant = ($grant['starts_at'] !== null && $startsAt === false)
                 || ($grant['expires_at'] !== null && $expiresAt === false)
@@ -919,11 +919,16 @@ final readonly class GrantLedger
     public function eligibleOn(PostgresConnection $db, string $space, string $pool, DateTimeImmutable $at): string
     {
         $grants = $this->store->activeGrants($db, $space, $pool, $at);
+        if ($grants === []) {
+            return '0';
+        }
         $laterGranted = [];
         $laterExpired = [];
         $movements = $this->store->query($db, 'trf_movements', $space)->where('pool_id', $pool)
+            ->whereIn('grant_id', array_column($grants, 'id'))
             ->where('effective_at', '>', CatalogStore::timestamp($at))
-            ->whereIn('kind', ['grant_void', 'grant_expire', 'transfer_out', 'refund_freeze_release']);
+            ->whereIn('kind', ['grant_void', 'grant_expire', 'transfer_out', 'refund_freeze_release'])
+            ->select(['grant_id', 'delta_granted', 'delta_expired']);
         /** @var object{grant_id: string, delta_granted: numeric-string, delta_expired: numeric-string} $movement */
         foreach ($movements->cursor() as $movement) {
             $laterGranted[$movement->grant_id] = bcadd($laterGranted[$movement->grant_id] ?? '0', $movement->delta_granted, 0);
@@ -948,31 +953,6 @@ final readonly class GrantLedger
         }
 
         return $eligible;
-    }
-
-    /** @return numeric-string|null */
-    private static function parseQuantity(string $value): ?string
-    {
-        try {
-            return MinorUnits::validate($value);
-        } catch (InvalidArgumentException) {
-            return null;
-        }
-    }
-
-    private static function parseInstant(DateTimeImmutable|string|null $value): DateTimeImmutable|false|null
-    {
-        if ($value === null || $value instanceof DateTimeImmutable) {
-            return $value;
-        }
-        if ($value === '') {
-            return false;
-        }
-        try {
-            return new DateTimeImmutable($value);
-        } catch (DateMalformedStringException) {
-            return false;
-        }
     }
 
     /** @return array{?numeric-string, ?numeric-string, ?string} */
