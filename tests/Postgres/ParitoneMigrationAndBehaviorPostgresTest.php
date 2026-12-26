@@ -13,6 +13,7 @@ use Paritone\Migration\Plan;
 use PDO;
 use PDOException;
 use Symfony\Component\Process\Process;
+use Tariffler\Core\Data\CanonicalJson;
 use Tariffler\Core\Enums\CommandResultCode;
 use Tariffler\Core\Paritone\LegacyUuidBridge;
 use Tariffler\Core\TarifflerServiceProvider;
@@ -36,8 +37,7 @@ final class ParitoneMigrationAndBehaviorPostgresTest extends TestCase
 
     public function test_pg19_migrations_match_byte_for_byte_and_enforce_usage_split_trigger(): void
     {
-        [$root, $paritone] = [dirname(__DIR__, 2), self::paritoneDir()];
-        require_once "$paritone/migrate-php/src/Plan.php";
+        $root = dirname(__DIR__, 2);
         [$host, $port] = [(string) getenv('DB_HOST'), (string) getenv('DB_PORT')];
         $migUser = getenv('PARITONE_MIGRATOR_USER') ?: 'ax_migrator';
         $migPass = getenv('PARITONE_MIGRATOR_PASSWORD') !== false ? (string) getenv('PARITONE_MIGRATOR_PASSWORD') : (string) getenv('DB_PASSWORD');
@@ -45,26 +45,52 @@ final class ParitoneMigrationAndBehaviorPostgresTest extends TestCase
         $admin = new PDO("pgsql:host=$host;port=$port;dbname=".getenv('DB_DATABASE'), (string) getenv('DB_USERNAME'), (string) getenv('DB_PASSWORD'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
         self::assertGreaterThanOrEqual(190000, (int) $admin->query("SELECT current_setting('server_version_num')::int")->fetchColumn());
 
+        [$manifestPath, $sqlDir] = ["$root/migrations/manifest.json", "$root/migrations/pg19"];
+        $manifestJson = (string) file_get_contents($manifestPath);
+        $steps = self::validateAndLoadManifest($manifestJson, $sqlDir);
+        $stepCount = count($steps);
+
         $s = bin2hex(random_bytes(4));
+        $dbStandalone = "trf_paritone_sql_$s";
+        $admin->exec("CREATE DATABASE $dbStandalone OWNER \"$migUser\"");
+        try {
+            $standaloneDsn = "pgsql:host=$host;port=$port;dbname=$dbStandalone;user=$migUser;password=$migPass";
+            $pdo = new PDO($standaloneDsn, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+            $pdo->beginTransaction();
+            foreach ($steps as $step) {
+                $pdo->exec(str_replace('__SCHEMA__', 'public', $step['sql']));
+            }
+            $pdo->commit();
+            self::assertSame(40, (int) $pdo->query("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname LIKE 'trf_%'")->fetchColumn());
+            self::assertSame(8, (int) $pdo->query("SELECT count(*) FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid WHERE c.relname LIKE 'trf_%' AND k.contype = 'x'")->fetchColumn());
+            self::assertSame('{"type": "t", "namespace": "ns", "external_id": "1"}', (string) $pdo->query("SELECT trf_ref_key('{\"namespace\":\"ns\",\"type\":\"t\",\"external_id\":\"1\"}'::jsonb)")->fetchColumn());
+            self::assertStringContainsString('pending_reconciliation', (string) $pdo->query("SELECT string_agg(pg_get_constraintdef(oid), ' ') FROM pg_constraint WHERE conrelid = 'trf_reservations'::regclass AND contype = 'c'")->fetchColumn());
+            self::assertUsageSplitTrigger($pdo);
+            $pdo = null;
+        } finally {
+            $admin->exec("DROP DATABASE IF EXISTS $dbStandalone WITH (FORCE)");
+        }
+
+        if (! self::hasSiblingParitoneAndSdk()) {
+            return;
+        }
+
+        $paritone = self::paritoneDir();
+        require_once "$paritone/migrate-php/src/Plan.php";
         [$dbPhp, $dbRust] = ["trf_paritone_php_$s", "trf_paritone_rust_$s"];
         $admin->exec("CREATE DATABASE $dbPhp OWNER \"$migUser\"");
         $admin->exec("CREATE DATABASE $dbRust OWNER \"$migUser\"");
         try {
-            [$manifest, $sqlDir] = ["$root/migrations/manifest.json", "$root/migrations/pg19"];
-            $plan = Plan::load((string) file_get_contents($manifest), $sqlDir);
+            $plan = Plan::load($manifestJson, $sqlDir);
             $phpDsn = "pgsql:host=$host;port=$port;dbname=$dbPhp;user=$migUser;password=$migPass";
-            self::assertSame([4, 0], [$plan->apply($phpDsn, "$paritone/sql"), $plan->apply($phpDsn, "$paritone/sql")]);
+            self::assertSame([$stepCount, 0], [$plan->apply($phpDsn, "$paritone/sql"), $plan->apply($phpDsn, "$paritone/sql")]);
             $phpPdo = new PDO($phpDsn, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
             $fpPhp = (string) $phpPdo->query("SELECT ax_schema_fingerprint('public', ARRAY['trf_'])")->fetchColumn();
             self::assertMatchesRegularExpression('/^[0-9a-f]{64}$/', $fpPhp);
             $rustUrl = sprintf('postgres://%s:%s@%s:%s/%s', rawurlencode($migUser), rawurlencode($migPass), $host, $port, $dbRust);
-            $rustRes = json_decode($this->runRust(['migrate', $manifest, $sqlDir, $rustUrl]), true, flags: JSON_THROW_ON_ERROR);
-            self::assertSame([4, $fpPhp], [$rustRes['applied'], $rustRes['fingerprint']]);
+            $rustRes = json_decode($this->runRust(['migrate', $manifestPath, $sqlDir, $rustUrl]), true, flags: JSON_THROW_ON_ERROR);
+            self::assertSame([$stepCount, $fpPhp], [$rustRes['applied'], $rustRes['fingerprint']]);
             self::assertGreaterThanOrEqual(190000, $rustRes['server_version_num']);
-            self::assertSame(40, (int) $phpPdo->query("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname LIKE 'trf_%'")->fetchColumn());
-            self::assertSame(8, (int) $phpPdo->query("SELECT count(*) FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid WHERE c.relname LIKE 'trf_%' AND k.contype = 'x'")->fetchColumn());
-            self::assertSame('{"type": "t", "namespace": "ns", "external_id": "1"}', (string) $phpPdo->query("SELECT trf_ref_key('{\"namespace\":\"ns\",\"type\":\"t\",\"external_id\":\"1\"}'::jsonb)")->fetchColumn());
-            self::assertStringContainsString('pending_reconciliation', (string) $phpPdo->query("SELECT string_agg(pg_get_constraintdef(oid), ' ') FROM pg_constraint WHERE conrelid = 'trf_reservations'::regclass AND contype = 'c'")->fetchColumn());
             self::assertUsageSplitTrigger($phpPdo);
             $phpPdo = null;
         } finally {
@@ -75,31 +101,43 @@ final class ParitoneMigrationAndBehaviorPostgresTest extends TestCase
 
     public function test_behavior_vectors_uuid_bridge_and_production_dispatch_expiry_parity(): void
     {
-        [$root, $paritone] = [dirname(__DIR__, 2), self::paritoneDir()];
-        require_once "$paritone/php/core/src/Jcs.php";
+        $root = dirname(__DIR__, 2);
+        $hasSibling = self::hasSiblingParitoneAndSdk();
+        if ($hasSibling) {
+            require_once self::paritoneDir().'/php/core/src/Jcs.php';
+        }
         foreach (['reserve', 'replay_idempotent', 'expire', 'plan_switch'] as $name) {
             $path = "$root/spec/v1/behavior/$name.json";
             $sc = json_decode((string) file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
-            $golden = Jcs::canonical(json_encode(['state' => $sc['expectedNormalizedState'], 'results' => $sc['expectedResults'], 'events' => $sc['expectedEvents'], 'errors' => $sc['expectedErrorCodes']], JSON_THROW_ON_ERROR));
-            $php = Jcs::canonical(json_encode(QuotaBehaviorEngine::run($sc), JSON_THROW_ON_ERROR));
-            $rust = $this->runRust(['behavior', $path]);
-            self::assertSame([$golden, $golden, hash('sha256', $php)], [$php, $rust, hash('sha256', $rust)], "3-way mismatch on $name");
+            $golden = CanonicalJson::encode(['state' => $sc['expectedNormalizedState'], 'results' => $sc['expectedResults'], 'events' => $sc['expectedEvents'], 'errors' => $sc['expectedErrorCodes']]);
+            $php = CanonicalJson::encode(QuotaBehaviorEngine::run($sc));
+            self::assertSame($golden, $php, "PHP/golden mismatch on $name");
+            if ($hasSibling) {
+                $goldenJcs = Jcs::canonical(json_encode(['state' => $sc['expectedNormalizedState'], 'results' => $sc['expectedResults'], 'events' => $sc['expectedEvents'], 'errors' => $sc['expectedErrorCodes']], JSON_THROW_ON_ERROR));
+                $phpJcs = Jcs::canonical(json_encode(QuotaBehaviorEngine::run($sc), JSON_THROW_ON_ERROR));
+                $rust = $this->runRust(['behavior', $path]);
+                self::assertSame([$golden, $php, $goldenJcs, $goldenJcs, hash('sha256', $phpJcs)], [$goldenJcs, $phpJcs, $phpJcs, $rust, hash('sha256', $rust)], "3-way mismatch on $name");
+            }
         }
         $mid = json_decode((string) file_get_contents("$root/spec/v1/behavior/expire.json"), true, flags: JSON_THROW_ON_ERROR);
         $mid['commands'] = array_slice($mid['commands'], 0, 4);
         $mRes = QuotaBehaviorEngine::run($mid)['state']['reservations'];
         self::assertSame(['expired', 'dispatching', '2026-12-01T00:01:00Z'], [$mRes['exp-1']['state'], $mRes['exp-2']['state'], $mRes['exp-2']['lease_until']]);
 
+        $bad = '018f000000007000800000000000001f';
         foreach ([
             ['tenant', '00000000-0000-0000-0000-000000000000', 'ten_00000000000000000000000000'],
             ['reservation', 'ffffffff-ffff-ffff-ffff-ffffffffffff', 'ail_7ZZZZZZZZZZZZZZZZZZZZZZZZZ'],
             ['payer', '018f0000-0000-7000-8000-00000000001f', 'pyr_01HW000000E00800000000000Z'],
         ] as [$entity, $uuid, $ulid]) {
             self::assertSame($ulid, LegacyUuidBridge::toPrefixedUlid($entity, $uuid));
-            self::assertSame(['ulid' => $ulid, 'uuid' => $uuid], json_decode($this->runRust(['bridge', $entity, $uuid]), true, flags: JSON_THROW_ON_ERROR));
+            if ($hasSibling) {
+                self::assertSame(['ulid' => $ulid, 'uuid' => $uuid], json_decode($this->runRust(['bridge', $entity, $uuid]), true, flags: JSON_THROW_ON_ERROR));
+            }
         }
-        $bad = '018f000000007000800000000000001f';
-        self::assertNotSame(0, (new Process(['bash', "$root/scripts/paritone-rust-runner.sh", 'bridge', 'payer', $bad], $root, timeout: 120))->run());
+        if ($hasSibling) {
+            self::assertNotSame(0, (new Process(['bash', "$root/scripts/paritone-rust-runner.sh", 'bridge', 'payer', $bad], $root, timeout: 120))->run());
+        }
         $this->assertProductionDispatchLeaseParity();
         $this->expectException(InvalidArgumentException::class);
         LegacyUuidBridge::toPrefixedUlid('payer', $bad);
@@ -158,6 +196,54 @@ final class ParitoneMigrationAndBehaviorPostgresTest extends TestCase
     private static function paritoneDir(): string
     {
         return getenv('PARITONE_DIR') ?: (getenv('AIFINA_PROJECTS_ROOT') ?: getenv('HOME').'/projects').'/packages/paritone';
+    }
+
+    private static function erpSdkDir(): string
+    {
+        return getenv('ERP_SDK_DIR') ?: (getenv('AIFINA_PROJECTS_ROOT') ?: getenv('HOME').'/projects').'/packages/erp-sdk';
+    }
+
+    private static function hasSiblingParitoneAndSdk(): bool
+    {
+        $paritone = self::paritoneDir();
+
+        return is_file("$paritone/migrate-php/src/Plan.php")
+            && is_file("$paritone/php/core/src/Jcs.php")
+            && is_file("$paritone/sql/ax_schema_fingerprint.sql")
+            && is_dir(self::erpSdkDir().'/crates/axioma-core');
+    }
+
+    /** @return list<array{version: int, file: string, sha256: string, sql: string}> */
+    private static function validateAndLoadManifest(string $json, string $sqlDir): array
+    {
+        $manifest = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
+        self::assertIsArray($manifest);
+        self::assertCount(9, $manifest);
+        self::assertSame('paritone-migrations.v1', $manifest['format'] ?? null);
+        self::assertSame('pg19', $manifest['dialect'] ?? null);
+        self::assertSame(['trf_'], $manifest['owned_prefixes'] ?? null);
+        $entries = $manifest['migrations'] ?? null;
+        self::assertIsArray($entries);
+        self::assertNotEmpty($entries);
+        $steps = [];
+        $lastVersion = 0;
+        foreach ($entries as $entry) {
+            self::assertIsArray($entry);
+            $version = $entry['version'] ?? null;
+            $file = $entry['file'] ?? null;
+            $sha256 = $entry['sha256'] ?? null;
+            self::assertIsInt($version);
+            self::assertGreaterThan($lastVersion, $version);
+            self::assertIsString($file);
+            self::assertIsString($sha256);
+            $sql = file_get_contents("$sqlDir/$file");
+            self::assertIsString($sql);
+            self::assertSame($sha256, hash('sha256', $sql), "SHA-256 mismatch for $file");
+            $steps[] = ['version' => $version, 'file' => $file, 'sha256' => $sha256, 'sql' => $sql];
+            $lastVersion = $version;
+        }
+
+        return $steps;
     }
 
     /** @param list<string> $args */

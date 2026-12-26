@@ -18,7 +18,11 @@
                 "2026_11_29_000001_create_trf_usage_reservations.php",
                 "2026_11_29_000002_create_trf_usage_revisions.php",
                 "2026_11_29_000003_create_trf_delivery.php",
-                "2026_11_29_000004_create_trf_occupancy_and_gauges.php"
+                "2026_11_29_000004_create_trf_occupancy_and_gauges.php",
+                "2026_11_30_000000_add_spillover_and_capacity_pool_mode.php",
+                "2026_11_30_000001_add_grant_refund_freezes.php",
+                "2026_12_02_000001_add_spillover_hierarchical_cadence_capacity.php",
+                "2026_12_25_000001_create_trf_delivery_receipts.php"
             ]
         },
         "axiomasoft/tariffler-testkit": {

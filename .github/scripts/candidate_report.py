@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 from xml.etree import ElementTree
 
-from consumer_report import PROFILES, render
+from consumer_report import PHP_VERSIONS, PROFILES, render
 
 ACCESS = r"Tariffler\Tests\Postgres\AccessPostgresTest"
 COVERAGE = r"Tariffler\Sponsorship\Tests\Coverage\CoveragePostgresTest"
@@ -171,11 +171,13 @@ def assemble(commit, dist_sha256, rows, postgres, ci_run):
     recovery = postgres["E7.2/remote-ahead"]
     replay = recovery["primary_and_restored_after_replay"]
 
+    php_list = ", ".join(PHP_VERSIONS)
+    artifact_list = ", ".join(f"`tariffler-consumer-php-{v}`" for v in PHP_VERSIONS)
     report = [
         "# Tariffler E7.3 release candidate", "",
         f"Tariffler commit `{commit}` · CI run `{ci_run}` · E7.1 dist_sha256 `{dist_sha256}`", "",
         "CI passed `composer ci:test`, `composer ci:postgres`, `composer ci:build-dist` and `composer ci:consumer`.",
-        "The [E7.1 installation matrix](consumer-matrix.md) tested the same archive on PHP 8.4, 8.5 and 8.6.",
+        f"The [E7.1 installation matrix](consumer-matrix.md) tested the same archive on PHP {php_list}.",
         "The [PostgreSQL receipt](postgres-evidence.json) records the matching case results and restore/replay audit.", "",
         "Primary Astra review requires this exact commit. The release owner decides on publication, tags and visibility after review. "
         "Each Edufy wave has its own switch owner.", "",
@@ -191,7 +193,7 @@ def assemble(commit, dist_sha256, rows, postgres, ci_run):
         "## S1–S12", "",
         "The commit above applies to every row. PostgreSQL case names select the fixtures from that commit. "
         "Quotas installation evidence comes from `composer ci:consumer` (core+quotas and runtime-all). "
-        "The `tariffler-consumer-php-8.4`, `tariffler-consumer-php-8.5` and `tariffler-consumer-php-8.6` artifacts retain the full fixture results.", "",
+        f"The {artifact_list} artifact(s) retain the full fixture results.", "",
         "| Scenario | Profiles | Examples | Command and artifact | Required outcome | Observed result | Boundary |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ])

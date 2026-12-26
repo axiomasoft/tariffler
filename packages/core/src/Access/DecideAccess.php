@@ -105,7 +105,7 @@ final readonly class DecideAccess
             $authorityFailure = null;
             foreach ($queries as $query) {
                 $key = $query->featureKey;
-                if ($proof === null || ! AuthorityHeads::binds($proof, $query, self::ACTION)) {
+                if (! AuthorityHeads::binds($proof, $query, self::ACTION)) {
                     $decisions[$key] = self::failure(DecisionReason::AuthorityUnavailable);
 
                     continue;

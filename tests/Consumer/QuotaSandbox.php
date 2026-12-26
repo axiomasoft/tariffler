@@ -9,6 +9,9 @@ use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
+use Packman\Extensions\Contracts\Persistence\WithSchema;
+use Packman\Plugins\Contracts\Registry\PluginInspector;
+use Packman\Schema\Contracts\Migration\SchemaSets;
 use Psr\Clock\ClockInterface;
 use RuntimeException;
 use Tariffler\Core\Database\CentralConnection;
@@ -122,13 +125,38 @@ final class QuotaSandbox
 
     private static function migrate(string $command): void
     {
-        $root = dirname(__DIR__, 2);
-        $migrator = app('migrator');
-        foreach (['core', 'quotas', 'sponsorship'] as $pkg) {
-            $path = "$root/packages/$pkg/database/migrations";
+        $app = app();
+        $paths = [];
+        if (interface_exists(SchemaSets::class)
+            && $app->bound(SchemaSets::class)) {
+            foreach ($app->make(SchemaSets::class)->all() as $set) {
+                if (in_array('pgsql', $set->drivers, true)) {
+                    $paths[] = $set->path;
+                }
+            }
+        } else {
+            $inspector = $app->make(PluginInspector::class);
+            foreach ($inspector->describe() as $description) {
+                if (is_subclass_of($description->class, WithSchema::class)) {
+                    $plugin = new ($description->class)();
+                    $paths[] = $plugin->migrationPath();
+                }
+            }
+        }
+
+        $migrator = $app->make('migrator');
+        $registered = 0;
+        foreach (array_unique($paths) as $path) {
+            if (! is_dir($path)) {
+                throw new RuntimeException("Discovered migration directory does not exist: $path");
+            }
             if (! in_array($path, $migrator->paths(), true)) {
                 $migrator->path($path);
             }
+            $registered++;
+        }
+        if ($registered === 0) {
+            throw new RuntimeException('No Tariffler migration paths were discovered via Packman.');
         }
         if (Artisan::call($command, ['--database' => 'pgsql', '--force' => true]) !== 0) {
             throw new RuntimeException(Artisan::output());

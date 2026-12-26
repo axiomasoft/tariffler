@@ -38,6 +38,11 @@ final class AxlicGoldenTest extends TestCase
         return [PluginsServiceProvider::class, TarifflerServiceProvider::class];
     }
 
+    protected function defineEnvironment($app): void
+    {
+        $app['config']->set('database.default', 'pgsql');
+    }
+
     public function test_native_commercial_snapshot_compiles_to_enterprise_golden(): void
     {
         $plan = new Tariff1c('enterprise', 50, ['addon:ai_subscription']);

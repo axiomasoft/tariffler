@@ -74,7 +74,15 @@ final class FundingPostgresTest extends TestCase
             'search_path' => [$this->schema, 'public'], 'prefix' => 'e31_',
             'direct' => ['host' => $postgres['host']],
         ]));
-        Config::set('database.default', 'sqlite');
+        Config::set('database.connections.tariffler_unused_default', [
+            'driver' => 'pgsql',
+            'host' => '127.0.0.1',
+            'port' => '1',
+            'database' => 'tariffler_unused_default',
+            'username' => 'tariffler_unused',
+            'password' => '',
+        ]);
+        Config::set('database.default', 'tariffler_unused_default');
         Config::set('tariffler.connection', null);
         $this->db = CentralConnection::database();
         $this->app->make('migrator')->path(dirname(__DIR__, 3).'/core/database/migrations');

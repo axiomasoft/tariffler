@@ -24,9 +24,9 @@ class ConsumerReportTest(unittest.TestCase):
             for php in PHP_VERSIONS for profile in PROFILES
         ]
 
-    def test_all_eighteen_cells_share_an_identified_candidate(self):
+    def test_all_matrix_cells_share_an_identified_candidate(self):
         report = render(self.rows)
-        self.assertEqual(report.count("`DecideAccess::decide`"), 18)
+        self.assertEqual(report.count("`DecideAccess::decide`"), len(PHP_VERSIONS) * len(PROFILES))
         self.assertIn("core.zip", report)
         self.assertIn("C reserved on meter@2", report)
 

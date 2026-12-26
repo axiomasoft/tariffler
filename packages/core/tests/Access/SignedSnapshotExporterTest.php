@@ -45,6 +45,11 @@ final class SignedSnapshotExporterTest extends TestCase
         return [PluginsServiceProvider::class, TarifflerServiceProvider::class];
     }
 
+    protected function defineEnvironment($app): void
+    {
+        $app['config']->set('database.default', 'pgsql');
+    }
+
     public function test_slot_registry_and_accounting_slots_seeder_compile_with_core_plugin(): void
     {
         $expectedCanonical = [

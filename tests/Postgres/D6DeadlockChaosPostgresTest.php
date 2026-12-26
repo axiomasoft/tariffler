@@ -94,7 +94,15 @@ final class D6DeadlockChaosPostgresTest extends TestCase
         Config::set('tariffler.lock_timeout_ms', 5000);
         Config::set('tariffler.retry.max_attempts', 1);
         Config::set('tariffler.authority.require_proof_for_read', false);
-        Config::set('database.default', 'sqlite');
+        Config::set('database.connections.tariffler_unused_default', [
+            'driver' => 'pgsql',
+            'host' => '127.0.0.1',
+            'port' => '1',
+            'database' => 'tariffler_unused_default',
+            'username' => 'tariffler_unused',
+            'password' => '',
+        ]);
+        Config::set('database.default', 'tariffler_unused_default');
         $this->db = CentralConnection::database();
         $this->app->make('migrator')->path(dirname(__DIR__, 2).'/packages/core/database/migrations');
         $this->app->make('migrator')->path(dirname(__DIR__, 2).'/packages/quotas/database/migrations');

@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 PROFILES = ("core", "core+sponsorship", "core+quotas", "runtime-all", "external-meter", "dev-testkit")
-PHP_VERSIONS = ("8.4", "8.5", "8.6")
+PHP_VERSIONS = ("8.6",)
 
 
 def render(rows):

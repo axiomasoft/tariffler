@@ -29,9 +29,17 @@ final class CompatibleSnapshotReaderTest extends TestCase
     /** @return array{signing_key_id: string, signing_public_key_b64: string, cases: list<array<string, mixed>>} */
     private static function loadY3Fixtures(): array
     {
-        $path = dirname(__DIR__, 5).'/paritone/fixtures/v1/entitlement-snapshot-y3.v1.json';
-        self::assertFileExists($path, 'Expected sibling Paritone S03a Y3 fixture file.');
-        $raw = file_get_contents($path);
+        $local = __DIR__.'/Fixtures/entitlement-snapshot-y3.v1.json';
+        self::assertFileExists($local, 'Expected bundled S03a Y3 fixture file.');
+        $sibling = dirname(__DIR__, 5).'/paritone/fixtures/v1/entitlement-snapshot-y3.v1.json';
+        if (is_file($sibling)) {
+            self::assertSame(
+                hash_file('sha256', $sibling),
+                hash_file('sha256', $local),
+                'Bundled S03a Y3 fixture drifted from sibling Paritone fixture.',
+            );
+        }
+        $raw = file_get_contents($local);
         self::assertIsString($raw);
         $decoded = json_decode($raw, associative: true, flags: JSON_THROW_ON_ERROR);
         self::assertIsArray($decoded);

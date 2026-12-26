@@ -7,6 +7,9 @@ inputs:
   install:
     description: Install the locked project toolchain
     default: 'true'
+  coverage:
+    description: Coverage driver to enable (none, pcov)
+    default: 'none'
 runs:
   using: composite
   steps:
@@ -14,7 +17,8 @@ runs:
       with:
         php-version: ${{ inputs.php }}
         extensions: mbstring, bcmath, pdo_pgsql, intl, zip
-        coverage: none
+        coverage: ${{ inputs.coverage }}
+        ini-values: ${{ inputs.coverage == 'pcov' && 'pcov.directory=.' || '' }}
         tools: composer:v2
     - id: files
       shell: bash

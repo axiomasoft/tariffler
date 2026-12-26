@@ -41,7 +41,15 @@ final class ReservationHarness implements AuthorityVerifier, BillingRouteSupport
         ]));
         Config::set('tariffler.connection', null);
         Config::set('tariffler.lock_timeout_ms', 5000);
-        Config::set('database.default', 'sqlite');
+        Config::set('database.connections.tariffler_unused_default', [
+            'driver' => 'pgsql',
+            'host' => '127.0.0.1',
+            'port' => '1',
+            'database' => 'tariffler_unused_default',
+            'username' => 'tariffler_unused',
+            'password' => '',
+        ]);
+        Config::set('database.default', 'tariffler_unused_default');
         $fixture = new self;
         $app->instance(AuthorityVerifier::class, $fixture);
         $app->instance(BillingRouteSupport::class, $fixture);

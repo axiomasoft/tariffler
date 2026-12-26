@@ -159,7 +159,7 @@ final readonly class ArchiveApplication
                 'trf_stream_windows', 'trf_window_work', 'trf_usage_revisions', 'trf_usage_allocations',
                 'trf_resolutions', 'trf_window_sources', 'trf_source_inputs', 'trf_source_attestations',
                 'trf_outbox_sequences', 'trf_outbox', 'trf_window_manifests', 'trf_seat_allocations',
-                'trf_gauge_samples', 'trf_window_series', 'trf_capacity_holds');
+                'trf_gauge_samples', 'trf_window_series', 'trf_capacity_holds', 'trf_delivery_receipts');
         }
         $expected = array_map(static fn (string $table): string => $prefix.$table, $expected);
         sort($expected);
